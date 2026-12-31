@@ -7,6 +7,7 @@ import pickle
 import re
 import sys
 import textwrap
+import time
 from datetime import date
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
@@ -98,6 +99,17 @@ def test_script_classes_key_a_cached_query_in_their_own_session(mount, twin, see
     assert sys.modules["__main__"] is main and not hasattr(main, "Period")
 
 
+def _wait_collected(refs, timeout: float = 2.0):
+    """Wait briefly for async worker threads to unwind after close(), without masking real leaks."""
+    deadline = time.monotonic() + timeout
+    while True:
+        gc.collect()
+        alive = [ref() for ref in refs]
+        if all(item is None for item in alive) or time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.01)
+
+
 def test_a_shared_scope_never_merges_the_classes_of_two_sessions(mount, twin, seen):
     warned = "load: a shared query input uses Period, Report, declared in the app script"
     with pytest.warns(RuntimeWarning, match=warned):
@@ -110,8 +122,7 @@ def test_a_shared_scope_never_merges_the_classes_of_two_sessions(mount, twin, se
 
     first.close()
     other.close()
-    gc.collect()
-    assert [ref() for ref in seen.classes] == [None] * 4  # a key of the shared cache keeps no session alive
+    assert _wait_collected(seen.classes) == [None] * 4  # a key of the shared cache keeps no session alive
 
 
 def test_reload_then_close_release_the_classes_of_each_mount(mount, seen, tmp_path):
@@ -121,12 +132,11 @@ def test_reload_then_close_release_the_classes_of_each_mount(mount, seen, tmp_pa
     session.reload(Program.load(tmp_path / "app.py"))
     session.settle()
     assert texts(ops) == ["new month", "guard"] and seen.calls == ["old", "new"]
-    gc.collect()
-    assert [ref() is None for ref in seen.classes] == [True, True, False, False]
+    assert _wait_collected(seen.classes[:2]) == [None, None]
+    assert [ref() is None for ref in seen.classes[2:]] == [False, False]
 
     session.close()
-    gc.collect()
-    assert [ref() for ref in seen.classes] == [None] * 4 and not session.program.broker.entries
+    assert _wait_collected(seen.classes) == [None] * 4 and not session.program.broker.entries
 
 
 def test_postponed_annotations_and_pickle_resolve_only_the_current_mount(mount, twin, seen):

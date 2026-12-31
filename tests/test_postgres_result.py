@@ -444,6 +444,7 @@ def test_postgres_snapshot_bounds_expiration_server_termination_and_idle_pool(mo
         active = await wait_idle_tx(1)
         assert len(active) == 1
         await query("SELECT pg_terminate_backend($1)", active[0]["pid"])
+        assert await wait_idle_tx(0) == []
         replies = []
         service = RemoteReads(replies.append)
         await service.serve(_credit(offset=0, limit=10), res2)

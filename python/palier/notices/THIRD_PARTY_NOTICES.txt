@@ -7,7 +7,7 @@ third-party components distributed inside Palier native wheels (the compiled
 compile-time procedural macros, dev dependencies, and crates linked only on
 other targets are excluded from per-target wheel inventories.
 
-Locked source reference: server/Cargo.lock (SHA-256: 3a269307922143f13bb5540cd81b0e59e49dc76bb8244cd5dd446da8dcdff208)
+Locked source reference: server/Cargo.lock (SHA-256: 4571752d2eb13456aab541b18c3fa7cb91b93ee9245d49588a456315085bfc65)
 Per-target machine inventory inside wheels: palier/notices/third-party-inventory.json
 Project license: Apache-2.0 (see LICENSE).
 Note: This inventory is a factual technical provenance record, not legal advice.

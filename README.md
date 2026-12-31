@@ -30,7 +30,7 @@ python -m pip install palier
 Wheels for macOS (Apple silicon), Windows (x86-64) and Linux (manylinux x86-64) include the Rust server. To build from source instead, install Rust and run:
 
 ```sh
-git clone --branch v1.0.1 --depth 1 https://github.com/mohamed-laajaj/palier.git
+git clone --branch v1.1.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
 cd palier
 python -m pip install ".[data,duckdb,plotly]"
 ```
@@ -88,6 +88,6 @@ Run `palier run examples/reactive/<file>` from the repository. The wheel does no
 
 ## Development
 
-From a checkout with Rust, Node.js and uv, install `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` and run `bash scripts/devloop.sh --full`. Build with `uv run --no-project tools/native/build_wheel.py`. Use `python tools/native/check_wheel.py dist/palier-1.0.1-*.whl` for an isolated installation test. Browser tests also need Playwright, Chromium and WebKit.
+From a checkout with Rust, Node.js and uv, install `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` and run `bash scripts/devloop.sh --full`. Build with `uv run --no-project tools/native/build_wheel.py`. Use `python tools/native/check_wheel.py dist/palier-1.1.0-*.whl` for an isolated installation test. Browser tests also need Playwright, Chromium and WebKit.
 
 [Compatibility](https://github.com/mohamed-laajaj/palier/blob/main/docs/COMPATIBILITY.md) · [Operations](https://github.com/mohamed-laajaj/palier/blob/main/docs/OPERATIONS.md) · [Container deployment and notices](https://github.com/mohamed-laajaj/palier/blob/main/docs/DEPLOYMENT.md) · [Dependency support](https://github.com/mohamed-laajaj/palier/blob/main/docs/DEPENDENCIES.md) · [Application errors](https://github.com/mohamed-laajaj/palier/blob/main/docs/ERRORS.md) · [Runtime configuration](https://github.com/mohamed-laajaj/palier/blob/main/docs/CONFIGURATION.md) · [Reactive runtime](https://github.com/mohamed-laajaj/palier/blob/main/docs/REACTIVITY.txt) · [Migration](https://github.com/mohamed-laajaj/palier/blob/main/docs/MIGRATION.md) · [Apache 2.0](https://github.com/mohamed-laajaj/palier/blob/main/LICENSE) · [Geist font license](https://github.com/mohamed-laajaj/palier/blob/main/server/web/fonts/OFL.txt)

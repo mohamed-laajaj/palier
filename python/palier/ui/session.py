@@ -107,6 +107,7 @@ class ReactiveSession:
         self._query = query or {}
         self._sent_query: Props = {}
         self._history_params: Props | None = None
+        self._edited_since_navigation = False
         self._retired: set[str] = set()
         self._intents: dict[str, None] = {}
         self._archives: list[str] = []
@@ -371,6 +372,10 @@ class ReactiveSession:
                 if self._history_params is not None and not isinstance(changes, _HistoryNavigation)
                 else None
             )
+            if isinstance(changes, _HistoryNavigation):
+                self._edited_since_navigation = False
+            elif before is not None and (callable(changes) or changes):
+                self._edited_since_navigation = True
             if callable(changes):
                 changes()
             else:
@@ -456,9 +461,9 @@ class ReactiveSession:
         self._retired.clear()
         query = screen.urls.params()
         history = self._history_params
-        # A later job can constrain an already restored menu. A field that
-        # was absent from the history entry is still not an edit.
-        if history is not None and any(
+        # A user action may constrain a restored menu asynchronously.
+        # A query started by Back itself must never replace Forward.
+        if history is not None and self._edited_since_navigation and any(
             key in history and self._sent_query.get(key) == history[key] != value
             for key, value in query.items()
         ):

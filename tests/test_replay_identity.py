@@ -1428,3 +1428,31 @@ def test_indirect_change_of_linked_filter_after_back_updates_address(mount, comm
     else:
         app.update(app.prepare({"k:country": "US"}))
     assert [f["params"] for f in frames if f.get("op") == "query"] == [{"city": ["NYC"]}]
+
+
+def test_back_waits_for_current_domain_without_discarding_forward(mount):
+    app, frames = mount("""
+        import asyncio
+        import palier as p
+        region = p.select("Region", ["North", "South"], url="region", key="region")
+        limited = p.toggle("Limited", key="limited")
+        @p.query(inputs=lambda: dict(r=region(), limited=limited()))
+        async def cities(r, limited):
+            await asyncio.sleep(0.01)
+            return ["NYC"] if r == "North" and limited else ["Paris", "NYC"]
+        @p.derived
+        def options():
+            return ["Paris", "NYC"] if cities.loading() else cities()
+        city = p.select("City", options, url="city", key="city")
+        p.text(city)
+    """)
+    app.settle()
+    app.update(app.prepare({"k:region": "South"}))
+    app.settle()
+    app.update(app.prepare({"k:limited": True}))
+    app.settle()
+    frames.clear()
+    app.update(app.prepare({"__palier_popstate__": {"region": ["North"], "city": ["Paris"]}}))
+    app.settle()
+    assert [op["props"]["body"] for op in frames if op.get("kind") == "text"][-1] == "NYC"
+    assert not any(op.get("params", {}).get("city") == ["NYC"] for op in frames)

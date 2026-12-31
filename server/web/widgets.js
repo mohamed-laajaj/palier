@@ -16,17 +16,26 @@ function field(props, control, id, extra = null) {
 function throttled(send) {
   let resting = false;
   let waiting = null;
-  return function push(value) {
+  let timer = null;
+  function push(value) {
     if (resting) { waiting = { value }; return; }
     send(value);
     resting = true;
-    setTimeout(() => {
+    timer = setTimeout(() => {
+      timer = null;
       resting = false;
       const next = waiting;
       waiting = null;
       if (next) push(next.value);
     }, 50);
+  }
+  push.cancel = () => {
+    clearTimeout(timer);
+    timer = null;
+    resting = false;
+    waiting = null;
   };
+  return push;
 }
 
 function selectbox(props, ctx) {
@@ -164,15 +173,16 @@ function slider(props, ctx) {
     track.style.setProperty("--from", 0);
     track.style.setProperty("--to", max === min ? 0 : (value - min) / (max - min));
   }
-  function update(next) {
+  function update(next, discarded = false) {
+    if (discarded) send.cancel();
     if (next.label !== props.label) node.querySelector("label").replaceChildren(...inline(next.label));
     props = next;
     Object.assign(input, { min: next.min, max: next.max, step: next.step, disabled: next.disabled });
-    if (document.activeElement !== input || !input.matches(":active")) input.value = next.value;
+    if (discarded || document.activeElement !== input || !input.matches(":active")) input.value = next.value;
     show();
   }
   update(props);
-  return { node, update, formatNumbers: show };
+  return { node, update, cancelPending: send.cancel, formatNumbers: show };
 }
 
 function textual(tag, type) {
@@ -203,6 +213,7 @@ function textual(tag, type) {
       return input.checkValidity();
     };
     let known = props.value ?? "";
+    let composing = false;
     let destroyed = false;
     const commit = () => {
       if (destroyed || !input.isConnected || !isAcceptable() || String(input.value) === String(known)) return;
@@ -219,6 +230,8 @@ function textual(tag, type) {
       style: tag === "textarea" && props.height ? { height: `${props.height}px` } : null,
       "aria-describedby": feedback?.id,
       onchange: commit,
+      oncompositionstart: () => { composing = true; },
+      oncompositionend: () => { composing = false; },
       onblur: () => { if (isNumber) isAcceptable(); },
       oninput: event => {
         if (destroyed) return;
@@ -233,16 +246,17 @@ function textual(tag, type) {
       },
     });
     let sent = []; // stepped values the server has not confirmed yet
-    const update = (next) => {
+    const update = (next, discarded = false) => {
       if (destroyed) return;
       props = next;
+      if (discarded) sent = []; // those steps will never be confirmed
       for (const control of [input, ...steps]) control.disabled = next.disabled;
       if (tag === "textarea") input.style.height = next.height ? `${next.height}px` : "";
       const echo = sent.indexOf(String(next.value));
       const late = echo >= 0 && echo < sent.length - 1; // the answer to an earlier click: newer ones are on their way
       sent = late ? sent.slice(echo + 1) : [];
       if (late) return;
-      const typing = input.isConnected && document.activeElement === input && String(input.value) !== String(known);
+      const typing = input.isConnected && document.activeElement === input && (composing || String(input.value) !== String(known));
       known = next.value ?? "";
       if (!typing) {
         input.value = known;

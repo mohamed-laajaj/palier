@@ -224,6 +224,7 @@ class FakeElement {
   }
   matches() { return false; }
   closest() { return null; }
+  setCustomValidity() {}
   checkValidity() { return true; }
   reportValidity() { return true; }
   getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
@@ -711,6 +712,117 @@ if (scenario === "back_beats_queued_url_edit" || scenario === "drop_keeps_back_o
   }
 }
 
+if (scenario === "back_and_forward_restores_field") {
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "1".repeat(32), false, CTX_A);
+  snap(ws, "g1", 1, [regionEl("Nord")]);
+  ws.recv({op:"query", params:{region:["Nord"]}});
+  ws.recv({op:"run", run:{busy:true, native:stamp("g1", 1)}});
+  const region = main.children.find(n => n.dataset.id === "k:region").querySelector("select");
+  region.value = "Sud";
+  region.dispatch("change");
+  for (const link of ["Est", "Nord"]) {
+    history.replaceState(null, "", "/?region=" + link);
+    for (const fn of listeners.get("popstate") ?? []) fn({});
+  }
+  ws.recv({op:"run", run:{busy:false, native:{...stamp("g1", 2), base:1}}});
+  assert.deepEqual(ws.sent.map(m => [m["k:region"], m.__palier_popstate__]), [[undefined, {region:["Nord"]}]]);
+  // The server already holds Nord: it commits without sending the field again.
+  assert.equal(region.value, "Nord");
+}
+
+if (scenario === "back_and_forward_restores_controls") {
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "1".repeat(32), false, CTX_A);
+  const ctrl = (id, order, kind, props) => ({ id, parent: "main", order: [order], kind, widget: true, props: { disabled: false, url_bound: true, ...props } });
+  const numEl = ctrl("k:num", 1, "number_input", { label: "Num", value: 10, min: 0, max: 99, step: 1 });
+  const sldEl = ctrl("k:sld", 2, "slider", { label: "Level", value: 10, min: 0, max: 100, step: 1 });
+  const mulEl = ctrl("k:mul", 3, "multiselect", { label: "Tags", options: ["A", "B"], value: ["A"] });
+  const dayEl = ctrl("k:day", 4, "date_input", { label: "Day", value: "2026-01-10" });
+  const rngEl = ctrl("k:rng", 5, "date_range", { label: "Span", value: ["2026-01-01", "2026-01-05"] });
+  const tglEl = ctrl("k:tgl", 6, "toggle", { label: "Flag", value: false });
+  const txtEl = ctrl("k:txt", 7, "text_input", { label: "City", value: "A" });
+  snap(ws, "g1", 1, [noteEl(""), numEl, sldEl, mulEl, dayEl, rngEl, tglEl, txtEl]);
+  ws.recv({ op: "query", params: { num: ["10"], sld: ["10"], mul: ["A"], day: ["2026-01-10"], tgl: ["false"], txt: ["A"] } });
+  ws.recv({ op: "run", run: { busy: true, native: stamp("g1", 1) } });
+
+  // Unrelated non-URL edit must survive navigation.
+  const noteIn = findInput("k:note"); noteIn.value = "12"; noteIn.dispatch("change");
+  // Number stepper + - + leaves unconfirmed steps in sent[].
+  const numNode = main.children.find(n => n.dataset.id === "k:num");
+  const numIn = numNode.querySelector("input");
+  Object.defineProperty(numIn, "valueAsNumber", { get() { return Number(this.value); } });
+  const [minus, plus] = numNode.querySelectorAll("button");
+  plus.dispatch("click"); minus.dispatch("click"); plus.dispatch("click");
+  assert.equal(String(numIn.value), "11");
+  // Slider held active with a delayed 50ms throttle tick queued.
+  const sldNode = main.children.find(n => n.dataset.id === "k:sld");
+  const sldIn = sldNode.querySelector("input");
+  sldIn.matches = s => s === ":active";
+  sldIn.focus();
+  sldIn.value = "40"; sldIn.dispatch("input");
+  sldIn.value = "75"; sldIn.dispatch("input");
+  // Multiselect, date, date_range, toggle.
+  const mulNode = main.children.find(n => n.dataset.id === "k:mul");
+  const cbB = mulNode.querySelectorAll("input")[1];
+  cbB.checked = true; cbB.dispatch("change");
+  const dayIn = findInput("k:day"); dayIn.value = "2026-02-20"; dayIn.dispatch("change");
+  const rngIns = main.children.find(n => n.dataset.id === "k:rng").querySelectorAll("input");
+  rngIns[1].value = "2026-02-10"; rngIns[1].dispatch("change");
+  const tglIn = findInput("k:tgl"); tglIn.checked = true; tglIn.dispatch("change");
+  // Text input: commit X, then start IME composition for Y (must not be clobbered).
+  const txtIn = findInput("k:txt"); txtIn.value = "X"; txtIn.dispatch("change");
+  txtIn.focus(); txtIn.dispatch("compositionstart"); txtIn.value = "Y"; txtIn.dispatch("input", { isComposing: true });
+
+  const pop = q => { history.replaceState(null, "", q); for (const fn of listeners.get("popstate") ?? []) fn({}); };
+  pop("/?num=9&sld=9");
+  pop("/?num=10&sld=10&mul=A&day=2026-01-10&tgl=false&txt=A");
+  flushTimers(100);
+  assert.equal(String(numIn.value), "10");
+  assert.equal(String(sldIn.value), "10");
+  assert.equal(sldNode.querySelector("output").textContent, "10");
+  assert.equal(mulNode.querySelectorAll("input")[1].checked, false);
+  assert.equal(dayIn.value, "2026-01-10");
+  assert.deepEqual(rngIns.map(i => i.value), ["2026-01-01", "2026-01-05"]);
+  assert.equal(tglIn.checked, false);
+  assert.equal(txtIn.value, "Y");
+  // Newer edit after navigation beats it while superseded edits never leave.
+  tglIn.checked = true; tglIn.dispatch("change");
+  ws.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 2), base: 1 } } });
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.sent[0]["k:note"], "12");
+  assert.equal(ws.sent[0]["k:tgl"], true);
+  assert.deepEqual(ws.sent[0].__palier_popstate__, { num: ["10"], sld: ["10"], mul: ["A"], day: ["2026-01-10"], tgl: ["false"], txt: ["A"] });
+  for (const k of ["k:num", "k:sld", "k:mul", "k:day", "k:rng", "k:txt"]) assert.equal(ws.sent[0][k], undefined, k);
+}
+
+if (scenario === "popstate_cancels_inflight_slider_tick") {
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "1".repeat(32), false, CTX_A);
+  snap(ws, "g1", 1, [{ ...sliderEl(10, "Level"), id: "k:sld", props: { ...sliderEl(10, "Level").props, url_bound: true } }]);
+  ws.recv({ op: "query", params: { sld: ["10"] } });
+  const sldIn = findInput("k:sld");
+  sldIn.value = "40"; sldIn.dispatch("input"); // in flight
+  sldIn.value = "75"; sldIn.dispatch("input"); // delayed 50ms tick
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.sent[0]["k:sld"], 40);
+  history.replaceState(null, "", "/?sld=5");
+  for (const fn of listeners.get("popstate") ?? []) fn({});
+  flushTimers(100);
+  // Publishing the earlier tick must not overwrite Back (or truncate Forward).
+  ws.recv({ op: "run", run: { busy: true, native: stamp("g1", 1) } });
+  ws.recv({ op: "query", params: { sld: ["40"] } });
+  const native = { ...stamp("g1", 2), base: 1, event: ws.sent[0].__palier_event__.id };
+  ws.recv({ op: "run", run: { busy: false, native } });
+  assert.equal(location.search, "?sld=5");
+  assert.equal(ws.sent.length, 2);
+  assert.equal(ws.sent[1]["k:sld"], undefined);
+  assert.deepEqual(ws.sent[1].__palier_popstate__, { sld: ["5"] });
+}
+
 if (scenario === "navigation_during_handshake") {
   await import(appUrl);
   const ws = sockets.at(-1);
@@ -1017,6 +1129,9 @@ def _run_node(scenario: str) -> None:
         "interrupted_restart_keeps_edit",
         "navigation_during_handshake",
         "back_beats_queued_url_edit",
+        "back_and_forward_restores_field",
+        "back_and_forward_restores_controls",
+        "popstate_cancels_inflight_slider_tick",
         "drop_keeps_back_over_queued_url_edit",
         "back_during_mount",
         "replace_during_mount",
@@ -1031,3 +1146,18 @@ def _run_node(scenario: str) -> None:
 )
 def test_client_replay_context_guards(scenario: str) -> None:
     _run_node(scenario)
+
+
+def test_popstate_overridden_by_initial_value_reemits_query(mount):
+    app, frames = mount("""
+        import palier as p
+        region = p.select("Region", ["Nord", "Sud", "Est"], url="region", key="region")
+        @p.view
+        def out():
+            p.text(f"R:{region()}")
+    """)
+    for edit, expected in [({"k:region": "Nord"}, "Nord"), ({}, "Est")]:
+        frames.clear()
+        # Browser moved to Est, but a later edit may restore the committed value.
+        app.update(app.prepare({"__palier_popstate__": {"region": ["Est"]}, **edit}))
+        assert [f["params"] for f in frames if f.get("op") == "query"] == [{"region": [expected]}]

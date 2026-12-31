@@ -68,8 +68,22 @@ function rememberOfflineContract(id) {
 
 function discardPreviousLink() {
   // An edit may also be waiting in the view queue, behind a running calculation.
+  const discarded = new Set();
   for (const values of [unsent, views.outgoing[0] || {}]) for (const id of Object.keys(values)) {
-    if (offlineContracts.get(id)?.url || elements.get(id)?.data.props.url_bound) delete values[id];
+    if (!offlineContracts.get(id)?.url && !elements.get(id)?.data.props.url_bound) continue;
+    delete values[id];
+    offlineContracts.delete(id);
+    discarded.add(id);
+  }
+  for (const id of discarded) {
+    const entry = elements.get(id);
+    // A link back to the committed value changes nothing on the server, so no echo would correct the field.
+    entry?.view.update?.(entry.data.props, true);
+  }
+  // A URL-bound slider whose first tick already left may still hold a delayed
+  // tick in throttled(); cancel it so it cannot override this navigation.
+  for (const [id, entry] of elements) {
+    if (!discarded.has(id) && entry.data.props.url_bound) entry.view.cancelPending?.();
   }
 }
 
@@ -1041,7 +1055,8 @@ function replayWhenReady(info) {
 
 let filtersReady = false, filterSearch = location.search;
 function syncFilters(params, replace = false) {
-  if (!params || unsent.__palier_popstate__) return;
+  // A commit still in flight when Back was pressed no longer owns the address.
+  if (!params || unsent.__palier_popstate__ || views.outgoing[0]?.__palier_popstate__) return;
   const url = new URL(location.href);
   for (const [name, values] of Object.entries(params)) {
     url.searchParams.delete(name);

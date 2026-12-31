@@ -57,7 +57,7 @@ def test_latest_request_wins_even_if_driver_ignores_cancellation(mount, gate):
     assert not app.ready and not app.pending
 
 
-def test_query_failure_is_local_and_retry_feeds_dataset(mount):
+def test_query_failure_is_local_and_retry_feeds_dataset(mount, causes):
     app, ops = mount("""
         import palier as p, polars as pl
         ok = p.toggle("Retry", key="ok")
@@ -72,7 +72,8 @@ def test_query_failure_is_local_and_retry_feeds_dataset(mount):
         p.text(rows.error)
     """)
     app.settle()
-    assert "unavailable" in bodies(ops)[-1]
+    assert bodies(ops)[-1] == "This content could not be loaded."
+    assert {str(error) for _, error in causes} == {"unavailable"}
     assert any(op.get("kind") == "error" for op in ops)
     app.update(app.prepare({"k:ok": True}))
     app.settle()
@@ -246,7 +247,7 @@ def test_async_command_binds_displayed_args_rejects_replay_and_invalidates_only_
         app.prepare({"k:save": True}, intent="C")
 
 
-def test_sync_command_batches_and_rolls_back_state_on_failure(mount):
+def test_sync_command_batches_and_rolls_back_state_on_failure(mount, causes):
     app, ops = mount("""
         import palier as p
         a, b = p.state(1), p.state(2)
@@ -262,12 +263,12 @@ def test_sync_command_batches_and_rolls_back_state_on_failure(mount):
     """)
     app.update(app.prepare({"k:fail": True}, intent="A"))
     assert bodies(ops) == ["(1, 2)"]
-    assert "conflict" in ops[-1]["props"]["error"]
+    assert ops[-1]["props"]["error"] == "Command failed." and str(causes[-1][1]) == "conflict"
     app.update(app.prepare({"k:ok": True}, intent="B"))
     assert bodies(ops) == ["(1, 2)", "(3, 4)"]
 
 
-def test_failed_async_command_preserves_query_and_clears_pending(mount):
+def test_failed_async_command_preserves_query_and_clears_pending(mount, causes):
     app, ops = mount("""
         import palier as p
         @p.query
@@ -281,7 +282,7 @@ def test_failed_async_command_preserves_query_and_clears_pending(mount):
     app.update(app.prepare({"k:bad": True}, intent="intent"))
     app.settle()
     assert not ops[-1]["props"]["pending"] and not ops[-1]["props"]["disabled"]
-    assert "conflict" in ops[-1]["props"]["error"]
+    assert ops[-1]["props"]["error"] == "Command failed." and str(causes[-1][1]) == "conflict"
     assert app.screen.runtime.work.async_starts == 2
 
 

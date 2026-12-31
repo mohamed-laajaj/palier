@@ -278,7 +278,7 @@ def test_http_page_and_csv_reject_collisions_and_preserve_valid_tables(tmp_path:
             "k:bad_cross_int_str",
         ):
             assert elements[bad_key]["kind"] == "error", (bad_key, elements[bad_key])
-            assert "unique column names" in elements[bad_key]["props"]["body"]
+            assert elements[bad_key]["props"]["body"] == "This content could not be loaded."
             assert "ref" not in elements[bad_key]["props"]
 
         expected: dict[str, tuple[list[str], list[list[str | None]], list[list[str]]]] = {

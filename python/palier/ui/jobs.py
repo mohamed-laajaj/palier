@@ -18,6 +18,7 @@ from weakref import WeakValueDictionary
 
 from ..cache import estimate_weight_bytes
 from ..dataset.parquet import ParquetPool
+from ..diagnostics import contain
 from ..reactive import Runtime
 from ..user import UserContext
 from ._bigquery_usage import BigQueryUsage, JobStats
@@ -159,8 +160,7 @@ class _Loop:
             except asyncio.CancelledError:
                 result = Result(error=RuntimeError("Request cancelled."), uncertain=True)
             except (Exception, SystemExit) as exc:  # noqa: BLE001 - confine application failures
-                result = Result(error=RuntimeError(f"{type(exc).__name__}: {exc}"),
-                                uncertain=isinstance(exc, (TimeoutError, ConnectionError)))
+                result = Result(error=contain(exc), uncertain=isinstance(exc, (TimeoutError, ConnectionError)))
             try:
                 flight.finish(result)
             finally:

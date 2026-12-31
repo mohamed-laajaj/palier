@@ -9,16 +9,15 @@ import struct
 import sys
 import threading
 import time
-import traceback
 import uuid
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from .dataset.parquet import source_revision as _file_revision
+from .diagnostics import observing, print_details, print_location, without_frames
 from .errors import PalierError
 from .knobs import env_bool, env_str, resolve_isolation, validate_worker_env
 from .ui.jobs import WorkerLoop
-from .ui.screen import error_props
 from .ui.session import Program, ReactiveSession
 from .user import UserContext
 from .wire import _clean_utf8, _plain
@@ -78,9 +77,10 @@ class Runner(threading.Thread):
         self._telemetry_log = telemetry_log
         self.trace_id: str | None = trace_id
         self.inbox: queue.Queue = queue.Queue(maxsize=512)
+        self._inspect = env_bool("PALIER_INSPECT")
         self.session = ReactiveSession(
             program, self._emit, user=user, on_watch_file=on_watch_file,
-            wake=self._wake, inspect=env_bool("PALIER_INSPECT"), restore=restore, query=query,
+            wake=self._wake, inspect=self._inspect, restore=restore, query=query,
         )
         self.generation = uuid.uuid4().hex
         self.revision = 0
@@ -188,6 +188,11 @@ class Runner(threading.Thread):
                 pass  # ok: runner will observe self._closed on next wakeup
 
     def run(self) -> None:
+        # Loopback alone does not prove development: a proxy can sit in front.
+        with observing(print_details if self._inspect else None):
+            self._run()
+
+    def _run(self) -> None:
         try:
             if not self._closed.is_set():
                 self._timed(self.session.run)
@@ -251,9 +256,9 @@ class Runner(threading.Thread):
         start = time.perf_counter()
         try:
             action(*args)
-        except Exception:  # noqa: BLE001 - contain app failures in this session
+        except Exception as exc:  # noqa: BLE001 - contain app failures in this session
             self.session.last_cancelled = True
-            traceback.print_exc()
+            (print_details if self._inspect else print_location)(exc)
         finally:
             base = self.revision
             if not self.session.last_cancelled:
@@ -368,7 +373,7 @@ class Worker:
                 self.program = Program.load(self.path, worker=self._async_worker)
             except (ValueError, OSError) as exc:
                 # A bad edit must stop serving the old data, not the watcher.
-                self.program = Program(self.path, self.program.project, None, error_props(exc))
+                self.program = Program(self.path, self.program.project, None, without_frames(exc))
             self.pipe.send({"op": "invalidate", "sid": "*"})
             for runner in list(self.runners.values()):
                 runner.inbox.put(("reload", self.program))

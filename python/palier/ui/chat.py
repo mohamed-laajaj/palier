@@ -22,7 +22,7 @@ from ._chat_run import ChatBlock, ChatTurn, Item, Output
 from .extras import UploadedFile
 from .jobs import Context, Jobs, Result
 from .recovery import PackedLimitError
-from .screen import Screen, current, error_props
+from .screen import Screen, current
 
 if TYPE_CHECKING:
     from ._chat_history import History
@@ -471,7 +471,7 @@ class Conversation:
                     with screen.mount(owner, path=slot):
                         block._mount(slot)
                 except (Exception, SystemExit) as exc:  # noqa: BLE001 - render only this block's error
-                    screen.element("error", error_props(exc))
+                    screen.failure(exc)
         finally:
             screen.prefix, screen.parents = old
 

@@ -111,7 +111,7 @@ def test_component_invalid_number_is_a_leaf_error_and_recovers(tmp_path, mount):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_command_survives_navigation_and_announces_completion(mount, monkeypatch, fail):
+def test_command_survives_navigation_and_announces_completion(mount, causes, monkeypatch, fail):
     gate = SimpleNamespace(
         entered=threading.Event(), release=threading.Event(), effects=[], fail=fail
     )
@@ -141,7 +141,8 @@ def test_command_survives_navigation_and_announces_completion(mount, monkeypatch
     app.settle()
     assert gate.effects == ([] if fail else ["payment"])
     (notice,) = [o for o in ops if o["op"] == "toast"]
-    assert ("payment refused" in notice["body"]) == fail
+    assert notice["body"] == ("Command failed." if fail else "Command completed.")
+    assert [str(error) for _, error in causes] == (["payment refused"] if fail else [])
     assert not app.screen.jobs.active
 
 

@@ -17,6 +17,7 @@ import pyarrow as pa
 
 from . import __version__
 from .config import load_project
+from .diagnostics import observing
 from .hashing import csp_sha256_b64
 from .ui.snapshot import SnapshotError, capture
 
@@ -1213,10 +1214,13 @@ def export_html(
             if script_dir not in sys.path:
                 sys.path.insert(0, script_dir)
                 added_sys_path = script_dir
+        causes: list[str] = []
         try:
-            screen = capture(source, path, project, emit, query, timeout)
+            with observing(lambda error, _: causes.append(f"{type(error).__name__}: {error}")):
+                screen = capture(source, path, project, emit, query, timeout)
         except SnapshotError as exc:
-            raise ExportScriptError(str(exc)) from exc
+            # No report is written. Tell the caller, who ran the script, why.
+            raise ExportScriptError(" ".join(dict.fromkeys([str(exc), *causes]))) from exc
     finally:
         if added_sys_path is not None:
             sys.path.remove(added_sys_path)

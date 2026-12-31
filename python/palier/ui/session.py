@@ -11,10 +11,11 @@ from types import CodeType
 from typing import Any
 
 from ..config import Project, load_project
+from ..diagnostics import without_frames
 from ..reactive import State
 from ..user import UserContext
 from .jobs import Broker, WorkerLoop
-from .screen import Props, Screen, error_props
+from .screen import Props, Screen
 
 Changes = dict[State[Any], Any] | Callable[[], None]
 
@@ -24,7 +25,7 @@ class Program:
     path: Path
     project: Project
     code: CodeType | None
-    error: Props | None = None
+    error: BaseException | None = None
     broker: Broker = field(default_factory=Broker, compare=False, repr=False)
 
     @classmethod
@@ -33,7 +34,7 @@ class Program:
         try:
             code = compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
         except (OSError, UnicodeError, SyntaxError) as exc:
-            return cls(path, project, None, error_props(exc), Broker(worker))
+            return cls(path, project, None, without_frames(exc), Broker(worker))
         return cls(path, project, code, broker=Broker(worker))
 
 
@@ -93,7 +94,7 @@ class ReactiveSession:
         try:
             with screen.mount():
                 if program.code is None:
-                    screen.element("error", program.error or {})
+                    screen.failure(program.error or RuntimeError("No source was compiled."))
                 else:
                     namespace = {"__name__": "__main__", "__file__": str(program.path)}
                     exec(program.code, namespace)  # noqa: S102 - the local app is the entry point
@@ -105,7 +106,7 @@ class ReactiveSession:
             # script must not kill the worker or prevent a later source reload.
             screen.close()
             screen = self._new_screen()
-            screen.element("error", error_props(exc))
+            screen.failure(exc)
         return screen
 
     def begin_run(self) -> None:

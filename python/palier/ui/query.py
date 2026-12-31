@@ -14,6 +14,7 @@ from copy import deepcopy
 from typing import Any, Literal, TypeVar, cast, overload
 
 from ..cache import _seconds
+from ..diagnostics import Refusal, public_message, report
 from ..reactive import Derived, ReactiveError, Signal, State
 from ..reactive.identity import reader_key
 from ..reactive.owner import Owner, current_owner
@@ -26,6 +27,10 @@ T = TypeVar("T")
 Scope = Literal["session", "user", "global"]
 command_queries: ContextVar[dict[Any, Result] | None] = ContextVar("palier_command_queries", default=None)
 Inputs = Mapping[str, Any] | Callable[[], Mapping[str, Any]]
+
+
+class QueryUnavailable(Refusal, ReactiveError):
+    public = "Query unavailable at command dispatch. Bind it to button args=."
 
 
 def _duration(value: float | str) -> float:
@@ -64,8 +69,9 @@ class Query(Derived[T]):
             raise TypeError("Use @stream with an async generator.")
         if current_owner().island:
             raise ReactiveError("A chat block needs frozen data, not a live query.")
-        exporting = current().exporting
-        jobs = self._jobs = current().jobs
+        screen = current()
+        exporting = screen.exporting
+        jobs = self._jobs = screen.jobs
         user = jobs.user
         principal: object = jobs.scope
         if scope == "user" and user.authenticated and user.id:
@@ -166,7 +172,15 @@ class Query(Derived[T]):
         self.owner.on_resume(self._resume)
         self.loading = Derived(lambda: not status().done)
         self.stale = Derived(lambda: status().stale)
-        self.error = Derived(lambda: str(exc) if (exc := status().error) else None)
+
+        def failure() -> str | None:
+            error = status().error
+            if error is None:
+                return None
+            report(error)
+            return public_message(error, french=screen.french)
+
+        self.error = Derived(failure)
 
     def __call__(self) -> T:
         snapshot = command_queries.get()
@@ -175,9 +189,9 @@ class Query(Derived[T]):
         # Async commands cannot touch the live graph from the worker loop.
         result = snapshot.get(self)
         if result is None or result.pending or result.stale:
-            raise ReactiveError("Query unavailable at command dispatch. Bind it to button args=.")
+            raise QueryUnavailable
         if result.error:
-            raise ReactiveError(str(result.error))
+            raise ReactiveError(str(result.error)) from result.error
         return cast(T, deepcopy(result.value))
 
     def data(self) -> T:

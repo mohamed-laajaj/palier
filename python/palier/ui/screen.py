@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from ..config import Project
 from ..dataset.parquet import source_revision
 from ..design import Theme, load_theme, theme_to_payload
+from ..diagnostics import public_message, report
 from ..reactive import Owner, ReactiveError, Runtime, Signal, State, observe
 from ..reactive.owner import current_owner
 from ..user import UserContext
@@ -50,13 +51,6 @@ class TableRoot:
     version: int
     ref: str
     keys: Sequence[Any]
-
-
-def error_props(error: BaseException) -> Props:
-    props: Props = {"body": f"{type(error).__name__}: {error}"}
-    if isinstance(error, SyntaxError):
-        props["line"] = error.lineno
-    return props
 
 
 class Screen:
@@ -165,6 +159,10 @@ class Screen:
         finally:
             self.bound_defaults = previous
             _active.reset(token)
+
+    def failure(self, error: BaseException) -> None:
+        """Replace what could not be mounted, without saying why on the visitor's side."""
+        report(error, self.element("error", {"body": public_message(error, french=self.french)}))
 
     def reserve(self) -> tuple[int, ...]:
         return (*self.prefix, next(self._indices))
@@ -288,7 +286,8 @@ class Screen:
                         result["_stale"] = True
                     op = {**base, "props": result}
             except Exception as exc:  # noqa: BLE001 - a bad formula replaces only its own leaf
-                result = error_props(exc)
+                report(exc, ident)
+                result = {"body": public_message(exc, french=self.french)}
                 op = {**base, "kind": "error", "widget": False, "props": result}
             if span is not None:
                 result["span"] = span

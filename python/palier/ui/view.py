@@ -9,7 +9,7 @@ from typing import Any
 from ..reactive import Owner, ReactiveError, Signal, State
 from ..reactive.owner import current_owner
 from ..reactive.signal import _Pending, structural_reads
-from .screen import current, error_props
+from .screen import current
 
 
 class _Branch:
@@ -69,7 +69,7 @@ class _Branch:
                     if waiting:
                         screen.element("spinner", {"body": "Chargement…" if screen.french else "Loading…"})
                     else:
-                        screen.element("error", error_props(exc))
+                        screen.failure(exc)
             self.reads = {s: v for s, v in self.reads.items() if not s.owner.disposed}
             self.child.guards = tuple(s.id for s in self.reads)
             for source in self.reads:
@@ -170,7 +170,7 @@ class _RetainedPanel:
                     if waiting:
                         screen.element("spinner", {"body": "Chargement…" if screen.french else "Loading…"})
                     else:
-                        screen.element("error", error_props(exc))
+                        screen.failure(exc)
             self.reads = {s: v for s, v in self.reads.items() if s is not self.active and not s.owner.disposed}
             self.child.guards = (self.active.id, *(s.id for s in self.reads))
             for source in self.reads:

@@ -420,9 +420,9 @@ def reservations(browser, folder):
         wait(a, 19)
         a.get_by_text("Python · Seat 1 booked").wait_for()
         b.get_by_role("button", name=reserve).click()
-        b.locator(".pal-command [role=alert]", has_text="Seat already booked").wait_for()
+        b.get_by_role("alert").filter(has_text="Seat already booked").wait_for()
+        wait(b, 19)  # The refusal refreshed the availability
         b.get_by_role("button", name="Refresh").click()
-        wait(b, 19)
         b.get_by_role("button", name=reserve).click()
         wait(b, 18)
         b.get_by_text("Python · Seat 2 booked").wait_for()

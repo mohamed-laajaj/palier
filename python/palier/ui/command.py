@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any, Literal, overload
 
+from ..diagnostics import Refusal, public_message, report
 from ..reactive import Derived, Signal, State
 from ..reactive.owner import acting, current_owner
 from ..reactive.signal import _Pending, command_runtime
@@ -61,32 +62,30 @@ class Command:
         positional, named = self._arguments(args, ctx)
         return self._func(*positional, **named)
 
-    def _proposal_error(self, uncertain: bool) -> str:
-        # A dashboard button can share the proposal's command. Its error
-        # binding must not echo private arguments via an exception message.
+    def _failure(self, error: BaseException, uncertain: bool) -> str:
+        # Shared by buttons, completion notices and chat proposals. An
+        # exception message can echo private arguments: never publish it.
+        report(error)
+        if isinstance(error, Refusal):
+            return public_message(error)
         if uncertain:
             return "Issue indéterminée." if self.screen.french else "Outcome unknown."
         return "La commande a échoué." if self.screen.french else "Command failed."
 
     def _finish(self, outcome: Result, *, proposal: bool = False) -> None:
         self._ticket = None
+        error = None if outcome.error is None else self._failure(outcome.error, outcome.uncertain)
         # A command belongs to the session, not the page that launched it.
         # Jobs.close() still cancels outstanding work at session shutdown.
         if (self.pending.owner.disposed or self.pending.owner.suspended) and not proposal:
-            fr = self.screen.french
-            if outcome.error is not None:
-                body = ("Commande échouée : " if fr else "Command failed: ") + str(outcome.error)
-            else:
-                body = "Commande terminée." if fr else "Command completed."
-            self.screen.notices.append({"op": "toast", "body": body, "icon": "⚠" if outcome.error else "✓"})
+            body = error or ("Commande terminée." if self.screen.french else "Command completed.")
+            self.screen.notices.append({"op": "toast", "body": body, "icon": "⚠" if error else "✓"})
         if not self.pending.owner.disposed:
             self.pending.set(False)
-            if outcome.error is None:
-                self.error.set(None)
+            self.error.set(error)
+            if error is None:
                 self.result.set(outcome.value)
-            else:
-                self.error.set(self._proposal_error(outcome.uncertain) if proposal else str(outcome.error))
-        if outcome.error is None:
+        if error is None:
             for query in self._targets:
                 owner = query.frame.owner if isinstance(query, Warehouse) else query.owner
                 if not owner.disposed:
@@ -141,7 +140,7 @@ class Command:
                 complete("unknown" if runtime.failure or uncertain else "failed")
             if runtime.failure:
                 return  # The session will replace the entire damaged screen.
-            self.error.set(self._proposal_error(uncertain) if complete else f"{type(exc).__name__}: {exc}")
+            self.error.set(self._failure(exc, uncertain))
         else:
             if complete:
                 complete("done")

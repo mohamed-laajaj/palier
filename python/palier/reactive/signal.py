@@ -18,6 +18,7 @@ from struct import pack
 from time import perf_counter_ns
 from typing import Any, Generic, TypeVar, cast
 
+from ..diagnostics import Refusal
 from .owner import Owner, ReactiveError, current_owner, evaluating
 
 T = TypeVar("T")
@@ -29,6 +30,10 @@ structural_reads: ContextVar[tuple[Owner, dict[Signal[Any], int]] | None] = Cont
 # Only the synchronous command dispatcher may read without subscribing.
 command_runtime: ContextVar[Any] = ContextVar("palier_command_runtime", default=None)
 StructuralUpdate = Callable[[], Callable[[], None] | None]
+
+
+class ValuePending(Refusal, ReactiveError):
+    public = "This value is pending."
 
 
 class _Pending(BaseException):
@@ -127,7 +132,7 @@ class Signal(Generic[T]):
             raise ReactiveError("Use signal() instead of peek() inside @derived.")
         self._pull()
         if self._value is _PENDING:
-            raise ReactiveError("This value is pending.")
+            raise ValuePending
         return self._result()
 
     def _result(self) -> T:
@@ -140,6 +145,8 @@ class Signal(Generic[T]):
                 failure = self._error
             if failure is self._error:
                 raise ReactiveError(f"Calculation {self.id} failed.") from self._error
+            if self._error.__cause__ is not None:
+                failure.__cause__ = self._error.__cause__  # copy() drops the reason
             raise failure
         return cast(T, self._value)
 

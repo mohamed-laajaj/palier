@@ -163,7 +163,12 @@ function slider(props, ctx) {
   const id = `c${++serial}`;
   const send = throttled(ctx.send);
   const shown = h("output", { class: "slider-value" });
-  const input = h("input", { type: "range", id, oninput: () => { show(); send(Number(input.value)); } });
+  let followingLink = false;
+  const input = h("input", { type: "range", id, oninput: () => {
+    followingLink = false;
+    show();
+    send(Number(input.value));
+  } });
   const track = h("div", { class: "slider single" }, input);
   const node = field(props, track, id, shown);
   function show() {
@@ -173,16 +178,22 @@ function slider(props, ctx) {
     track.style.setProperty("--from", 0);
     track.style.setProperty("--to", max === min ? 0 : (value - min) / (max - min));
   }
+  function cancelPending() {
+    send.cancel();
+    // History wins even with the pointer held. An older echo can still
+    // precede the navigation response, so wait for actual input to resume.
+    followingLink = true;
+  }
   function update(next, discarded = false) {
-    if (discarded) send.cancel();
+    if (discarded) cancelPending();
     if (next.label !== props.label) node.querySelector("label").replaceChildren(...inline(next.label));
     props = next;
     Object.assign(input, { min: next.min, max: next.max, step: next.step, disabled: next.disabled });
-    if (discarded || document.activeElement !== input || !input.matches(":active")) input.value = next.value;
+    if (followingLink || document.activeElement !== input || !input.matches(":active")) input.value = next.value;
     show();
   }
   update(props);
-  return { node, update, cancelPending: send.cancel, formatNumbers: show };
+  return { node, update, cancelPending, formatNumbers: show };
 }
 
 function textual(tag, type) {

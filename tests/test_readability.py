@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,6 +24,23 @@ def test_markdown_palette_meets_aa_in_light_and_dark_modes() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_offline_markdown_uses_the_contrast_checked_live_palette(tmp_path: Path) -> None:
+    dom = (ROOT / "server" / "web" / "dom.js").read_text(encoding="utf-8")
+
+    def palette(name: str) -> dict[str, str]:
+        block = dom.split(f"const {name} = {{", 1)[1].split("};", 1)[0]
+        return dict(re.findall(r'(\w+):\s*"([^"]+)"', block))
+
+    fg, bg = palette("MD_COLORS"), palette("MD_BG_COLORS")
+    assert set(fg) == set(bg) == {"red", "orange", "yellow", "green", "blue", "violet", "gray", "grey", "primary"}
+    text = " ".join(f":{name}[{name}] :{name}-background[{name}]" for name in fg)
+    html, stats = export_html(f"import palier as p\np.markdown({text!r})\n", str(tmp_path / "app.py"), strict=True)
+    assert not stats["warnings"]
+    for name in fg:
+        assert f'class="md-color" style="color:{fg[name]}">{name}</span>' in html
+        assert f'class="md-badge" style="background:{bg[name]};color:{fg[name]};' in html
 
 
 def test_css_contains_unbreakable_prose_without_breaking_code_or_tables() -> None:

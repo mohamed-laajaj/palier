@@ -173,7 +173,7 @@ def reactive(browser):
     with serve(examples / "app.py", inspect=True) as url, client(browser, url) as page:
         slider = page.locator('input[type="range"]')
         slider.wait_for()
-        assert page.locator(".metric-value").inner_text() == "100.00 €"
+        assert page.locator(".metric-value").inner_text() == "100.00\u00a0€"
         page.evaluate("window.originalTitle = document.querySelector('main h1')")
         page.evaluate("""() => {
             history.pushState({}, "", "?x=1");
@@ -181,15 +181,15 @@ def reactive(browser):
         }""")
         page.wait_for_url(url + "/")
         slider.press("ArrowRight")
-        page.locator(".metric-value", has_text="125.00 €").wait_for()
+        page.locator(".metric-value", has_text="125.00\u00a0€").wait_for()
         price = page.locator('input[type="number"]')
         price.fill("-1")
         price.blur()
         assert page.locator(".field-error").inner_text() == "Minimum: 0. Results unchanged."
-        assert page.locator(".metric-value").inner_text() == "125.00 €"
+        assert page.locator(".metric-value").inner_text() == "125.00\u00a0€"
         price.fill("30")
         price.press("Enter")
-        page.locator(".metric-value", has_text="150.00 €").wait_for()
+        page.locator(".metric-value", has_text="150.00\u00a0€").wait_for()
         assert page.evaluate("window.originalTitle && window.originalTitle === document.querySelector('main h1')")
         page.locator("#execution-inspector summary").click()
         cost = page.locator("#execution-inspector .execution-cost").inner_text()
@@ -209,7 +209,7 @@ def reactive(browser):
         page.locator("select").select_option("South")
         page.locator(".rows .row", has_text="South").nth(3).wait_for()
         assert page.locator(".rows .row").count() == 4
-        assert page.locator(".metric-value").first.inner_text().replace(",", "") == "3250.00 €"
+        assert page.locator(".metric-value").first.inner_text().replace(",", "") == "3250.00\u00a0€"
         assert page.locator(".metric-value").nth(1).inner_text() == "4"
         page.locator(".chart svg").first.wait_for()
         sales_layout = layout(page)
@@ -378,7 +378,7 @@ def offline(browser, folder):
         page.on("request", lambda r: trace.append(r.url) if not r.url.startswith(("file:", "data:")) else None)
         export_script_to_html(script, target, query={**params, "chart": ["true"]}, strict=True)
         page.goto(target.as_uri())
-        assert page.locator(".metric-value").inner_text() == "900.00 €"
+        assert page.locator(".metric-value").inner_text() == "900.00\u00a0€"
         assert page.locator("main svg").count()
         target = folder / "orders.html"
         export_script_to_html(script, target, query={**params, "tab": ["Orders"]}, strict=True)

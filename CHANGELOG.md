@@ -2,6 +2,15 @@
 
 [Français](docs/fr/CHANGELOG.md) · [Getting started](README.md)
 
+## Unreleased
+
+- Commands no longer use a quote invalidated while a panel was hidden. A pending or stale quote can refuse the action: wait for a fresh value and check the receipt before retrying.
+- Export refuses source aliases and ambiguous column names instead of overwriting a source or merging columns. Strict HTML also refuses missing component fallbacks and unresolved Markdown destinations. Pass a text `fallback=` to `p.component` for offline reports.
+- Browser recovery checks identity before restoring edits. After switching accounts or losing continuity, expect a clean session. An expiring JWT now closes its open socket at expiry. Set `PALIER_JWT_REQUIRE_EXP=1` to require an expiry for HS256 too.
+- Visitor errors carry a reference rather than private exception details. Use local inspection to diagnose them. On forced shutdown verify business receipts; in-flight writes are not retried.
+- Signals refuse accidental string interpolation. Read a signal inside a view or derived calculation; pass command inputs explicitly. The package now includes `py.typed`. Review the [compatibility notes](docs/COMPATIBILITY.md) and [dependency floors](docs/DEPENDENCIES.md) before upgrading, including PyArrow 26.0.1.
+- Updated chart labels, keyboard navigation, narrow layouts and report accessibility. New checks cover wheels, native notices, offline use and rollback. See the [operator guide](docs/OPERATIONS.md).
+
 ## 1.0.1 — 2026-12-31
 
 - Install Palier from PyPI with `python -m pip install palier`. The release includes native wheels for macOS, Windows and Linux, plus a source archive.

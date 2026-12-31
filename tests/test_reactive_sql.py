@@ -68,7 +68,7 @@ def test_duckdb_fuses_kpis_and_never_materializes_the_source(mount, monkeypatch,
     assert not work.table_bytes and not work.scans
 
 
-def test_bounded_projection_controls_exports_and_denies_anonymous_policy(mount, tmp_path):
+def test_bounded_projection_controls_exports_and_denies_anonymous_policy(mount, error_detail, tmp_path):
     duckdb = pytest.importorskip("duckdb")
     path = tmp_path / "sales.db"
     with duckdb.connect(str(path)) as db:
@@ -97,7 +97,7 @@ def test_bounded_projection_controls_exports_and_denies_anonymous_policy(mount, 
         one = next(op for op in ops if op.get("id") == "k:one" and op.get("kind") == "dataframe")
         assert one["props"]["rows"] == int(allowed)
         if allowed:
-            assert any(o.get("kind") == "error" and "max_rows=1" in o["props"]["body"] for o in ops)
+            assert any(o.get("kind") == "error" and "max_rows=1" in error_detail(o) for o in ops)
 
 
 @pytest.mark.parametrize(("dialect", "marker"), [("bigquery", "@p1"), ("postgres", "$1"), ("duckdb", "?")])
@@ -298,7 +298,7 @@ def test_empty_postgres_projection_preserves_row_key_types(mount, monkeypatch):
     assert ops[-1]["props"]["columns"][0] == {"name": "id", "type": "int32"}
 
 
-def test_warehouse_cached_per_source_parameters_refresh_and_error_isolation(mount, tmp_path):
+def test_warehouse_cached_per_source_parameters_refresh_and_error_isolation(mount, error_detail, tmp_path):
     duckdb = pytest.importorskip("duckdb")
     for database, value in (("a", 10), ("b", 20)):
         with duckdb.connect(str(tmp_path / (database + ".db"))) as con:
@@ -330,7 +330,7 @@ def test_warehouse_cached_per_source_parameters_refresh_and_error_isolation(moun
     app.settle()
     work = app.screen.runtime.work
     assert metrics(ops) == {"CA": "10", "Count": "1", "Other": "20"}, ops
-    assert any(o.get("kind") == "error" and "typo_col" in o["props"]["body"] for o in ops)
+    assert any(o.get("kind") == "error" and "typo_col" in error_detail(o) for o in ops)
     assert work.sql_queries == 3
     for month in (2, 1):
         app.update(app.prepare({"k:month": month}))

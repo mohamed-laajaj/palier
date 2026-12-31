@@ -219,7 +219,7 @@ def test_strict_html_export_preserves_valid_tables_order_and_nulls(tmp_path: Pat
         assert payload["rows"] == expected_json_rows
 
 
-def test_mount_emits_error_without_table_buffer_on_collision(mount: Any) -> None:
+def test_mount_emits_error_without_table_buffer_on_collision(mount: Any, error_detail: Any) -> None:
     _, ops = mount(
         """
         import palier as p
@@ -232,7 +232,7 @@ def test_mount_emits_error_without_table_buffer_on_collision(mount: Any) -> None
     by_id = {op["id"]: op for op in ops if op["op"] == "set"}
     for key in ("k:bad_dict", "k:bad_rows", "k:bad_rev"):
         assert by_id[key]["kind"] == "error"
-        assert "unique column names" in by_id[key]["props"]["body"]
+        assert "unique column names" in error_detail(by_id[key])
         assert "ref" not in by_id[key]["props"]
 
     assert by_id["k:good"]["kind"] == "dataframe"

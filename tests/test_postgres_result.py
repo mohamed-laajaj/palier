@@ -190,7 +190,7 @@ def test_snapshot_pool_and_parquet_released_after_interrupted_exports(mount, dsn
         worker.release()
 
 
-def test_postgres_auto_small_and_duplicate_key_fail_closed(mount, dsn):
+def test_postgres_auto_small_and_duplicate_key_fail_closed(mount, error_detail, dsn):
     app, ops = mount(f"""
         import palier as p
         s = p.sql.postgres(dsn={dsn!r})
@@ -203,7 +203,7 @@ def test_postgres_auto_small_and_duplicate_key_fail_closed(mount, dsn):
         o.get("kind") == "dataframe" and o["props"]["result_backend"] == "arrow"
         for o in ops
     ), ops
-    assert any(o.get("kind") == "error" and "unique" in o["props"]["body"] for o in ops)
+    assert any(o.get("kind") == "error" and "unique" in error_detail(o) for o in ops)
     blob = next(o["blob"] for o in ops if o["op"] == "table")
     assert pa.ipc.open_stream(blob).read_all()["id"].to_pylist() == list(
         range(30, 0, -1)

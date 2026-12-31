@@ -219,7 +219,7 @@ def test_scatter_sample_is_order_independent_and_keeps_multiplicity(mount, wareh
         assert 2200 < a["series"][0]["values"].count(50) < 2600
 
 
-def test_scatter_validates_all_keys_and_groups_before_sampling(mount, warehouse):
+def test_scatter_validates_all_keys_and_groups_before_sampling(mount, error_detail, warehouse):
     warehouse("SELECT i, i%9999 AS id, CASE WHEN i=1 THEN 'nan'::DOUBLE ELSE i END AS k "
               "FROM range(10000) t(i)", max_rows=5)
     app, ops = mount("""
@@ -231,12 +231,12 @@ def test_scatter_validates_all_keys_and_groups_before_sampling(mount, warehouse)
             p.scatter(d,x="i",y="id",color="i")
     """)
     app.settle(15)
-    errors = [op["props"]["body"] for op in ops if op.get("kind") == "error"]
+    errors = [error_detail(op) for op in ops if op.get("kind") == "error"]
     assert sum("unique" in e for e in errors) == 4, errors
     assert sum("Too many color" in e for e in errors) == 2, errors
 
 
-def test_row_guard_still_rejects_oversized_results_instead_of_truncating(mount, warehouse):
+def test_row_guard_still_rejects_oversized_results_instead_of_truncating(mount, error_detail, warehouse):
     warehouse("SELECT i, i%2 AS x FROM range(10) t(i)", max_rows=2)
     app, ops = mount("""
         import palier as p, _facts
@@ -247,7 +247,7 @@ def test_row_guard_still_rejects_oversized_results_instead_of_truncating(mount, 
         p.bullet(d, x="x", y="i", target=10)
     """)
     app.settle(15)
-    errors = [op["props"]["body"] for op in ops if op.get("kind") == "error"]
+    errors = [error_detail(op) for op in ops if op.get("kind") == "error"]
     assert sum("max_rows=2" in e for e in errors) == 4, errors
 
 

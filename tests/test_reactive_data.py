@@ -182,20 +182,20 @@ def test_row_selection_follows_ids_not_positions_and_sends_no_second_table(mount
 
 
 @pytest.mark.parametrize("ids", [[1, 1], [1, None], [0.1, 0.2]])
-def test_invalid_row_keys_are_never_selectable(mount, ids):
+def test_invalid_row_keys_are_never_selectable(mount, error_detail, ids):
     app, ops = mount(f"""
         import palier as p
         import pyarrow as pa
         p.table(pa.table({{"id":{ids!r}}}), row_key="id", key="t")
         p.text("Healthy sibling")
     """)
-    assert ops[1]["kind"] == "error" and "row_key" in ops[1]["props"]["body"]
+    assert ops[1]["kind"] == "error" and "row_key" in error_detail(ops[1])
     assert ops[2]["props"]["body"] == "Healthy sibling"
     with pytest.raises(ValueError):
         app.prepare({"k:t": {"selection": {"rows": []}}})
 
 
-def test_named_and_automatic_measures_fuse_widen_sums_and_isolate_bad_columns(mount):
+def test_named_and_automatic_measures_fuse_widen_sums_and_isolate_bad_columns(mount, error_detail):
     app, ops = mount(
         """
         import palier as p
@@ -212,7 +212,7 @@ def test_named_and_automatic_measures_fuse_widen_sums_and_isolate_bad_columns(mo
         inspect=True,
     )
     assert metrics(ops) == {"Rows": "2", "Total": "4000000000", "Total again": "4000000000"}
-    assert "missing" in next(op["props"]["body"] for op in ops if op.get("kind") == "error")
+    assert "missing" in next(error_detail(op) for op in ops if op.get("kind") == "error")
     assert leaf(ops, "chart")["series"][0]["values"] == [4_000_000_000]
     assert work(app)["aggregate_plans"] == 1 and work(app)["aggregates"] == 2
 

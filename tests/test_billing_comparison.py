@@ -190,10 +190,10 @@ def test_swapped_periods_and_personal_views_are_session_local(mount, demo):
         ),
     ],
 )
-def test_bad_presentation_options(mount, expr, expected):
+def test_bad_presentation_options(mount, error_detail, expr, expected):
     pytest.importorskip("polars")
     _, ops = mount("import palier as p\n" + expr)
-    assert any(o.get("kind") == "error" and expected in o["props"]["body"] for o in ops)
+    assert any(o.get("kind") == "error" and expected in error_detail(o) for o in ops)
 
 
 def test_comparison_export_keeps_meaning_and_omits_interactions(tmp_path):

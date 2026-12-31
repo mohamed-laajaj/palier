@@ -14,7 +14,25 @@ def causes():
 
 
 @pytest.fixture
-def mount(tmp_path, causes):
+def reported_errors():
+    return {}
+
+
+@pytest.fixture
+def error_detail(reported_errors):
+    """Check the private cause for this exact public error, never a later one with the same id."""
+    def describe(op):
+        assert op["kind"] == "error"
+        original, cause = reported_errors[id(op)]
+        assert original is op
+        assert op["props"]["body"].startswith(("This content could not be loaded.", "Ce contenu n’a pas pu être chargé."))
+        return f"{type(cause).__name__}: {cause}"
+
+    return describe
+
+
+@pytest.fixture
+def mount(tmp_path, causes, reported_errors):
     """Capture the exact operations received by the visitor; causes are separate."""
     from palier.ui.session import Program, ReactiveSession
 
@@ -26,6 +44,10 @@ def mount(tmp_path, causes):
         def record(op):
             if publish is not None:
                 publish(op)
+            if op.get("kind") == "error":
+                cause = next((exc for ident, exc in reversed(causes) if ident == op["id"]), None)
+                if cause is not None:
+                    reported_errors[id(op)] = (op, cause)
             ops.append(op)
 
         path = tmp_path / "app.py"

@@ -225,10 +225,10 @@ def test_raw_bar_totals_and_linked_point_target(mount):
     ('p.line(d, x="x", y="v", y_ref=float("nan"))', "finite"),
     ('p.heatmap(d, x="x", y="s", value="v", select="x")', "select="),
 ])
-def test_bad_inputs_fail_explicitly(mount, expr, message):
+def test_bad_inputs_fail_explicitly(mount, error_detail, expr, message):
     app, ops = mount("import palier as p\nd = p.data([dict(x=0,s='a',v=-1),dict(x=0,s='b',v=2)])\n" + expr)
     app.settle()
-    assert any(o.get("kind") == "error" and message in o["props"]["body"] for o in ops)
+    assert any(o.get("kind") == "error" and message in error_detail(o) for o in ops)
 
 
 def test_laboratory_balances_and_strict_snapshot(tmp_path, mount):

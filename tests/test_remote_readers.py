@@ -257,7 +257,7 @@ def test_bigquery_arrow_preserves_date_numeric_bignumeric_and_nested_struct(
     "reason", ["Storage unavailable", "Incomplete BigQuery result"]
 )
 def test_bigquery_partial_storage_error_never_restarts_or_publishes_a_prefix(
-    mount, monkeypatch, reason
+    mount, error_detail, monkeypatch, reason
 ):
     closed = []
 
@@ -277,7 +277,7 @@ def test_bigquery_partial_storage_error_never_restarts_or_publishes_a_prefix(
     """)
     app.settle()
     assert len(sent) == 1 and closed == [1] and not app.screen.results
-    assert any(reason in o.get("props", {}).get("body", "") for o in ops)
+    assert any(reason in error_detail(o) for o in ops if o.get("kind") == "error")
 
 
 def test_cancelling_a_blocked_storage_read_interrupts_transport_and_job(monkeypatch):

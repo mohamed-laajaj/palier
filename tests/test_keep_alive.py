@@ -106,14 +106,14 @@ def test_navigation_keep_alive_is_lazy_suspends_hidden_and_revisits_with_zero_wo
     assert log.computes == {"orders": 3, "products": 2, "returns": 0}
 
 
-def test_tabs_keep_alive_contracts_decorators_and_parent_disposal(mount, monkeypatch):
+def test_tabs_keep_alive_contracts_decorators_and_parent_disposal(mount, error_detail, monkeypatch):
     for expr, message in [
         ('p.tabs(["A", "B"], keep_alive=True)', "lazy=True"),
         ('p.tabs(["A", "B"], lazy=True, keep_alive=1)', "booleans"),
         ('p.navigation({"A": lambda: None}, keep_alive="yes")', "boolean"),
     ]:
         _, ops = mount("import palier as p\n" + expr)
-        assert any(op.get("kind") == "error" and message in op["props"]["body"] for op in ops), ops
+        assert any(op.get("kind") == "error" and message in error_detail(op) for op in ops), ops
 
     hits = SimpleNamespace(a=0, b=0)
     monkeypatch.setitem(sys.modules, "_ka_tabs", hits)

@@ -44,7 +44,7 @@ jobs:
           docker run --rm -i -v "$PWD:/project" -w /project \
             quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail <<'SCRIPT'
           export PATH="/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH"
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.95.0
           python -m pip install uv
           export AUDITWHEEL_PLAT=manylinux_2_28_x86_64
           python tools/native/build_wheel.py
@@ -68,6 +68,7 @@ jobs:
             --out "${meta_dir}/precheck-${RUNNER_OS}.json"
           python -m pip install twine "websockets>=14"
           python -m twine check --strict dist/*.whl dist/*.tar.gz
+          python tools/native/third_party_notices.py --check-wheel dist/*.whl
           options=(--report "${meta_dir}/wheel-check-${RUNNER_OS}.json")
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             python -m pip install playwright

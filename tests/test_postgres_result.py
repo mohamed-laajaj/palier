@@ -627,3 +627,107 @@ def test_postgres_empty_reads_expire_after_root_loss_while_admitted_reader_finis
             with pytest.raises(HTTPError) as err:
                 _get(endpoint)
             assert err.value.code == 410, endpoint
+
+
+@pytest.mark.parametrize("sqlstate", ["22023", "42704", "55000"])
+def test_postgres_snapshot_sqlstates_retire_as_expired(sqlstate):
+    """PG <= 17 (22023), PG 18+ (42704) and mid-exit races (55000) all retire as Expired."""
+    from contextlib import asynccontextmanager
+
+    from palier.dataset.sql import Statement
+    from palier.ui.jobs import CancelToken, Context
+    from palier.ui.remote_postgres import PostgresResult
+    from palier.ui.results import Expired, ResultBuilder
+    from palier.user import UserContext
+
+    class FakePgError(Exception):
+        def __init__(self, code: str) -> None:
+            super().__init__(code)
+            self.sqlstate = code
+
+    class FakeCon:
+        @asynccontextmanager
+        async def transaction(self, **_kwargs):
+            yield
+
+        async def execute(self, sql: str):
+            assert sql.startswith("SET TRANSACTION SNAPSHOT ")
+            raise FakePgError(sqlstate)
+
+    class FakePool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield FakeCon()
+
+    root_closed = False
+
+    class FakeRoot:
+        def is_closed(self) -> bool:
+            return root_closed
+
+        def terminate(self) -> None:
+            nonlocal root_closed
+            root_closed = True
+
+    schema = pa.schema([("id", pa.int64())])
+    builder = ResultBuilder(Context(UserContext(), CancelToken()), "id", 0, 8192, (("id", False, True),))
+    res = PostgresResult(
+        schema, builder, FakeRoot(), "00000001-00000001-1", FakePool(), (), lambda *a: None, Statement("SELECT 1", ())
+    )
+
+    async def run():
+        with pytest.raises(Expired):
+            async with res.transaction():
+                pass
+
+    asyncio.run(run())
+    assert res.expired
+
+
+def test_postgres_snapshot_unrelated_sqlstate_is_not_swallowed_as_expired():
+    """Permission or server errors on SET TRANSACTION SNAPSHOT stay real errors without retiring."""
+    from contextlib import asynccontextmanager
+
+    from palier.dataset.sql import Statement
+    from palier.ui.jobs import CancelToken, Context
+    from palier.ui.remote_postgres import PostgresResult
+    from palier.ui.results import ResultBuilder
+    from palier.user import UserContext
+
+    class FakePgError(Exception):
+        sqlstate = "42501"
+
+    class FakeCon:
+        @asynccontextmanager
+        async def transaction(self, **_kwargs):
+            yield
+
+        async def execute(self, _sql: str):
+            raise FakePgError("permission denied")
+
+    class FakePool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield FakeCon()
+
+    class FakeRoot:
+        def is_closed(self) -> bool:
+            return False
+
+        def terminate(self) -> None:
+            pass
+
+    schema = pa.schema([("id", pa.int64())])
+    builder = ResultBuilder(Context(UserContext(), CancelToken()), "id", 0, 8192, (("id", False, True),))
+    res = PostgresResult(
+        schema, builder, FakeRoot(), "00000001-00000001-1", FakePool(), (), lambda *a: None, Statement("SELECT 1", ())
+    )
+
+    async def run():
+        with pytest.raises(FakePgError):
+            async with res.transaction():
+                pass
+
+    asyncio.run(run())
+    assert not res.expired
+

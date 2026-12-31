@@ -879,15 +879,17 @@ def test_workflows_enforce_same_sha_qualification_and_explicit_artifact_selectio
     assert "release_check: true" in qualify_job
     assert "id-token: write" not in qualify_job
 
-    # build job captures pre-check snapshot AFTER auditwheel and BEFORE twine/check_wheel, then binds record.
+    # build job captures pre-check snapshot AFTER auditwheel and BEFORE twine/notices/check_wheel, then binds record.
     build_job = _extract_job_block(rel_text, "build")
     assert "id-token: write" not in build_job
+    assert "--default-toolchain 1.95.0" in build_job
     snap_pos = build_job.index("tools/native/release_gate.py snapshot")
     audit_pos = build_job.index("auditwheel repair")
     twine_pos = build_job.index("twine check --strict")
+    notices_pos = build_job.index("tools/native/third_party_notices.py --check-wheel dist/*.whl")
     check_pos = build_job.index("tools/native/check_wheel.py dist/*.whl")
     record_pos = build_job.index("tools/native/release_gate.py record")
-    assert audit_pos < snap_pos < twine_pos < check_pos < record_pos
+    assert audit_pos < snap_pos < twine_pos < notices_pos < check_pos < record_pos
     assert "--precheck " in build_job
     assert "precheck-${{ runner.os }}.json" in build_job
     assert "name: release-wheel-${{ runner.os }}" in build_job

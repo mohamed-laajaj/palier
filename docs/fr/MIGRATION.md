@@ -1,8 +1,20 @@
-# Passer à Palier 1.0
+# Migrer vers Palier
 
 [English](../MIGRATION.md) · [Accueil](README.md)
 
 Palier monte un graphe réactif par session. Il ne fournit plus de moteur compatible Streamlit.
+
+## De Palier 1.0 vers 1.1
+
+Palier 1.1.0 resserre les planchers de dépendances, l’usage des signaux, les exports stricts, la validation de configuration au démarrage et la reprise de session. Vérifiez ces points avant de passer de 1.0.x à 1.1.0 :
+
+1. **Dépendances** : montez `pyarrow` à `>=26.0.1` (et `numpy` à `>=2.0` si NumPy est installé). Pour BigQuery, passez `google-cloud-bigquery` à `>=3.35` (`>=3.47` avec `bigquery-storage`). Voir [les versions minimales](DEPENDENCIES.md).
+2. **Interpolation de signaux** : `str(signal)` et les chaînes formatées comme `f"{signal}"` lèvent désormais `ReactiveError`. Passez le signal directement à un composant de sortie, lisez `signal()` dans `@p.derived` ou `@p.view`, ou utilisez `repr(signal)` pour le diagnostic.
+3. **Menus à choix multiple** : `p.select(..., multiple=True)` refuse désormais la valeur sentinelle `"all"` dans ses options. Utilisez `p.ALL` ou `empty="all"` pour le filtre ouvert.
+4. **Commandes et panneaux suspendus** : une commande refuse un devis invalidé pendant que le panneau était masqué ou en attente. Attendez la valeur actualisée et vérifiez le reçu métier avant de relancer.
+5. **Exports et HTML strict** : l’export refuse un chemin de sortie qui désigne le script source ainsi que les noms de colonnes ambigus ou dupliqués. `palier export html --strict` refuse aussi `p.component` sans texte `fallback=` et les liens ou images Markdown non résolus.
+6. **Configuration au démarrage** : les booléens/nombres invalides ou le conflit entre `--run-timeout > 0` et `PALIER_ISOLATE_SESSIONS=0` arrêtent désormais le démarrage au lieu de retomber silencieusement sur la valeur par défaut. Voir [les notes de migration de configuration](CONFIGURATION.md#migration).
+7. **Authentification et reprise navigateur** : un JWT arrivé à échéance ferme son WebSocket (`4401`) ; définissez `PALIER_JWT_REQUIRE_EXP=1` pour exiger `exp` aussi en HS256. La reprise navigateur vide les saisies non envoyées en cas de changement d’identité ou de secret court/éphémère. Les erreurs affichées au visiteur portent une référence `E-…` au lieu du message privé de l’exception ; voir [les erreurs applicatives](ERRORS.md).
 
 ## Depuis une version de développement
 

@@ -11,7 +11,7 @@
 - Signals refuse accidental string interpolation. Read a signal inside a view or derived calculation; pass command inputs explicitly. The package now includes `py.typed`. Review the [compatibility notes](docs/COMPATIBILITY.md) and [dependency floors](docs/DEPENDENCIES.md) before upgrading, including PyArrow 26.0.1.
 - DuckDB `TIMESTAMP_NS` provenance is preserved across `.limit()` and XLSX export. Finite NumPy and Pandas numeric scalars are normalized across controls, charts and metrics, and large integer EUR amounts keep exact decimal precision.
 - Dynamic sliders keep DOM focus across bound updates, multiselect controls improve accessible labels and `Escape` dismissal, and Rust table search handles Unicode case folding and typed values. `palier run` cleans up temporary upload directories after abrupt server exits, app mounts run in isolated modules, and `dev` and floor profiles include `hatchling`.
-- Updated chart labels, keyboard navigation, narrow layouts and report accessibility. New checks cover wheels, native notices, offline use and rollback. See the [operator guide](docs/OPERATIONS.md).
+- Updated chart labels, keyboard navigation, narrow layouts and report accessibility. New checks cover wheels, native notices, offline use and rollback. See the [migration notes](docs/MIGRATION.md#from-palier-10-to-11) and [operator guide](docs/OPERATIONS.md).
 
 ## 1.0.1 — 2026-12-31
 

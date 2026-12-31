@@ -120,6 +120,7 @@ jobs:
         shell: bash
         run: |
           uv run --no-project tools/native/build_wheel.py
+          python tools/native/third_party_notices.py --check-wheel dist/*.whl
           python -m pip install "websockets>=14"
           options=(--report dist/wheel.json)
           if [[ "$RUNNER_OS" == "Linux" ]]; then

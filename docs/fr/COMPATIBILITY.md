@@ -42,14 +42,15 @@ Si le fournisseur de données renvoie `Any` ou `Unknown` (par exemple une table 
 
 ### Migration, contributions et publication
 
-- [Passer à Palier 1.0](MIGRATION.md) couvre les versions de développement et les prototypes antérieurs. Palier ne remplace pas directement Streamlit.
+- [Migrer vers Palier](MIGRATION.md) couvre le passage de 1.0.x à 1.1.0 ainsi que les versions de développement et les prototypes antérieurs. Palier ne remplace pas directement Streamlit.
 - Pour travailler sur les sources, suivez la section [Exemples disponibles dans les sources](README.md#exemples-disponibles-dans-les-sources), qui donne les commandes de contribution.
 - La section 5 de la licence s’applique aux contributions : sauf mention contraire de votre part, ce que vous proposez à l’intégration est sous la même licence.
+- Le signalement privé de vulnérabilités est activé sur le dépôt ; voir [SECURITY.md](../../SECURITY.md).
 - Le workflow de publication est prévu pour un tag `v*` conforme à la version de `pyproject.toml`. Il exige la qualification du même commit et des distributions vérifiées avant l’étape de publication de confiance. La configuration des comptes et autorisations est externe.
 
 ### Non déclaré
 
-Le projet ne déclare ni liste d’API stables ou expérimentales, ni règle de dépréciation, ni durée de prise en charge des versions, ni liste de mainteneurs, et **aucun canal privé de signalement de sécurité**. Ne publiez ni détail d’exploitation d’une faille, ni secret, ni donnée personnelle dans un lieu public.
+Le projet ne déclare ni liste d’API stables ou expérimentales, ni règle de dépréciation, ni durée de prise en charge des versions, ni liste de mainteneurs. Ne publiez ni détail d’exploitation d’une faille, ni secret, ni donnée personnelle dans un lieu public.
 
 ## Politique 1.x proposée, non adoptée
 
@@ -80,7 +81,7 @@ Les correctifs iraient uniquement à la dernière version 1.x, sans rétroportag
 ### Signalement
 
 - Défaut ordinaire : une issue sur le dépôt source, avec la version de Palier, la plateforme et une reproduction sur des données fictives.
-- Sécurité : activer le signalement privé de vulnérabilités du dépôt et le nommer dans un `SECURITY.md`. **Cette page ne le fait pas.** Tant qu’aucun canal privé n’existe, une issue publique peut seulement demander un contact privé, sans aucun détail technique.
+- Sécurité : utilisez le signalement privé de vulnérabilités GitHub décrit dans [SECURITY.md](../../SECURITY.md). N’ouvrez pas d’issue publique avec des détails d’exploitation.
 
 ### Contribution
 

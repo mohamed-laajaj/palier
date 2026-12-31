@@ -42,14 +42,15 @@ An untyped input such as a PyArrow table inferred as `Any` or `Unknown` can make
 
 ### Migration, contributions and publication
 
-- [Migrating to Palier 1.0](MIGRATION.md) covers development builds and earlier prototypes. Palier is not a drop-in Streamlit runtime.
+- [Migrating Palier](MIGRATION.md) covers upgrades from 1.0.x to 1.1.0 as well as development builds and earlier prototypes. Palier is not a drop-in Streamlit runtime.
 - To work on the source, follow [development](../README.md#development).
 - Section 5 of the license applies to contributions: unless you state otherwise, what you submit for inclusion is under the same license.
+- Private vulnerability reporting is enabled on the repository; see [SECURITY.md](../SECURITY.md).
 - The release workflow is designed for a `v*` tag matching the version in `pyproject.toml`. The same commit must qualify and the distributions must pass verification before trusted publishing. Account permissions and configuration are external.
 
 ### Not stated
 
-The project declares no stable or experimental API list, no deprecation rule, no supported-version window, no list of maintainers and **no private channel for security reports**. Do not publish exploit details, secrets or personal data in a public place.
+The project declares no stable or experimental API list, no deprecation rule, no supported-version window and no list of maintainers. Do not publish exploit details, secrets or personal data in a public place.
 
 ## Proposed 1.x policy, not adopted
 
@@ -80,7 +81,7 @@ Fixes would go to the latest 1.x release only, without backports. No response or
 ### Reporting
 
 - Ordinary defects: an issue on the source repository, with the Palier version, platform, and a reproduction using made-up data.
-- Security: enable private vulnerability reporting on the repository and name it in a `SECURITY.md`. **This is not done by this page.** Until a private channel exists, a public issue may only ask for a private contact, without any technical detail.
+- Security: use GitHub Private Vulnerability Reporting as described in [SECURITY.md](../SECURITY.md). Do not open a public issue with exploit details.
 
 ### Contributing
 

@@ -11,7 +11,7 @@
 - Les signaux refusent l’interpolation accidentelle dans une chaîne. Lisez le signal dans une vue ou un calcul dérivé ; passez explicitement les entrées des commandes. Le paquet inclut `py.typed`. Vérifiez la [compatibilité](COMPATIBILITY.md) et les [versions minimales](DEPENDENCIES.md), dont PyArrow 26.0.1, avant la mise à jour.
 - La provenance `TIMESTAMP_NS` de DuckDB est conservée après `.limit()` et à l’export XLSX. Les scalaires numériques finis NumPy et Pandas sont normalisés dans les contrôles, graphiques et métriques, et les grands entiers formatés en EUR conservent une précision décimale exacte.
 - Les curseurs dynamiques conservent le focus lors des changements de bornes, les menus à choix multiple améliorent le nommage accessible et la touche `Escape`, et la recherche Rust gère la casse Unicode et les valeurs typées. `palier run` nettoie les dossiers temporaires d’envoi après un arrêt brutal, chaque montage d’application s’isole dans son module, et `dev` comme le profil minimal incluent `hatchling`.
-- Libellés des graphiques, navigation au clavier, écrans étroits et lecture des rapports ont été revus. Les contrôles portent aussi sur les roues, les notices natives, l’usage hors ligne et le retour arrière. Voir le [guide d’exploitation](OPERATIONS.md).
+- Libellés des graphiques, navigation au clavier, écrans étroits et lecture des rapports ont été revus. Les contrôles portent aussi sur les roues, les notices natives, l’usage hors ligne et le retour arrière. Voir les [notes de migration](MIGRATION.md#de-palier-10-vers-11) et le [guide d’exploitation](OPERATIONS.md).
 
 ## 1.0.1 — 31 décembre 2026
 

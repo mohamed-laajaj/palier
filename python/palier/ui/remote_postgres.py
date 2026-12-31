@@ -188,10 +188,13 @@ class PostgresResult(DirectResult):
             con.transaction(isolation="repeatable_read", readonly=True),
         ):
             # The ID comes only from pg_export_snapshot and is validated above.
+            # PG <= 17 reports 22023 (invalid_parameter_value), PG 18+ reports
+            # 42704 (undefined_object), and a mid-exit race reports 55000
+            # (object_not_in_prerequisite_state) once the source tx leaves ProcArray.
             try:
                 await con.execute(f"SET TRANSACTION SNAPSHOT '{self.snapshot}'")
             except Exception as exc:
-                if getattr(exc, "sqlstate", None) == "22023":
+                if getattr(exc, "sqlstate", None) in {"22023", "42704", "55000"}:
                     self.retire()
                     raise Expired from exc
                 raise

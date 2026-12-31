@@ -22,7 +22,7 @@ Un montant comme `9007199254740993.07` est une cellule de texte, pas un nombre a
 | `Date32` | Texte (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 `AAAA-MM-JJ`, préservant les dates antérieures à 1900 (ex. `1850-06-15`) et évitant le bogue bissextile Excel du `1900-02-29`. |
 | `Timestamp` (naïf, UTC, fuseau nommé) | Texte (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 préservant les fractions de seconde et le décalage explicite UTC (`Z`) ou heure d’été/hiver (`+01:00`, `+02:00`), absents des dates sérielles Excel. |
 | `Time32`, `Time64` | Texte (`t="inlineStr"`) | `'s'` / `str` | Heure ISO 8601 (`09:15:30`, `23:59:59.500`). |
-| `Dictionary(keys, values)` | Hérite du type de `values` | Identique à `values` | Les entiers dictionnarisés restent numériques ; les chaînes (`"00123"`), décimaux et dates restent texte. |
+| `Dictionary(keys, values)` | Hérite du type de `values` | Identique à `values` | Les mêmes seuils s’appliquent aux entiers encodés ; les chaînes (`"00123"`), décimaux et dates restent texte. |
 | `Binary`, `List`, `Struct` | Texte (`t="inlineStr"`) | `'s'` / `str` | Texte formaté (hexadécimal pour le binaire). Préférer le CSV ou une projection SQL explicite pour les champs imbriqués volumineux. |
 
 ## Utiliser des décimaux et dates texte dans un tableur

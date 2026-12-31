@@ -16,9 +16,10 @@ export class Views {
 
   receive(message, apply, reconnect) {
     const resync = (reason, report = false) => {
+      const queued = this.outgoing[0];
       this.reset(null);
       if (report) apply(message);
-      reconnect(reason);
+      reconnect(reason, queued);
     };
     const info = message.run;
     if (info?.native && (info.native.v !== 1 || info.rejected === "protocol_version"))

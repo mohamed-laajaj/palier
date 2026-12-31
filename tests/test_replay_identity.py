@@ -267,7 +267,7 @@ const doc = {
   getElementById: id => {
     const el = byId.get(id);
     if (el) return el.isConnected ? el : null;
-    return body.querySelector("#" + id);
+    return html.querySelector("#" + id);
   },
   addEventListener,
   removeEventListener: () => {},
@@ -309,8 +309,19 @@ globalThis.setTimeout = (fn, ms = 0) => {
 };
 globalThis.clearTimeout = entry => { if (entry) entry.cleared = true; };
 function flushTimers(maxMs = 100) {
-  for (const entry of timers.splice(0)) {
-    if (!entry.cleared && entry.ms <= maxMs) entry.fn();
+  const pending = timers.splice(0);
+  for (const entry of pending) {
+    if (entry.cleared) continue;
+    if (entry.ms <= maxMs) entry.fn();
+    else timers.push(entry);
+  }
+}
+function flushTimersMin(minMs) {
+  const pending = timers.splice(0);
+  for (const entry of pending) {
+    if (entry.cleared) continue;
+    if (entry.ms >= minMs) entry.fn();
+    else timers.push(entry);
   }
 }
 
@@ -320,6 +331,11 @@ const localStore = createStorage(false);
 globalThis.sessionStorage = sessionStore;
 globalThis.localStorage = localStore;
 
+const fetchCalls = [];
+globalThis.fetch = async (url, init) => {
+  fetchCalls.push({ url: String(url), method: init?.method ?? "GET" });
+  return { ok: true, status: 200, async json() { return { id: "fake-upload-receipt" }; } };
+};
 const sockets = [];
 class FakeWebSocket {
   static OPEN = 1;
@@ -351,10 +367,10 @@ const hello = (ws, sid, resumed, replay_context) => {
   if (replay_context !== undefined) msg.replay_context = replay_context;
   ws.recv(msg);
 };
-const snap = (ws, gen, rev, elements) => ws.recv({
+const snap = (ws, gen, rev, elements, page = { title: "Test", locale: "en" }) => ws.recv({
   op: "snapshot",
   elements,
-  page: { title: "Test", locale: "en" },
+  page,
   query: null,
   run: { busy: false, native: stamp(gen, rev) },
 });
@@ -381,13 +397,21 @@ const regionEl = (val = "Nord") => ({
   widget: true,
   props: { label: "Region", options: ["Nord", "Sud", "Est"], value: val, url_bound: true, disabled: false },
 });
-const sliderEl = (val = 10) => ({
+const sliderEl = (val = 10, label = "Level") => ({
   id: "k:level",
   parent: "main",
   order: [2],
   kind: "slider",
   widget: true,
-  props: { label: "Level", min: 0, max: 100, step: 1, value: val, disabled: false },
+  props: { label, min: 0, max: 100, step: 1, value: val, disabled: false },
+});
+const uploadEl = (token = "alice-upload-tok") => ({
+  id: "k:file",
+  parent: "main",
+  order: [4],
+  kind: "upload",
+  widget: true,
+  props: { label: "File", token, name: "", max_bytes: 1024, disabled: false },
 });
 const formEl = () => ({ id: "f:draft", parent: "main", order: [3], kind: "form", widget: false, props: {} });
 const draftInputEl = () => ({
@@ -439,6 +463,156 @@ if (scenario === "same_context_expiry_replays") {
   assert.equal(JSON.parse(sessionStore.getItem(CACHE_KEY))["k:note"], "ALICE_SAVED");
 }
 
+if (scenario === "same_context_preserves_queued_outgoing") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), true, CTX_A);
+  snap(ws1, "g1", 1, [noteEl("")]);
+
+  // Two edits in one turn: "10" is in flight (views.sent), "12" waits in views.outgoing[0].
+  const noteIn = findInput("k:note");
+  noteIn.value = "10";
+  noteIn.dispatch("change");
+  noteIn.value = "12";
+  noteIn.dispatch("change");
+  assert.deepEqual(ws1.sent.map(m => m["k:note"]), ["10"]);
+  assert.equal(JSON.parse(sessionStore.getItem(CACHE_KEY))["k:note"], "12");
+
+  // Reconnect on the same SID and context (resumed: true): "12" must survive and be sent once.
+  ws1.close();
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  hello(ws2, "1".repeat(32), true, CTX_A);
+  snap(ws2, "g1", 2, [noteEl("10")]);
+  assert.deepEqual(ws2.sent.map(m => m["k:note"]), ["12"]);
+  assert.equal(JSON.parse(sessionStore.getItem(CACHE_KEY))["k:note"], "12");
+}
+
+if (scenario === "same_context_drops_incompatible_queued_outgoing") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), true, CTX_A);
+  snap(ws1, "g1", 1, [noteEl("", { max_chars: 20 })]);
+
+  const noteIn = findInput("k:note");
+  noteIn.value = "FIRST";
+  noteIn.dispatch("change");
+  noteIn.value = "TOO_LONG_PENDING";
+  noteIn.dispatch("change");
+  ws1.close();
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  hello(ws2, "1".repeat(32), true, CTX_A);
+  // Server tightened max_chars -> queued edit is now incompatible and must not be replayed.
+  snap(ws2, "g1", 2, [noteEl("", { max_chars: 5 })]);
+  assert.deepEqual(ws2.sent, []);
+}
+
+if (scenario === "same_context_resync_preserves_outgoing_only") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), true, CTX_A);
+  snap(ws1, "g1", 1, [noteEl(""), formEl(), draftInputEl(), draftSubmitEl()]);
+
+  const noteIn = findInput("k:note");
+  noteIn.value = "10";
+  noteIn.dispatch("change");
+  noteIn.value = "12";
+  noteIn.dispatch("change");
+  // Trigger a resync via missing receipt/invalid stamp before ws1.close().
+  ws1.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 9), base: 8 } } });
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  hello(ws2, "1".repeat(32), true, CTX_A);
+  snap(ws2, "g1", 2, [noteEl("10"), formEl(), draftInputEl(), draftSubmitEl()]);
+  assert.deepEqual(ws2.sent.map(m => m["k:note"]), ["12"]);
+  assert.ok(!ws2.sent.some(m => "submit_draft" in m));
+}
+
+if (scenario === "current_url_beats_offline_edit") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), false, CTX_A);
+  snap(ws1, "g1", 1, [regionEl("Nord")]);
+  ws1.close();
+  const select = main.children.find(n => n.dataset.id === "k:region").querySelector("select");
+  select.value = "Sud";
+  select.dispatch("change");
+  history.replaceState(null, "", "/?region=Est");
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  assert.equal(new URL(ws2.url).searchParams.get("region"), "Est");
+  hello(ws2, "2".repeat(32), false, CTX_A);
+  snap(ws2, "g2", 1, [regionEl("Est")]);
+  assert.deepEqual(ws2.sent, [], "current URL must beat an offline url_bound edit");
+}
+
+if (scenario === "same_account_slider_remount_preserves_last_value") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "1".repeat(32), true, CTX_A);
+  snap(ws, "g1", 1, [sliderEl(10, "Quantity (10)")]);
+
+  const levelIn = findInput("k:level");
+  levelIn.value = "11";
+  levelIn.dispatch("input"); // sent immediately; arms 50ms throttle window
+  levelIn.value = "12";
+  levelIn.dispatch("input"); // queued in 50ms throttle waiting slot
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.sent[0]["k:level"], 11);
+
+  // Remount the same slider with a changed label for the SAME user inside the 50ms window.
+  ws.recv({ op: "run", run: { busy: true, native: stamp("g1", 1) } });
+  ws.recv({ op: "set", ...sliderEl(11, "Quantity (11)") });
+  ws.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 2), base: 1, event: ws.sent[0].__palier_event__.id } } });
+
+  // The pending last value (12) must still flush for the same account after remount.
+  flushTimers(100);
+  assert.equal(ws.sent.length, 2, "same-account slider remount must not drop the pending last value");
+  assert.equal(ws.sent[1]["k:level"], 12);
+}
+
+if (scenario === "diff_context_blocks_delayed_slider_tick") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), true, CTX_A);
+  snap(ws1, "g1", 1, [sliderEl(10, "Quantity")]);
+
+  const levelIn = findInput("k:level");
+  levelIn.value = "20";
+  levelIn.dispatch("input"); // sent immediately; arms 50ms throttle timer
+  levelIn.value = "88";
+  levelIn.dispatch("input"); // queued in 50ms throttle timer (NOT fired yet!)
+  assert.equal(ws1.sent.length, 1);
+  assert.equal(ws1.sent[0]["k:level"], 20);
+
+  // Reconnect as B while A's 50ms throttle timer is STILL pending.
+  ws1.close();
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  assert.notEqual(ws2, ws1);
+  hello(ws2, "2".repeat(32), false, CTX_B);
+  snap(ws2, "g2", 1, [sliderEl(10, "Quantity")]);
+  assert.deepEqual(ws2.sent, []);
+
+  // Now fire A's still-pending 50ms slider timer after B has mounted the same element ID.
+  flushTimers(100);
+  assert.deepEqual(ws2.sent, [], "stale() epoch guard must block A's delayed slider tick from reaching B");
+  assert.equal(String(findInput("k:level").value), "10");
+}
+
 if (scenario === "diff_context_purges_all_vectors") {
   sessionStore.setItem(SESSION_KEY, "1".repeat(32));
   sessionStore.setItem(CTX_KEY, CTX_A);
@@ -446,9 +620,34 @@ if (scenario === "diff_context_purges_all_vectors") {
   await import(appUrl);
   const ws1 = sockets.at(-1);
   hello(ws1, "1".repeat(32), true, CTX_A);
-  snap(ws1, "g1", 1, [noteEl(""), regionEl("Nord"), sliderEl(10), formEl(), draftInputEl(), draftSubmitEl()]);
+  snap(
+    ws1,
+    "g1",
+    1,
+    [noteEl(""), regionEl("Nord"), sliderEl(10), formEl(), draftInputEl(), draftSubmitEl(), uploadEl("alice-tok")],
+    {
+      title: "Alice Confidential Title",
+      layout: "wide",
+      locale: "en",
+      design_theme: {
+        name: "alice-theme",
+        brand_title: "Alice Brand",
+        hide_chrome: true,
+        tokens: { "--pal-accent": "#112233" },
+        css: "body { --alice-css: 1; }",
+      },
+    },
+  );
+  assert.equal(doc.title, "Alice Confidential Title");
+  assert.equal(brandCustom.textContent, "Alice Brand");
+  assert.equal(brandCustom.hidden, false);
+  assert.equal(brand.hidden, true);
+  assert.ok(body.classList.contains("hide-chrome"));
+  assert.ok(body.classList.contains("wide"));
+  assert.equal(html.style.props.get("--pal-accent"), "#112233");
+  assert.ok(doc.getElementById("palier-design-theme"));
 
-  // Populate toast + inspector + form draft + focused typing + slider throttle + offline unsent.
+  // Populate toast + inspector + form draft + focused typing + upload handle + offline unsent.
   ws1.recv({ op: "toast", body: "Alice private toast" });
   const insp = doc.createElement("details");
   insp.id = "execution-inspector";
@@ -460,12 +659,7 @@ if (scenario === "diff_context_purges_all_vectors") {
   draftIn.value = "ALICE_DRAFT";
   draftIn.dispatch("input");
 
-  const levelIn = findInput("k:level");
-  levelIn.value = "20";
-  levelIn.dispatch("input");
-  levelIn.value = "88";
-  levelIn.dispatch("input"); // armed in 50ms throttle timer!
-
+  const aliceUploadInput = findInput("k:file");
   const noteIn = findInput("k:note");
   noteIn.focus();
   noteIn.value = "ALICE_TYPING_UNBLURRED";
@@ -481,25 +675,47 @@ if (scenario === "diff_context_purges_all_vectors") {
   offlineEdit.value = "ALICE_TYPING_UNBLURRED";
   offlineEdit._blurChange = true;
 
-  // Flush reconnect timer -> opens ws2 for Bob.
-  flushTimers(6000);
+  // Run only the reconnect timer -> opens ws2 for Bob.
+  flushTimersMin(250);
   const ws2 = sockets.at(-1);
   assert.notEqual(ws2, ws1);
   hello(ws2, "2".repeat(32), false, CTX_B);
 
-  // Immediately after hello: DOM, toasts, inspector, cache, unsent, drafts must be purged.
+  // Immediately after hello: DOM, title, brand, theme, toasts, inspector, cache, unsent, drafts must be purged.
   assert.equal(main.children.length, 0);
   assert.equal(toasts.children.length, 0);
   assert.equal(doc.getElementById("execution-inspector"), null);
+  assert.equal(doc.title, "Palier");
+  assert.equal(brand.hidden, false);
+  assert.equal(brandCustom.hidden, true);
+  assert.equal(brandCustom.textContent, "");
+  assert.equal(doc.getElementById("palier-design-theme"), null);
+  assert.equal(html.style.props.has("--pal-accent"), false);
+  assert.equal(body.classList.contains("hide-chrome"), false);
+  assert.equal(body.classList.contains("wide"), false);
+  assert.equal(html.dataset.designTheme, undefined);
   assert.equal(sessionStore.getItem(CACHE_KEY), null);
   assert.equal(sessionStore.getItem(CTX_KEY), CTX_B);
 
-  // Bob mounts identical element IDs inside the 50ms slider window.
-  snap(ws2, "g2", 1, [noteEl(""), regionEl("Nord"), sliderEl(10), formEl(), draftInputEl(), draftSubmitEl()]);
+  // Bob's snapshot omits title and design_theme: Alice's title/brand must remain gone.
+  snap(
+    ws2,
+    "g2",
+    1,
+    [noteEl(""), regionEl("Nord"), sliderEl(10), formEl(), draftInputEl(), draftSubmitEl(), uploadEl("bob-tok")],
+    { locale: "en" },
+  );
   runDone(ws2, "g2", 2, 1);
-  flushTimers(100); // delayed Alice slider tick must not fire into Bob's session!
+  assert.equal(doc.title, "Palier");
+  assert.equal(brandCustom.textContent, "");
 
-  assert.deepEqual(ws2.sent, [], "no Alice value, offline edit, blur edit, or slider tick may reach Bob");
+  // Deferred file selection from A's detached picker must never POST to B's session URL.
+  aliceUploadInput.files = [{ name: "alice.csv", size: 12, type: "text/csv" }];
+  aliceUploadInput.dispatch("change");
+  await Promise.resolve();
+  assert.deepEqual(fetchCalls, [], "deferred upload from A's picker must not hit B's session");
+
+  assert.deepEqual(ws2.sent, [], "no Alice value, offline edit, blur edit, or upload may reach Bob");
   assert.equal(findInput("k:note").value, "");
   assert.equal(findInput("k:draft_note").value, "");
 
@@ -601,6 +817,12 @@ def _run_node(scenario: str) -> None:
     [
         "legacy_cache_purged",
         "same_context_expiry_replays",
+        "same_context_preserves_queued_outgoing",
+        "same_context_drops_incompatible_queued_outgoing",
+        "same_context_resync_preserves_outgoing_only",
+        "current_url_beats_offline_edit",
+        "same_account_slider_remount_preserves_last_value",
+        "diff_context_blocks_delayed_slider_tick",
         "diff_context_purges_all_vectors",
         "missing_context_fails_closed",
         "tampered_context_key_purges",

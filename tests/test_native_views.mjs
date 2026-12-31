@@ -214,6 +214,20 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
   assert.equal(sent.at(-1).__palier_event__.base, 9);
 }
 
+// A resync hands the queued replayable filter snapshot to the reconnect handler
+// while still resetting outgoing state and never queueing non-replayable actions.
+{
+  const handed = [];
+  const v = new Views(id => id === "k:filter");
+  v.receive({op:"snapshot", run:{busy:false, native:stamp(1)}}, () => {}, () => {});
+  v.send({"k:filter":"A"}, () => {});
+  v.send({"k:filter":"B"}, () => {});
+  assert.equal(v.send({"k:action":true}, () => {}), false);
+  v.receive({op:"run", run:{busy:false, native:{...stamp(9), base:8}}}, () => {}, (_r, queued) => handed.push(queued));
+  assert.deepEqual(handed, [{"k:filter":"B"}]);
+  assert.deepEqual(v.outgoing, []);
+}
+
 // Lot 0: the chat cursor is not a view revision. Feed both possible orderings
 // of the server commit relative to chat_block_reserve, including a gap/replay.
 {

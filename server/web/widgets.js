@@ -16,32 +16,17 @@ function field(props, control, id, extra = null) {
 function throttled(send) {
   let resting = false;
   let waiting = null;
-  let timer = null;
-  let cancelled = false;
-  function push(value) {
-    if (cancelled) return;
+  return function push(value) {
     if (resting) { waiting = { value }; return; }
     send(value);
     resting = true;
-    timer = setTimeout(() => {
-      timer = null;
+    setTimeout(() => {
       resting = false;
-      if (cancelled) { waiting = null; return; }
       const next = waiting;
       waiting = null;
       if (next) push(next.value);
     }, 50);
-  }
-  push.cancel = () => {
-    cancelled = true;
-    waiting = null;
-    if (timer !== null) {
-      clearTimeout(timer);
-      timer = null;
-    }
-    resting = false;
   };
-  return push;
 }
 
 function selectbox(props, ctx) {
@@ -184,7 +169,7 @@ function slider(props, ctx) {
     show();
   }
   update(props);
-  return { node: field(props, track, id, shown), update, formatNumbers: show, destroy: () => send.cancel() };
+  return { node: field(props, track, id, shown), update, formatNumbers: show };
 }
 
 function textual(tag, type) {
@@ -381,12 +366,15 @@ function upload(props, ctx) {
   const id = "c" + ++serial;
   const note = h("small", { role: "status" });
   let active;
+  let destroyed = false;
   const input = h("input", { id, type: "file", disabled: props.disabled, async onchange() {
     const file = input.files[0];
     if (!file) return;
     // The native input reflects a candidate, not the server's committed file.
     // Clear it before every exit (including local rejection and a stale receipt).
     input.value = "";
+    const targetSid = ctx.sid();
+    if (destroyed || !input.isConnected || !targetSid) return;
     const failure = message => {
       note.textContent = props.name
         ? message + (french() ? " Fichier actif : " : " Active file: ") + props.name
@@ -401,7 +389,7 @@ function upload(props, ctx) {
     const params = new URLSearchParams({ name: file.name, mime: file.type, control: ctx.id, token: props.token });
     input.disabled = true;
     try {
-      const response = await fetch("./upload/" + ctx.sid() + "?" + params, { method: "POST", body: file, signal: controller.signal });
+      const response = await fetch("./upload/" + targetSid + "?" + params, { method: "POST", body: file, signal: controller.signal });
       if (!response.ok) throw new Error("HTTP " + response.status);
       const receipt = await response.json();
       if (!controller.signal.aborted && ctx.send(receipt.id) === false) throw new Error("Retry");
@@ -411,7 +399,7 @@ function upload(props, ctx) {
   }});
   function update(next) { props = next; note.textContent = props.name || ""; input.disabled = props.disabled; }
   update(props);
-  return { node: field(props, input, id, note), update, destroy() { active?.abort(); } };
+  return { node: field(props, input, id, note), update, destroy() { destroyed = true; input.value = ""; active?.abort(); } };
 }
 
 export const widgets = {

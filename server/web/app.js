@@ -41,7 +41,8 @@ function readStoredReplayContext() {
 
 function canReplay(entry) {
   const data = entry?.data;
-  return data?.widget && REPLAYABLE.has(data.kind) && data.props.replayable !== false && !data.props.disabled;
+  return data?.widget && REPLAYABLE.has(data.kind) && data.props.replayable !== false &&
+    !data.props.disabled && !data.props.form && !data.props.submit;
 }
 
 function savedWidgetState() {
@@ -55,6 +56,13 @@ function savedWidgetState() {
 function canRestore(entry) {
   // URL fields are restored by the server from the current link.
   return canReplay(entry) && !entry.data.props.url_bound;
+}
+
+function preserveReplayable(values) {
+  if (!contextVerified || !values) return;
+  for (const [id, value] of Object.entries(values)) {
+    if (canRestore(elements.get(id)) && !Object.hasOwn(unsent, id)) unsent[id] = value;
+  }
 }
 
 function rememberWidgetValue(id, value) {
@@ -99,6 +107,11 @@ function purgeIdentityState(nextContext = null) {
   mode = "bar";
   document.getElementById("toasts")?.replaceChildren();
   document.getElementById("execution-inspector")?.remove();
+  designTheme = null;
+  studioTheme = null;
+  applyDesignTheme();
+  document.body.classList.remove("wide");
+  document.title = appTitle = DEFAULT_TITLE;
   const runEl = document.getElementById("run");
   if (runEl) {
     runEl.textContent = "";
@@ -286,6 +299,7 @@ function placeholder(p) {
 }
 
 let tabSerial = 0;
+const DEFAULT_TITLE = document.title;
 let appTitle = document.title, route = null;
 const pageUrl = name => "#page=" + encodeURIComponent(name);
 
@@ -580,6 +594,15 @@ function sameView(prev, data) {
   return CONTROL_ATTRIBUTES.every((key) => JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
 }
 
+const VALUE_CONSTRAINTS = [
+  "options", "data_version", "min", "max", "step", "max_chars", "integer",
+  "type", "max_selections", "url_bound", "replayable", "form", "submit",
+];
+function compatibleEdit(previous, next) {
+  return previous.kind === next.kind && !next.props?.disabled &&
+    (next.kind !== "slider" || Array.isArray(previous.props.value) === Array.isArray(next.props.value)) &&
+    VALUE_CONSTRAINTS.every(key => JSON.stringify(previous.props?.[key]) === JSON.stringify(next.props?.[key]));
+}
 function set(data) {
   // A remount may reuse an ID for a different submit action. Unsubmitted
   // fields belong to the previous form, not to the replacement.
@@ -587,8 +610,7 @@ function set(data) {
   const known = elements.get(data.id);
   feedback.invalidate(known?.data);
   feedback.invalidate(data);
-  if (known && (known.data.kind !== data.kind || known.data.props?.data_version !== data.props?.data_version ||
-      data.props?.disabled || JSON.stringify(known.data.props?.options) !== JSON.stringify(data.props?.options))) {
+  if (known && Object.hasOwn(unsent, data.id) && !compatibleEdit(known.data, data)) {
     delete unsent[data.id];
   }
   const props = data.props;
@@ -630,7 +652,8 @@ function set(data) {
     send(value) {
       if (stale()) return false;
       const current = elements.get(data.id)?.data;
-      if (!current) return false;
+      // A late slider tick may outlive its node, but not a change of value domain.
+      if (!current || (current !== data && data.kind === "slider" && !compatibleEdit(data, current))) return false;
       const {form, submit} = current.props;
       if (form) {
         drafts.set(form, {...drafts.get(form), [data.id]: value});
@@ -641,7 +664,7 @@ function set(data) {
       if (accepted !== false) drafts.delete(submit);
       return accepted;
     },
-    sid: () => sid,
+    sid: () => (stale() ? null : sid),
   };
   const entry = { data, view: create(props, ctx) };
   if (placeholderHeight) entry.view.node.style.minHeight = `${placeholderHeight}px`;
@@ -757,6 +780,16 @@ function applyDesignTheme() {
   let styleEl = document.getElementById("palier-design-theme");
   if (!designTheme) {
     styleEl?.remove();
+    const brandEl = document.getElementById("brand");
+    const customBrand = document.getElementById("brand-custom");
+    if (brandEl) brandEl.hidden = false;
+    if (customBrand) {
+      customBrand.hidden = true;
+      customBrand.textContent = "";
+    }
+    document.body.classList.remove("hide-chrome");
+    delete root.dataset.designTheme;
+    delete root.dataset.numbers;
     return;
   }
   const dark = isDarkMode();
@@ -949,7 +982,13 @@ function syncFilters(params, replace = false) {
 }
 addEventListener("popstate", () => {
   // Changing just the page fragment must not send a second, competing filter transaction.
-  if (!filtersReady || nativeUnavailable() || filterSearch === location.search) return;
+  if (!filtersReady || filterSearch === location.search) return;
+  if (nativeUnavailable()) {
+    for (const id of Object.keys(unsent)) {
+      if (elements.get(id)?.data.props.url_bound) delete unsent[id];
+    }
+    return;
+  }
   filterSearch = location.search;
   const params = new URLSearchParams(location.search);
   const fields = Object.fromEntries([...params.keys()].map(k => [k, params.getAll(k)]));
@@ -977,17 +1016,26 @@ const receive = {
     // identity continuity is proven (`sameContext`). Never replay actions.
     needsStateReplay = hadPrior && sameContext && message.resumed === false;
     if (needsStateReplay) {
-      // Only filter state is meaningful across a worker restart. Never replay actions.
-      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
+      // Only non-URL filter state is meaningful across a restart. Never replay actions or override the URL.
+      for (const id of Object.keys(unsent)) if (!canRestore(elements.get(id))) delete unsent[id];
     }
   },
   snapshot(message) {
     feedback.reset();
     syncFilters(message.query, true);
     const kept = new Set(message.elements.map((e) => e.id));
-    for (const id of [...elements.keys()]) if (!kept.has(id)) remove(id);
+    for (const id of [...elements.keys()]) if (!kept.has(id)) {
+      delete unsent[id];
+      remove(id);
+    }
     page(message.page);
     message.elements.forEach(set);
+    for (const id of Object.keys(unsent)) {
+      const entry = elements.get(id);
+      if (!canRestore(entry) || JSON.stringify(entry.data.props.value) === JSON.stringify(unsent[id])) {
+        delete unsent[id];
+      }
+    }
     for (const { view } of elements.values()) view.reconnect?.();
     run(message.run);
     replayWhenReady(message.run);
@@ -1052,12 +1100,14 @@ function connect() {
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if (conversations.receive(message)) return;
-    views.receive(message, item => receive[item.op]?.(item), reason => {
+    views.receive(message, item => receive[item.op]?.(item), (reason, queued) => {
       if (reason === "protocol_version") {
         socket.onclose = null;
         views.reset(null);
         setOffline(true);
         document.getElementById("offline").textContent = french() ? "Version de Palier incompatible. Rechargez la page." : "Incompatible Palier version. Reload the page.";
+      } else {
+        preserveReplayable(queued);
       }
       socket.close();
     });
@@ -1068,7 +1118,8 @@ function connect() {
   socket.onclose = () => {
     conversations.disconnect();
     if (views.current) {
-      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
+      preserveReplayable(views.outgoing[0]);
+      for (const id of Object.keys(unsent)) if (!canRestore(elements.get(id))) delete unsent[id];
       views.reset(null);
     }
     setOffline(true);

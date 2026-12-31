@@ -56,14 +56,26 @@ const SHORTCODES = {
 };
 
 const MD_COLORS = {
-  red: "#d93025", orange: "#f16e00", yellow: "#b8860b", green: "#188038",
-  blue: "#1a73e8", violet: "#8a2c62", gray: "#6b7280", grey: "#6b7280",
-  primary: "var(--accent, #f16e00)",
+  red: "light-dark(#c4221b, #ff9b93)",
+  orange: "light-dark(#a84b00, #ffaa5c)",
+  yellow: "light-dark(#7d5a00, #e8c254)",
+  green: "light-dark(#126b2e, #6fd68f)",
+  blue: "light-dark(#155bb8, #89baff)",
+  violet: "light-dark(#8a2c62, #e899c8)",
+  gray: "light-dark(#59606d, #bac3d1)",
+  grey: "light-dark(#59606d, #bac3d1)",
+  primary: "var(--accent, light-dark(#2f60b2, #98beff))",
 };
 const MD_BG_COLORS = {
-  red: "rgba(217,48,37,0.14)", orange: "rgba(241,110,0,0.14)", yellow: "rgba(184,134,11,0.16)",
-  green: "rgba(24,128,56,0.14)", blue: "rgba(26,115,232,0.14)", violet: "rgba(138,44,98,0.14)",
-  gray: "rgba(107,114,128,0.16)", grey: "rgba(107,114,128,0.16)", primary: "rgba(241,110,0,0.14)",
+  red: "light-dark(rgba(217,48,37,0.14), rgba(217,48,37,0.22))",
+  orange: "light-dark(rgba(241,110,0,0.14), rgba(241,110,0,0.22))",
+  yellow: "light-dark(rgba(184,134,11,0.16), rgba(184,134,11,0.22))",
+  green: "light-dark(rgba(24,128,56,0.14), rgba(24,128,56,0.22))",
+  blue: "light-dark(rgba(26,115,232,0.14), rgba(26,115,232,0.22))",
+  violet: "light-dark(rgba(138,44,98,0.14), rgba(138,44,98,0.22))",
+  gray: "light-dark(rgba(107,114,128,0.16), rgba(107,114,128,0.22))",
+  grey: "light-dark(rgba(107,114,128,0.16), rgba(107,114,128,0.22))",
+  primary: "color-mix(in srgb, var(--accent, light-dark(#2f60b2, #98beff)) 14%, transparent)",
 };
 
 const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\w])__[^_\s][^_]*?__(?![\w]))|(~~[^~]+~~)|(\*[^*\s][^*]*?\*)|((?<![\w])_[^_\s][^_]*?_(?![\w]))|(!\[[^\]]*\]\((?:\([^)\s]*\)|[^()\s])+\))|(\[[^\]]+\]\((?:\([^)\s]*\)|[^()\s])+\))|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])|(\$(?!\s)[^$\n]+?(?<!\s)\$)|(:[a-z0-9_+-]+:)/g;

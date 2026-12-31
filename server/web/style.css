@@ -132,11 +132,11 @@
   h2 { font-size: 1.28rem; letter-spacing: -.013em; }
   h3 { font-size: 16.5px; }
   h4, h5, h6 { font-size: 15px; }
-  .markdown { max-width: 75ch; display: flex; flex-direction: column; gap: var(--sp-2-5); }
+  .markdown { max-width: 75ch; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-2-5); overflow-wrap: anywhere; }
   .markdown > * { margin: 0; }
   .markdown :is(ul, ol) { padding-left: 1.3em; }
   .markdown li::marker { color: var(--text-muted); }
-  .markdown .md-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .markdown .md-table { display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; border-collapse: collapse; font-size: 14px; }
   .markdown .md-table :is(th, td) { padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--border); }
   .markdown .md-table thead th { color: var(--text-muted); font-weight: 500; border-bottom: 1px solid var(--border-strong); }
   .markdown .md-img { max-width: 100%; height: auto; border-radius: var(--r); }
@@ -149,13 +149,13 @@
   strong { font-weight: 600; }
   blockquote { padding-left: var(--sp-4); border-left: 2px solid var(--border-strong); color: var(--text-muted); }
   .caption { gap: var(--sp-1-5); color: var(--text-muted); font-size: var(--small); }
-  .text { white-space: pre-wrap; font: 13.8px/1.6 var(--mono); }
+  .text { white-space: pre-wrap; font: 13.8px/1.6 var(--mono); min-width: 0; overflow-wrap: anywhere; }
   a { color: var(--link, inherit); text-underline-offset: 3px; text-decoration-color: var(--text-muted); }
   a:hover { text-decoration-color: currentColor; }
   .no-link-underline a { text-decoration: none; }
   .no-link-underline a:hover { text-decoration: underline; }
   code, pre { font: 12.5px/1.65 var(--mono); }
-  pre { margin: 0; padding: var(--sp-4) var(--sp-5); overflow: auto; border-radius: var(--r-card); background: var(--surface); box-shadow: var(--rest); tab-size: 4; }
+  pre { margin: 0; padding: var(--sp-4) var(--sp-5); overflow: auto; overflow-wrap: normal; border-radius: var(--r-card); background: var(--surface); box-shadow: var(--rest); tab-size: 4; }
   .code { position: relative; }
   .code > pre { padding-right: 76px; }
   .code > .quiet { position: absolute; top: 10px; right: 10px; }
@@ -190,7 +190,7 @@
   .chat-search input, .chat-rename input {
     min-width: 0; width: 100%; font-size: var(--small); min-height: 38px;
     color: var(--text); background: var(--surface); padding: var(--sp-2) var(--sp-3);
-    border: 1px solid var(--border); border-radius: var(--r);
+    border: 1px solid var(--border-strong); border-radius: var(--r);
   }
   .chat-search input:focus, .chat-rename input:focus { border-color: var(--accent); }
   .chat-search input[type=search] { padding-right: 36px; }
@@ -485,7 +485,7 @@
   #sidebar.custom-sidebar, .pal-sidebar.custom-sidebar { color: var(--sidebar-text); border: 1px solid var(--sidebar-border); box-shadow: none; }
   :is(#sidebar, .pal-sidebar) :is(select, input:not([type=checkbox]):not([type=radio]):not([type=range]), textarea, .multi > summary, .stepper, .button, .pal-btn, .expander) {
     background: var(--sb-input-bg, var(--sidebar-surface));
-    border-color: var(--pal-sidebar-border, var(--border-strong));
+    border-color: var(--border-strong);
     color: var(--pal-sidebar-text, var(--text));
   }
   #sidebar.custom-sidebar .button:hover, .pal-sidebar.custom-sidebar .pal-btn:hover { background: var(--sidebar-border); }
@@ -707,6 +707,7 @@
   .field { display: grid; gap: var(--sp-1-5); align-content: start; min-width: 0; grid-template-columns: minmax(0, 1fr); }
   .field-error { color: var(--error); font-size: var(--small); }
   .stepper:has([aria-invalid=true]) { border-color: var(--error); }
+  .stepper:has([aria-invalid=true]):has(input:focus-visible) { outline-color: var(--error); }
   .field-head { display: flex; justify-content: space-between; gap: var(--sp-2); font-size: var(--small); font-weight: 500; }
   .field-head:has(.hidden-label) { display: contents; }
   .hidden-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

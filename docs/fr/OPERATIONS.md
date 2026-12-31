@@ -67,9 +67,9 @@ cd /srv/palier/app
 PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv --port 8600 app.py
 ```
 
-- `--no-uv` conserve l’environnement que vous avez figé. Sans lui, un script qui déclare des dépendances PEP 723 peut être lancé par `uv`, qui résout les paquets au démarrage.
+- `--no-uv` conserve l’environnement que vous avez figé. Sans lui, un script qui déclare des dépendances PEP 723 peut être lancé par `uv`, qui résout les paquets au démarrage. Dans un essai local sous macOS avec ce lanceur, un seul `SIGTERM` a terminé le processus avec le code 247, laissant le dossier d’envois dans `TMPDIR`. Testez votre propre superviseur.
 - `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions.
-- Donnez à chaque instance un `TMPDIR` privé et existant (`TMP` ou `TEMP` sous Windows). Les envois et les résultats paginés y sont écrits.
+- Donnez à chaque instance un `TMPDIR` privé et existant (`TMP` ou `TEMP` sous Windows). Les envois et les résultats paginés y sont écrits. Si le dossier manque, le serveur s’arrête au démarrage sur une panique Rust qui cite `upload_dir`.
 - Utilisez un compte système dédié, propriétaire du strict nécessaire. L’isolation des processus ne change pas ce compte.
 - `palier run --help` liste les options de processus. `--isolate-sessions`, `--run-timeout` et `--cancel-grace-ms` sont expliquées dans [Application](THREAT_MODEL.md#application).
 
@@ -124,6 +124,7 @@ map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 # Inside your authenticated TLS server block.
 location = /metrics { return 404; }
 location / {
+    client_max_body_size 10m;  # p.upload takes 10 MiB per file unless max_bytes says otherwise
     proxy_pass http://10.0.0.10:8600;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -160,6 +161,7 @@ Un autre compte ne peut pas reprendre une session : le serveur répond 403. Apr�
 | Durée de conservation d’une session déconnectée | 600 s | `PALIER_SESSION_TTL_S` |
 | Connexions simultanées. `/health` et `/ready` **comptent aussi** | 2048 | `PALIER_MAX_CONNECTIONS` |
 | Requêtes par seconde pour les pages de table, les exports de table et les envois, par utilisateur, adresse cliente ou session. Rafale : deux fois le débit, au moins 10 | illimité | `PALIER_RATE_LIMIT_RPS` |
+| WebSockets ouverts en même temps sur une session. Le suivant reçoit 503 | 16 | fixe |
 | Un fichier envoyé | 10 Mio, au plus 100 Mio | `p.upload(max_bytes=...)` |
 | Envois conservés en même temps | 200 Mio par session, 512 Mio par instance | fixe |
 | Résultats SQL paginés sur disque | 2 Gio par processus Python | `PALIER_RESULT_MAX_BYTES` |
@@ -232,21 +234,42 @@ Les réglages oui/non lisent `1`, `true`, `yes`, `on` et `0`, `false`, `no`, `of
 - `PALIER_TELEMETRY_LOG` ajoute une ligne JSON par calcul : heure, identifiant de session raccourci, identifiant d’utilisateur, durée, nombres de nœuds et identifiant de trace. Le fichier est créé avec les droits 0600 et tourne à 10 Mio, avec un seul fichier précédent. Ce sont des données personnelles.
 - Les journaux du proxy enregistrent souvent `/ws?sid=...` et `/table/SESSION/...`. Traitez un identifiant de session comme un secret : en mode `none`, il suffit pour reprendre la session. Ne journalisez ni `Authorization`, ni les cookies, ni le secret du proxy.
 
-Palier n’expurge rien. Avant de partager des journaux, filtrez une copie puis relisez-la : des motifs ne trouvent pas tous les secrets. Enregistrez sous `palier-redact.sed` :
+Palier n’expurge rien, et aucun motif ne trouve tous les secrets. Ne partagez pas un journal brut. Ne partagez que les lignes dont la forme est connue, sans leur texte libre. Enregistrez sous `share_log.py` :
 
-```sed
-s#([?&]sid=)[0-9a-f]{32}#\1[sid]#g
-s#/(table|asset|upload)/[0-9a-f]{32}#/\1/[sid]#g
-s#([Bb]earer )[A-Za-z0-9._~+/=-]+#\1[redacted]#g
-s#(([Pp]assword|[Pp]wd|[Ss]ecret|[Tt]oken|[Kk]ey)["']?[=:] *["']?)[^ "'&;,]+#\1[redacted]#g
-s#(://[^/:@ ]+:)[^@ /]+@#\1[redacted]@#g
-s#("user":")[^"]*"#\1[redacted]"#g
-s#[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+#[email]#g
+```python
+import re
+import sys
+
+MESSAGE = (r"palier: (?:worker \d+ failed|cannot restart worker \d+|cache invalidation for worker \d+ failed"
+           r"|could not close evicted session|could not cancel session run|could not close a session"
+           r"|the Python worker is not answering|unreadable table|unreadable table slice)")
+KEEP = [  # the form of a whole line, and what is copied from it
+    (r"(palier: E-[0-9A-F]{8}) \S+.*", r"\1"),
+    (r"palier: worker \d+ stopped; restarting", r"\g<0>"),
+    (rf"({MESSAGE}): .*", r"\1"),
+    (r"(palier: warning: unrecognized environment variable\(s\)).*", r"\1"),
+    (r"((?:palier run|palier worker|Error): \"?invalid PALIER_)\w+\b.*", r"\1SETTING"),
+    (r"(palier run: conflicting configuration): .*", r"\1"),
+    (r"(Error: Os \{ code: \d+),.*", r"\1 }"),
+]
+
+sys.stdout.reconfigure(encoding="utf-8")
+left_out = 0
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    for form, copied in KEEP:
+        if found := re.fullmatch(form, line.strip()):
+            print(found.expand(copied))
+            break
+    else:
+        left_out += 1
+print(f"{left_out} line(s) left out", file=sys.stderr)
 ```
 
 ```sh
-sed -E -f palier-redact.sed palier.log > palier.shared.log
+python3 share_log.py palier.log > palier.shared.log
 ```
+
+Sont copiés : les références d’erreur, quelques messages fixes de supervision et les catégories d’erreur de configuration, sans valeurs, noms applicatifs ni chemins. Les lignes non reconnues sont écartées et comptées. Un programme peut imiter une ligne de service : relisez le résultat avant tout partage. Le script ne lit pas les journaux du proxy : n’en exportez que l’heure, la méthode et le statut, car les chemins portent des identifiants de session.
 
 ## Santé et supervision
 
@@ -266,7 +289,7 @@ Pour décider de prendre une nouvelle version, suivez [Décider d’une montée 
 
 1. Sur le proxy, cessez d’envoyer des utilisateurs vers l’instance.
 2. Attendez que les enregistrements de votre application ne montrent plus d’écriture en cours.
-3. Envoyez `SIGTERM` à `palier run`.
+3. Envoyez `SIGTERM` à `palier run`, une seule fois : un second force l’arrêt et laisse le dossier d’envois.
 4. Faites pointer `current` vers la nouvelle version et démarrez-la.
 5. Passez les [contrôles](#contrôler-votre-déploiement), puis rouvrez l’accès.
 
@@ -322,6 +345,7 @@ La base ne porte pas de numéro de schéma : gardez la sauvegarde prise avant ch
 | Un worker meurt | Il est relancé. Les contrôles compatibles et les états simples reviennent ; les commandes, formulaires, envois et sélections de table ne sont pas rejoués | Vérifier `worker_exits` et la sortie d’erreur |
 | Le serveur ou l’hôte redémarre | Toutes les sessions sont perdues ; les navigateurs en reçoivent de nouvelles | Rapprocher les écritures qui étaient en cours |
 | Le serveur est tué (`SIGKILL`, mémoire épuisée) | Un dossier `palier-uploads-*` reste dans `TMPDIR` et le démarrage suivant ne le supprime pas | Quand aucune instance n’utilise ce `TMPDIR`, supprimer le dossier |
+| `palier run` est tué seul (`kill -9`, mémoire épuisée) | Son serveur a son propre groupe de processus et continue de répondre ; le démarrage suivant échoue avec `Address already in use` | Trouver `palier-server` avec `ps`, lui envoyer `SIGTERM`, puis démarrer. Un superviseur qui tue par groupe de processus ne l’atteint pas |
 | Le résultat d’une écriture est inconnu | Une réponse perdue ne prouve pas l’échec | Vérifier dans le système de référence avant de répéter. Voir [Interactions](THREAT_MODEL.md#interactions) |
 | Plusieurs instances derrière une même adresse | Elles ne partagent pas les sessions | Utiliser l’affinité de session ; une reconnexion ailleurs ouvre une nouvelle session |
 
@@ -359,7 +383,7 @@ Puis, dans l’ordre :
 1. Depuis toute autre machine, l’adresse privée ne doit pas être joignable.
 2. Connectez-vous à travers le proxy : l’application de contrôle affiche votre identifiant et vos rôles.
 3. Envoyez votre propre en-tête `X-Forwarded-User` à travers le proxy, avec une extension du navigateur ou un `curl` connecté : l’application doit toujours afficher votre identifiant.
-4. Passez le curseur à 7 : le montant affiche 175,00 €. Le WebSocket fonctionne alors de bout en bout.
+4. Passez le curseur à 7 : le montant affiche 175.00 € (175,00 € avec `[ui] locale = "fr"` dans `palier.toml`). Le WebSocket fonctionne alors de bout en bout.
 5. Arrêtez puis relancez une fois, et restaurez une sauvegarde.
 
 Refaites ces contrôles après chaque mise à jour et chaque changement du proxy.

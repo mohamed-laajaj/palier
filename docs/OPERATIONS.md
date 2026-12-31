@@ -67,9 +67,9 @@ cd /srv/palier/app
 PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv --port 8600 app.py
 ```
 
-- `--no-uv` keeps your pinned environment. Without it, a script that declares PEP 723 requirements can be launched through `uv`, which resolves packages at start.
+- `--no-uv` keeps your pinned environment. Without it, a script that declares PEP 723 requirements can be launched through `uv`, which resolves packages at start. In a local macOS test with this launcher, one `SIGTERM` ended the process with code 247 and left the upload folder in `TMPDIR`. Test your own supervisor.
 - `PALIER_WATCH=0` stops an edited file from reloading every session.
-- Give each instance a private, existing `TMPDIR` (`TMP` or `TEMP` on Windows). Uploads and paged results are written there.
+- Give each instance a private, existing `TMPDIR` (`TMP` or `TEMP` on Windows). Uploads and paged results are written there. If the folder is missing, the server stops at start with a Rust panic that names `upload_dir`.
 - Use a dedicated system account that owns only what the app needs. Process isolation does not change that account.
 - `palier run --help` lists the process options. `--isolate-sessions`, `--run-timeout` and `--cancel-grace-ms` are explained under [application code](THREAT_MODEL.md#application-code).
 
@@ -124,6 +124,7 @@ map $http_upgrade $connection_upgrade { default upgrade; '' close; }
 # Inside your authenticated TLS server block.
 location = /metrics { return 404; }
 location / {
+    client_max_body_size 10m;  # p.upload takes 10 MiB per file unless max_bytes says otherwise
     proxy_pass http://10.0.0.10:8600;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -160,6 +161,7 @@ Another account cannot resume a session: the server answers 403. After an accoun
 | Time a disconnected session is kept | 600 s | `PALIER_SESSION_TTL_S` |
 | Concurrent connections. `/health` and `/ready` **count too** | 2048 | `PALIER_MAX_CONNECTIONS` |
 | Requests per second for table pages, table exports and uploads, per user, client IP or session. Burst: twice the rate, at least 10 | unlimited | `PALIER_RATE_LIMIT_RPS` |
+| WebSockets open at once on one session. The next one gets 503 | 16 | fixed |
 | One uploaded file | 10 MiB, at most 100 MiB | `p.upload(max_bytes=...)` |
 | Uploads held at once | 200 MiB per session, 512 MiB per instance | fixed |
 | Paged SQL results on disk | 2 GiB per Python process | `PALIER_RESULT_MAX_BYTES` |
@@ -232,21 +234,42 @@ Yes/no settings read `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`. Any
 - `PALIER_TELEMETRY_LOG` appends one JSON line per run: time, shortened session ID, user ID, duration, node counts and trace ID. The file is created with mode 0600 and rotated at 10 MiB, keeping one previous file. It is personal data.
 - Proxy logs usually record `/ws?sid=...` and `/table/SESSION/...`. Treat a session ID as a secret: in `none` mode it is enough to resume the session. Do not log `Authorization`, cookies or the proxy secret.
 
-Palier does not redact. Before sharing logs, filter a copy and read it: patterns cannot find every secret. Save as `palier-redact.sed`:
+Palier does not redact, and no pattern finds every secret. Do not share a raw log. Share only lines whose form is known, without their free text. Save as `share_log.py`:
 
-```sed
-s#([?&]sid=)[0-9a-f]{32}#\1[sid]#g
-s#/(table|asset|upload)/[0-9a-f]{32}#/\1/[sid]#g
-s#([Bb]earer )[A-Za-z0-9._~+/=-]+#\1[redacted]#g
-s#(([Pp]assword|[Pp]wd|[Ss]ecret|[Tt]oken|[Kk]ey)["']?[=:] *["']?)[^ "'&;,]+#\1[redacted]#g
-s#(://[^/:@ ]+:)[^@ /]+@#\1[redacted]@#g
-s#("user":")[^"]*"#\1[redacted]"#g
-s#[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+#[email]#g
+```python
+import re
+import sys
+
+MESSAGE = (r"palier: (?:worker \d+ failed|cannot restart worker \d+|cache invalidation for worker \d+ failed"
+           r"|could not close evicted session|could not cancel session run|could not close a session"
+           r"|the Python worker is not answering|unreadable table|unreadable table slice)")
+KEEP = [  # the form of a whole line, and what is copied from it
+    (r"(palier: E-[0-9A-F]{8}) \S+.*", r"\1"),
+    (r"palier: worker \d+ stopped; restarting", r"\g<0>"),
+    (rf"({MESSAGE}): .*", r"\1"),
+    (r"(palier: warning: unrecognized environment variable\(s\)).*", r"\1"),
+    (r"((?:palier run|palier worker|Error): \"?invalid PALIER_)\w+\b.*", r"\1SETTING"),
+    (r"(palier run: conflicting configuration): .*", r"\1"),
+    (r"(Error: Os \{ code: \d+),.*", r"\1 }"),
+]
+
+sys.stdout.reconfigure(encoding="utf-8")
+left_out = 0
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    for form, copied in KEEP:
+        if found := re.fullmatch(form, line.strip()):
+            print(found.expand(copied))
+            break
+    else:
+        left_out += 1
+print(f"{left_out} line(s) left out", file=sys.stderr)
 ```
 
 ```sh
-sed -E -f palier-redact.sed palier.log > palier.shared.log
+python3 share_log.py palier.log > palier.shared.log
 ```
+
+Copied: error references, fixed supervision messages and configuration error categories, without values, application names or paths. Other lines are omitted and counted. A program can imitate a service line: review the result before sharing. The script does not read proxy logs: from those, export only time, method and status, because paths carry session IDs.
 
 ## Health and monitoring
 
@@ -266,7 +289,7 @@ To decide whether to take a new release, follow [deciding whether to upgrade](CO
 
 1. Stop sending users to the instance at the proxy.
 2. Wait until your application's own records show no write in progress.
-3. Send `SIGTERM` to `palier run`.
+3. Send `SIGTERM` to `palier run`, once: a second one forces a kill and leaves the upload folder.
 4. Point `current` at the new release and start it.
 5. Run the [checks](#check-your-deployment), then let users back in.
 
@@ -322,6 +345,7 @@ The database carries no schema version: keep the backup taken before each upgrad
 | A worker crashes | It is restarted. Compatible controls and simple states come back; commands, forms, uploads and table selections are not replayed | Check `worker_exits` and standard error |
 | The server or host restarts | All sessions are lost; browsers get new ones | Reconcile writes that were in progress |
 | The server is killed (`SIGKILL`, out of memory) | A `palier-uploads-*` folder stays in `TMPDIR` and the next start does not remove it | When no instance uses that `TMPDIR`, delete the folder |
+| `palier run` itself is killed (`kill -9`, out of memory) | Its server runs in its own process group and keeps serving; the next start fails with `Address already in use` | Find `palier-server` with `ps`, send it `SIGTERM`, then start. A supervisor that kills by process group does not reach it |
 | A write has an unknown outcome | A lost response is not proof of failure | Check the system of record before repeating. See [changes and retries](THREAT_MODEL.md#changes-and-retries) |
 | Several instances run behind one address | They do not share sessions | Use session affinity; a reconnection elsewhere starts a new session |
 
@@ -359,7 +383,7 @@ Then, in order:
 1. From any other machine, the private address must not be reachable at all.
 2. Sign in through the proxy: the check app shows your own ID and roles.
 3. Send your own `X-Forwarded-User` header through the proxy, with a browser extension or a signed-in `curl`: the app must still show your ID.
-4. Move the slider to 7: the amount reads 175.00 €. This proves the WebSocket works end to end.
+4. Move the slider to 7: the amount reads 175.00 € (175,00 € with `[ui] locale = "fr"` in `palier.toml`). This proves the WebSocket works end to end.
 5. Stop and start once, and restore one backup.
 
 Repeat these checks after each upgrade and each proxy change.

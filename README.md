@@ -27,7 +27,7 @@ Use Python 3.11 or newer in a virtual environment:
 python -m pip install palier
 ```
 
-Wheels for macOS (Apple silicon), Windows (x86-64) and Linux (manylinux x86-64) include the Rust server. To build from source instead, install Rust and run:
+Wheels for macOS (Apple silicon), Windows (x86-64) and Linux (manylinux x86-64 and ARM64/aarch64) include the Rust server. To build from source instead, install Rust and run:
 
 ```sh
 git clone --branch v1.1.0 --depth 1 https://github.com/mohamed-laajaj/palier.git

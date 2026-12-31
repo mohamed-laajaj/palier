@@ -2,13 +2,13 @@
 
 [Français](fr/DEPENDENCIES.md) · [Configuration](CONFIGURATION.md)
 
-Palier requires Python 3.11 or later. The prebuilt server targets macOS on Apple silicon and x86-64 on Linux (manylinux) and Windows. Other targets require a source build and are not part of this test matrix.
+Palier requires Python 3.11 or later. The prebuilt server targets macOS on Apple silicon, Linux (manylinux x86-64 and ARM64/aarch64) and Windows on x86-64. Other targets require a source build and are not part of this test matrix.
 
 ## What is checked
 
-- The main CI jobs run the Python and Rust suites on Python 3.11 on all three targets, plus Chromium and WebKit journeys on Linux. Wheel installation is checked separately.
+- The main CI jobs run the Python and Rust suites on Python 3.11 on Ubuntu x86-64, macOS Apple silicon and Windows x86-64, plus Chromium and WebKit journeys on Linux. Wheel installation is checked separately on all four binary targets (including Linux ARM64).
 - Two Linux jobs exercise selected data, SDK and HTML export paths: pinned direct dependencies on Python 3.11 and current versions on Python 3.13. Both jobs must pass for release qualification.
-- The resolver checks for binary wheels of the PyArrow floor for Python 3.11 through 3.15 on the three targets, and of the combined floor on 3.11. Resolution is not a native execution test. A newer interpreter can require newer versions of optional dependencies.
+- The resolver checks for binary wheels of the PyArrow floor for Python 3.11 through 3.15 on all four targets, and of the combined floor on 3.11. Resolution is not a native execution test. A newer interpreter can require newer versions of optional dependencies.
 
 ## Upgrading an existing environment
 

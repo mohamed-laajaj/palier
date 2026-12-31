@@ -2,13 +2,13 @@
 
 [English](../DEPENDENCIES.md) · [Configuration](CONFIGURATION.md)
 
-Palier exige Python 3.11 ou plus récent. Le serveur précompilé cible macOS sur Apple Silicon, Linux (manylinux) et Windows sur x86-64. Les autres cibles exigent une compilation locale et ne font pas partie de cette matrice de tests.
+Palier exige Python 3.11 ou plus récent. Le serveur précompilé cible macOS sur Apple Silicon, Linux (manylinux x86-64 et ARM64/aarch64) et Windows sur x86-64. Les autres cibles exigent une compilation locale et ne font pas partie de cette matrice de tests.
 
 ## Ce qui est vérifié
 
-- Les tâches principales de la CI exécutent les suites Python et Rust sur Python 3.11 pour les trois cibles, ainsi que les parcours Chromium et WebKit sous Linux. L’installation de la wheel est vérifiée séparément.
+- Les tâches principales de la CI exécutent les suites Python et Rust sur Python 3.11 pour Ubuntu x86-64, macOS Apple Silicon et Windows x86-64, ainsi que les parcours Chromium et WebKit sous Linux. L’installation de la wheel est vérifiée séparément sur les quatre cibles binaires (dont Linux ARM64).
 - Deux tâches Linux exercent une sélection de parcours de données, de SDK et d’export HTML : dépendances directes minimales sur Python 3.11, versions courantes sur Python 3.13. Les deux doivent réussir pour qualifier une version.
-- Le résolveur vérifie la disponibilité de wheels binaires pour le minimum de PyArrow de Python 3.11 à 3.15 sur les trois cibles, et pour le profil minimal complet sur 3.11. Ce n’est pas un test d’exécution natif. Un interpréteur plus récent peut nécessiter des versions plus récentes des dépendances optionnelles.
+- Le résolveur vérifie la disponibilité de wheels binaires pour le minimum de PyArrow de Python 3.11 à 3.15 sur les quatre cibles, et pour le profil minimal complet sur 3.11. Ce n’est pas un test d’exécution natif. Un interpréteur plus récent peut nécessiter des versions plus récentes des dépendances optionnelles.
 
 ## Mettre à niveau un environnement existant
 

@@ -62,6 +62,10 @@ def _build_synthetic_release(
             f"palier-{ver}-py3-none-manylinux_2_28_x86_64.whl": b"synthetic-manylinux-wheel-bytes-v1",
             f"palier-{ver}.tar.gz": default_sdist,
         },
+        "Linux-arm64": {
+            f"palier-{ver}-py3-none-manylinux_2_28_aarch64.whl": b"synthetic-manylinux-arm64-wheel-bytes-v1",
+            f"palier-{ver}.tar.gz": b"local-non-published-linux-arm64-sdist",
+        },
         "macOS": {
             f"palier-{ver}-py3-none-macosx_11_0_arm64.whl": b"synthetic-macos-wheel-bytes-v1",
             # Non-Linux build_wheel.py also creates a local sdist; only Linux publishes source.
@@ -158,7 +162,7 @@ def test_release_gate_promotes_exact_four_qualified_bytes_and_supports_dry_run(t
         root=ROOT,
     )
     assert dry["dry_run"] is True and not out_dir.exists()
-    assert len(dry["distributions"]) == 4
+    assert len(dry["distributions"]) == 5
     assert re.fullmatch(r"[0-9a-f]{64}", dry["bundle_digest"])
 
     # Real local promotion copies the exact verified bytes and nothing else.
@@ -177,7 +181,7 @@ def test_release_gate_promotes_exact_four_qualified_bytes_and_supports_dry_run(t
     assert summary["bundle_digest"] == dry["bundle_digest"]
     promoted_names = sorted(p.name for p in out_dir.iterdir())
     assert promoted_names == sorted(expected_paths)
-    assert len([n for n in promoted_names if n.endswith(".whl")]) == 3
+    assert len([n for n in promoted_names if n.endswith(".whl")]) == 4
     assert len([n for n in promoted_names if n.endswith(".tar.gz")]) == 1
     for item in summary["distributions"]:
         promoted = out_dir / item["name"]
@@ -270,7 +274,13 @@ def test_release_gate_rejects_missing_distribution_or_missing_manifest(tmp_path)
     tag = f"v{version}"
 
     # Removing any of the four distributions blocks promotion.
-    for remove_suffix in ("manylinux_2_28_x86_64.whl", "macosx_11_0_arm64.whl", "win_amd64.whl", ".tar.gz"):
+    for remove_suffix in (
+        "manylinux_2_28_x86_64.whl",
+        "manylinux_2_28_aarch64.whl",
+        "macosx_11_0_arm64.whl",
+        "win_amd64.whl",
+        ".tar.gz",
+    ):
         case_dir = tmp_path / remove_suffix.replace(".", "_")
         case_dir.mkdir()
         staged, manifests, expected = _build_synthetic_release(case_dir)
@@ -630,7 +640,8 @@ def test_bundle_seal_and_snapshot_require_non_empty_names_and_complete_set(tmp_p
         )
 
     valid_records = [
-        {"name": f"palier-{version}-py3-none-manylinux_2_28_x86_64.whl", "slot": "manylinux", "size": 10, "sha256": "1" * 64},
+        {"name": f"palier-{version}-py3-none-manylinux_2_28_x86_64.whl", "slot": "manylinux_x86_64", "size": 10, "sha256": "1" * 64},
+        {"name": f"palier-{version}-py3-none-manylinux_2_28_aarch64.whl", "slot": "manylinux_aarch64", "size": 10, "sha256": "5" * 64},
         {"name": f"palier-{version}-py3-none-macosx_11_0_arm64.whl", "slot": "macosx", "size": 10, "sha256": "2" * 64},
         {"name": f"palier-{version}-py3-none-win_amd64.whl", "slot": "win_amd64", "size": 10, "sha256": "3" * 64},
         {"name": f"palier-{version}.tar.gz", "slot": "source", "size": 10, "sha256": "4" * 64},
@@ -710,15 +721,26 @@ def test_wheel_check_arguments_under_nounset(tmp_path, workflow, job, step):
           if [[ "$1" == tools/native/check_wheel.py ]]; then printf '%s\n' "$@"; fi
         }
     """
-    for runner in ("macOS", "Windows", "Linux"):
+    for runner, arch, browser in (
+        ("macOS", "ARM64", False),
+        ("Windows", "X64", False),
+        ("Linux", "X64", True),
+        ("Linux-arm64", "ARM64", False),
+    ):
         env = {
-            "PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path), "RUNNER_OS": runner,
-            "GITHUB_SHA": COMMIT_SHA, "GITHUB_REF_NAME": "v1.0.1",
+            "PATH": os.environ["PATH"],
+            "RUNNER_TEMP": str(tmp_path),
+            "RUNNER_OS": "Linux" if runner.startswith("Linux") else runner,
+            "RUNNER_ARCH": arch,
+            "RUNNER_KEY": runner,
+            "RUN_BROWSER": "true" if browser else "false",
+            "GITHUB_SHA": COMMIT_SHA,
+            "GITHUB_REF_NAME": "v1.0.1",
         }
         args = subprocess.check_output(["bash", "-c", stubs + script], cwd=tmp_path, env=env, text=True).splitlines()
         assert args[:3] == ["tools/native/check_wheel.py", "dist/*.whl", "--report"]
         assert args[3].endswith(f"wheel-check-{runner}.json" if workflow == "release" else "dist/wheel.json")
-        assert args[4:] == (["--browser"] if runner == "Linux" else [])
+        assert args[4:] == (["--browser"] if browser else [])
 
 
 def test_workflow_shell_seal_checks_reject_mutations_after_promote_and_before_publish(tmp_path):
@@ -891,10 +913,11 @@ def test_workflows_enforce_same_sha_qualification_and_explicit_artifact_selectio
     record_pos = build_job.index("tools/native/release_gate.py record")
     assert audit_pos < snap_pos < twine_pos < notices_pos < check_pos < record_pos
     assert "--precheck " in build_job
-    assert "precheck-${{ runner.os }}.json" in build_job
-    assert "name: release-wheel-${{ runner.os }}" in build_job
+    assert "precheck-${{ matrix.key }}.json" in build_job
+    assert "name: release-wheel-${{ matrix.key }}" in build_job
     assert "name: release-source" in build_job
-    assert "name: release-manifest-${{ runner.os }}" in build_job
+    assert "name: release-manifest-${{ matrix.key }}" in build_job
+    assert "manylinux_2_28_aarch64" in build_job
 
     # stage job depends on both qualify & build, verifies same-SHA result, selects only release-* artifacts,
     # derives the seal exclusively from promote's approved records, verifies dist/ before upload, never rebuilds.
@@ -966,6 +989,11 @@ def test_workflow_artifact_patterns_select_only_release_files_from_mixed_pool(tm
                 staged_src / f"palier-{version}-py3-none-manylinux_2_28_x86_64.whl"
             ).read_bytes()
         },
+        "release-wheel-Linux-arm64": {
+            f"palier-{version}-py3-none-manylinux_2_28_aarch64.whl": (
+                staged_src / f"palier-{version}-py3-none-manylinux_2_28_aarch64.whl"
+            ).read_bytes()
+        },
         "release-wheel-macOS": {
             f"palier-{version}-py3-none-macosx_11_0_arm64.whl": (
                 staged_src / f"palier-{version}-py3-none-macosx_11_0_arm64.whl"
@@ -1019,10 +1047,11 @@ def test_workflow_artifact_patterns_select_only_release_files_from_mixed_pool(tm
         build_result="success",
         root=ROOT,
     )
-    assert len(summary["distributions"]) == 4
+    assert len(summary["distributions"]) == 5
     assert sorted(p.name for p in out_dir.iterdir()) == sorted(
         [
             f"palier-{version}-py3-none-manylinux_2_28_x86_64.whl",
+            f"palier-{version}-py3-none-manylinux_2_28_aarch64.whl",
             f"palier-{version}-py3-none-macosx_11_0_arm64.whl",
             f"palier-{version}-py3-none-win_amd64.whl",
             f"palier-{version}.tar.gz",

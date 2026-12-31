@@ -27,7 +27,7 @@ Utilisez un environnement virtuel avec Python 3.11 ou plus récent :
 python -m pip install palier
 ```
 
-Les paquets binaires pour macOS (Apple silicon), Windows (x86-64) et Linux (manylinux x86-64) incluent le serveur Rust. Pour compiler depuis les sources, installez Rust puis lancez :
+Les paquets binaires pour macOS (Apple silicon), Windows (x86-64) et Linux (manylinux x86-64 et ARM64/aarch64) incluent le serveur Rust. Pour compiler depuis les sources, installez Rust puis lancez :
 
 ```sh
 git clone --branch v1.1.0 --depth 1 https://github.com/mohamed-laajaj/palier.git

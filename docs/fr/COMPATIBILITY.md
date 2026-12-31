@@ -32,8 +32,8 @@ Si le fournisseur de données renvoie `Any` ou `Unknown` (par exemple une table 
 
 ### Plateformes
 
-- Paquets binaires : macOS sur Apple silicon, Windows x86-64, Linux x86-64 (`manylinux_2_28`, glibc 2.28 ou plus récente).
-- Ailleurs : compiler depuis les sources avec Rust. Aucun wheel n’est publié pour Linux sur ARM, musl ou les Mac Intel.
+- Paquets binaires : macOS sur Apple silicon, Windows x86-64, Linux x86-64 et ARM64 (`manylinux_2_28`, glibc 2.28 ou plus récente).
+- Ailleurs : compiler depuis les sources avec Rust. Aucun wheel n’est publié pour Linux musl ou les Mac Intel.
 - Le workflow d’intégration continue est configuré pour Python 3.11 sous Ubuntu, macOS et Windows, avec des parcours Chromium et WebKit sous Linux. Cela décrit sa configuration, pas son résultat pour une version donnée. Firefox ne fait pas partie de ces parcours.
 - La prise en charge de BigQuery est testée avec un SDK simulé, pas sur Google Cloud. Voir [les tables distantes](REMOTE_TABLES.md#bigquery--contrat-testé-hors-ligne).
 

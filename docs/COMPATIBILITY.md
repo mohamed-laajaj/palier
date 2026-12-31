@@ -32,8 +32,8 @@ An untyped input such as a PyArrow table inferred as `Any` or `Unknown` can make
 
 ### Platforms
 
-- Binary wheels: macOS on Apple silicon, Windows x86-64, Linux x86-64 (`manylinux_2_28`, glibc 2.28 or newer).
-- Elsewhere: build from source with Rust. No wheel is published for Linux on ARM, musl or Intel Macs.
+- Binary wheels: macOS on Apple silicon, Windows x86-64, Linux x86-64 and ARM64 (`manylinux_2_28`, glibc 2.28 or newer).
+- Elsewhere: build from source with Rust. No wheel is published for Linux musl or Intel Macs.
 - The continuous integration workflow is configured for Python 3.11 on Ubuntu, macOS and Windows, with browser runs in Chromium and WebKit on Linux. This describes its configuration, not the result for a given release. Firefox is not part of those runs.
 - BigQuery support is tested with a simulated SDK, not against Google Cloud. See [remote tables](REMOTE_TABLES.md#bigquery).
 

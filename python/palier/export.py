@@ -1661,6 +1661,12 @@ def _write_text_atomic(
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(tmp_path, flags, 0o600 if existing_stat is not None else 0o666)
     try:
+        if os.name == "posix" and existing_stat is not None:
+            new = os.fstat(fd)
+            if (new.st_uid, new.st_gid) != (existing_stat.st_uid, existing_stat.st_gid):
+                # Never grant group access to a different group by copying
+                # just the old mode. Refuse replacement if preservation fails.
+                os.fchown(fd, existing_stat.st_uid, existing_stat.st_gid)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = -1
             handle.write(content)

@@ -4,6 +4,12 @@
 
 For an in-memory table, exports follow the active search and sort, not the checked rows. For SQL grids, see [remote tables](REMOTE_TABLES.md).
 
+## Replacing an HTML report
+
+`palier export html` writes a regular file beside the destination, then renames it into place. A failed write leaves the previous report intact. Both the directory and an existing report must be writable. A symbolic link keeps pointing to the updated target; other hard links still open the previous report.
+
+On POSIX, replacement preserves the owner, group and ordinary permission bits or fails. The new file does not inherit the old inode's extended attributes or custom access rules. Use a protected directory and check any additional permissions before distributing the report. An abrupt process kill can leave a `.palier-export-*.tmp` file containing report data. Once no export is running, remove any such remnants from that directory.
+
 ## Default XLSX cell-type contract
 
 A price such as `9007199254740993.07` is a text cell, not a rounded number. The table describes the file and how openpyxl reads it, not how a spreadsheet will display it. For zoned timestamps, the file includes an offset or UTC, not the time zone name. A historical offset with seconds (for example `Europe/Paris` before 1911) is written in UTC (`Z`): the instant is exact, but the calendar day can differ from local time.

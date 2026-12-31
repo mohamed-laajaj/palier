@@ -219,11 +219,20 @@ def test_permissions_links_relative_paths_and_incremental_export(
     report = tmp_path / "report.html"
     report.write_text(_PREVIOUS, encoding="utf-8")
     if os.name == "posix":
+        group = report.stat().st_gid
+        other = next((gid for gid in os.getgroups() if gid != group), None)
+        if other is not None:
+            try:
+                os.chown(report, -1, other)
+            except PermissionError:
+                pass  # Some filesystems disallow even a supplementary group.
+        original = report.stat()
         report.chmod(0o640)
     export_script_to_html(script, report, query={"n": ["4"]}, strict=True)
     assert 'class="metric-value">100</div>' in report.read_text(encoding="utf-8")
     if os.name == "posix":
         assert stat.S_IMODE(report.stat().st_mode) == 0o640
+        assert (report.stat().st_uid, report.stat().st_gid) == (original.st_uid, original.st_gid)
 
     # Incremental second export refreshes cleanly with no leftover temp files.
     export_script_to_html(script, report, query={"n": ["7"]}, strict=True)

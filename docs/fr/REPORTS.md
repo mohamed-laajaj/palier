@@ -4,6 +4,12 @@
 
 Pour une table en mémoire, l’export suit la recherche et le tri actifs, pas les lignes cochées. Pour les grilles SQL, voir [tables distantes](REMOTE_TABLES.md).
 
+## Remplacer un rapport HTML
+
+`palier export html` écrit un fichier ordinaire à côté de la destination puis le renomme. Si l’écriture échoue, l’ancien rapport reste intact. Le dossier et le rapport existant doivent être accessibles en écriture. Un lien symbolique continue de pointer vers la cible mise à jour ; les autres liens physiques ouvrent toujours l’ancien rapport.
+
+Sur les systèmes POSIX, le remplacement conserve le propriétaire, le groupe et les permissions ordinaires ou échoue. Le nouveau fichier ne reprend pas les attributs étendus ni les règles d’accès spécifiques de l’ancien. Utilisez un dossier protégé et contrôlez les permissions supplémentaires avant diffusion. Un arrêt brutal du processus peut laisser un fichier `.palier-export-*.tmp` contenant des données du rapport. Une fois tout export terminé, supprimez ces éventuels restes dans ce dossier.
+
 ## Contrat par défaut des types de cellules XLSX
 
 Un montant comme `9007199254740993.07` est une cellule de texte, pas un nombre arrondi. Le tableau décrit le fichier et sa lecture par openpyxl, pas son affichage dans un tableur. Pour les horodatages avec fuseau, le fichier indique un décalage ou l’heure UTC, pas le nom du fuseau. Un ancien décalage comportant des secondes (par exemple `Europe/Paris` avant 1911) est écrit en UTC (`Z`) : l’instant est exact, mais le jour calendaire peut différer de l’heure locale.

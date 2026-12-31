@@ -7,6 +7,34 @@ import { dateGrain } from "./layout.js";
 const PAD = { top: 20, right: 16, bottom: 30, left: 44 };
 const PALETTE_SIZE = 8;
 const LETTER = 7; // width of an average letter, in pixels, at the chart's text size
+
+function charUnits(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp >= 0x1100 && (cp <= 0x115f || cp >= 0x2e80)) return 1.9;
+  if (ch === "W" || ch === "M" || ch === "m" || ch === "—") return 1.8;
+  if (ch >= "A" && ch <= "Z") return 1.25;
+  if ("iljtfr ".includes(ch)) return 0.6;
+  return 1;
+}
+function textWidth(text) {
+  let u = 0;
+  for (const ch of String(text)) u += charUnits(ch);
+  return u * LETTER;
+}
+function clipToWidth(text, maxPx) {
+  const full = String(text);
+  if (textWidth(full) <= maxPx) return { text: full, clipped: false };
+  const budget = Math.max(0, maxPx - textWidth("…"));
+  let used = 0;
+  let out = "";
+  for (const ch of full) {
+    const w = charUnits(ch) * LETTER;
+    if (used + w > budget) break;
+    out += ch;
+    used += w;
+  }
+  return { text: (out || full.slice(0, 1)) + "…", clipped: true };
+}
 const LINE = 15; // the least distance between two labels, one above the other
 const MAX_NAMED = 6; // more names than this at the end of the lines would not be read
 const locale = () => document.documentElement.dataset.locale || "en";
@@ -750,11 +778,12 @@ function targetLine(p, left, right, at) {
   const bottom = p.height - PAD.bottom;
   const path = p.horizontal ? {x1:at, x2:at, y1:PAD.top, y2:bottom} : {x1:left, x2:right, y1:at, y2:at};
   const text = (p.ref_label || (french() ? "Objectif" : "Target")) + " · " + fmt(p.y_ref, p);
-  const x = p.horizontal ? Math.min(right, Math.max(left + text.length * 7, at)) : left + 3;
-  const max = Math.max(8, Math.floor((right - left) / 7));
-  const caption = text.length <= max ? text : text.slice(0, max - 1) + "…";
+  const edge = right - 4;
+  const { text: caption, clipped } = clipToWidth(text, Math.max(40, edge - left - 6));
+  const x = p.horizontal ? Math.min(edge, Math.max(left + textWidth(caption), at)) : left + 3;
   return [h("line", {class:"target-line", ...path}),
-    h("text", {class:"strong target-label", "text-anchor":p.horizontal ? "end" : "start", x:Math.min(right,x), y:p.horizontal ? 13 : at - 6}, caption)];
+    h("text", {class:"strong target-label", "text-anchor":p.horizontal ? "end" : "start", x:Math.min(edge,x), y:p.horizontal ? 13 : at - 6},
+      caption, ...(clipped ? [h("title", {}, text)] : []))];
 
 }
 
@@ -764,16 +793,18 @@ function patchHorizontalBarPlot(svg, gridLayer, axisLayer, marksLayer, cursor, t
   const largest = Math.max(Math.abs(low), Math.abs(high));
   const xTicks = ticks(low, high, Math.max(2, Math.min(5, Math.floor(width / 90))));
   const xTexts = xTicks.out.map((v) => formatAxisY(v, largest, props, xTicks.step));
-  const yTexts = axisLabels(props).map((t) => (t.length > 18 ? `${t.slice(0, 17)}…` : t));
-  const maxCatLen = yTexts.reduce((m, t) => Math.max(m, t.length), 1);
-  const padLeft = Math.min(Math.floor(width * 0.4), Math.max(PAD.left, maxCatLen * LETTER + 16));
+  const fullLabels = axisLabels(props);
+  const maxCatPx = fullLabels.reduce((m, t) => Math.max(m, textWidth(t)), LETTER);
+  const padLeft = Math.min(Math.floor(width * 0.4), Math.max(PAD.left, Math.ceil(maxCatPx) + 16));
   const direct = props.series.length === 1 && !props.series[0].lows && height >= props.x.length * 22;
   const values = direct ? props.x.map((_, i) => {
     const v = formatValue(props.series[0], i, props);
     return low < 0 && props.series[0].values[i] > 0 ? "+" + v : v.replace(/^-/, "−");
   }) : [];
-  const labelWidth = values.reduce((n, v) => Math.max(n, v.length * 8 + 14), 0);
+  const labelWidth = values.reduce((n, v) => Math.max(n, Math.ceil(textWidth(v)) + 16), 0);
   const showValues = direct && width - labelWidth - padLeft > 68;
+  const maxLabelPx = Math.max(LETTER, showValues ? padLeft - 10 : padLeft - 14);
+  const yLabels = fullLabels.map((t) => clipToWidth(t, maxLabelPx));
   const right = showValues ? labelWidth : PAD.right;
   const inner = { w: Math.max(40, width - padLeft - right), h: Math.max(40, height - PAD.top - PAD.bottom) };
   const xScale = (v) => padLeft + inner.w * ((v - low) / (high - low));
@@ -788,12 +819,13 @@ function patchHorizontalBarPlot(svg, gridLayer, axisLayer, marksLayer, cursor, t
   const grid = showValues ? [] : xTicks.out.map((v, idx) => h("g", {},
     h("line", { class: v === 0 ? "axis" : "grid", x1: xScale(v), x2: xScale(v), y1: PAD.top, y2: height - PAD.bottom }),
     h("text", { x: xScale(v), y: height - 10, "text-anchor": "middle" }, xTexts[idx])));
-  const yAxis = yTexts.map((text, i) =>
-    h("text", { "data-at": i, x: showValues ? 0 : padLeft - 10, y: position(i) + 4, "text-anchor": showValues ? "start" : "end" }, text));
+  const yAxis = yLabels.map(({ text, clipped }, i) =>
+    h("text", { "data-at": i, x: showValues ? 2 : padLeft - 10, y: position(i) + 4, "text-anchor": showValues ? "start" : "end" },
+      text, ...(clipped ? [h("title", {}, fullLabels[i])] : [])));
   if (showValues) {
     values.forEach((value, i) => {
       grid.push(h("rect", { class: "bar-track", x: padLeft, y: position(i) - 5, width: inner.w, height: 10, rx: 2 }));
-      yAxis.push(h("text", { class: "strong", "data-at": i, x: width - 1, y: position(i) + 4, "text-anchor": "end" }, value));
+      yAxis.push(h("text", { class: "strong", "data-at": i, x: width - 4, y: position(i) + 4, "text-anchor": "end" }, value));
     });
     if (low < 0) grid.push(h("line", { class: "zero-axis", x1: xScale(0), x2: xScale(0), y1: PAD.top, y2: height - PAD.bottom }));
   }

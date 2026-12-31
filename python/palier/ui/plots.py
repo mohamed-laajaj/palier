@@ -379,7 +379,12 @@ def histogram(
                 cuts = [bisect_left(ordered, edge, key=lambda a: _plain(a.as_py())) for edge in edges[1:-1]]
                 counts = [b - a for a, b in zip([0, *cuts], [*cuts, len(ordered)], strict=True)]
         keys = [(edges[i], edges[i + 1], i == len(counts) - 1) for i in range(len(counts))]
-        labels = [f"[{a} ; {b}{']' if last else '['}" for a, b, last in keys]
+        # Shorten display tails only when boundaries remain distinguishable.
+        # The numeric edges and selection keys above stay exact.
+        names = [f"{edge:.12g}" for edge in edges]
+        if len(set(names)) != len(set(edges)):
+            names = [str(edge) for edge in edges]
+        labels = [f"[{names[i]} ; {names[i + 1]}{']' if last else '['}" for i, (_, _, last) in enumerate(keys)]
         props = _base("histogram", x, "Effectif" if fr else "Count", height, {}, labels, counts)
         props.update(edges=edges, bin_style=style, excluded=excluded)
         return Domain(props, keys)

@@ -791,6 +791,51 @@ def _format_axis_num(val: float, largest: float, y_format: str, step: float, fre
     return text + (" " if unit and french else "") + unit
 
 
+def _char_units(ch: str) -> float:
+    cp = ord(ch)
+    if cp >= 0x1100 and (cp <= 0x115F or cp >= 0x2E80):
+        return 1.9
+    if ch in ("W", "M", "m", "—"):
+        return 1.8
+    if "A" <= ch <= "Z":
+        return 1.25
+    if ch in "iljtfr ":
+        return 0.6
+    return 1.0
+
+
+def _visual_width(text: str) -> float:
+    return sum(_char_units(ch) for ch in text) * 7.0
+
+
+def _clip_to_width(text: str, max_px: float) -> tuple[str, bool]:
+    if _visual_width(text) <= max_px:
+        return text, False
+    budget = max(0.0, max_px - _visual_width("…"))
+    used = 0.0
+    out: list[str] = []
+    for ch in text:
+        w = _char_units(ch) * 7.0
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    return ("".join(out) or text[:1]) + "…", True
+
+
+def _histogram_edges(edges: list[Any], style: dict[str, Any], french: bool, numbers: str) -> list[str]:
+    if len(edges) < 2 or edges[0] == edges[-1]:
+        return [_chart_number(v, style, french, numbers, digits=2) for v in edges]
+    step = abs(edges[-1] - edges[0]) / max(1, len(edges) - 1)
+    digits = max(2, min(10, -math.floor(math.log10(step)) + 1)) if step > 0 else 2
+    while digits <= 10:
+        formatted = [_chart_number(v, style, french, numbers, digits=digits) for v in edges]
+        if len(set(formatted)) == len(formatted):
+            return formatted
+        digits += 1
+    return [_chart_number(v, style, french, numbers, digits=10) for v in edges]
+
+
 def _format_x_tick(val: Any, x_kind: str) -> str:
     if val is None:
         return "—"
@@ -885,7 +930,7 @@ def _render_chart_svg(
         if mark == "waterfall":
             row(props["start_label"], [None, props["start"]])
         if mark == "histogram":
-            edges = [_chart_number(v, props["bin_style"], french_numbers, numbers, digits=10) for v in props["edges"]]
+            edges = _histogram_edges(props["edges"], props["bin_style"], french_numbers, numbers)
         for i, key in enumerate(xs):
             if mark == "histogram":
                 key = edges[i] if props["edges"][i] == props["edges"][i + 1] else (
@@ -969,8 +1014,10 @@ def _render_chart_svg(
     pad_top = 20
     pad_right = 40 if horizontal else 20
     pad_bottom = 36 if bottom_title else 30
-    label_width = max(map(len, left_labels), default=1) * 8
-    pad_left = min(260, max(52, label_width + 18 + (18 if show_left_title else 0)))
+    label_width = max(map(_visual_width, left_labels), default=7.0)
+    max_left = int(width * 0.4) if horizontal else 260
+    pad_left = min(max_left, max(52, math.ceil(label_width) + 18 + (18 if show_left_title else 0)))
+    left_label_budget = max(14.0, pad_left - (30 if show_left_title else 14))
     inner_w = max(80, width - pad_left - pad_right)
     inner_h = max(60, height - pad_top - pad_bottom)
 
@@ -1004,11 +1051,19 @@ def _render_chart_svg(
         f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{_escape(title or mark + " chart")}">',
     ]
 
-    def axis_text(position: float, text: str, *, left: bool) -> str:
+    def axis_text(position: float, text: str, *, left: bool, full: str | None = None) -> str:
         if left:
             x, y, anchor = pad_left - 10.0, position + 4, "end"
-        else:
-            x, y, anchor = position, height - (18 if bottom_title else 10), "middle"
+            if horizontal:
+                shown, clipped = _clip_to_width(text, left_label_budget)
+                if clipped or (full is not None and full != shown):
+                    return (
+                        f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">'
+                        f"{_escape(shown)}<title>{_escape(full or text)}</title></text>"
+                    )
+                return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{_escape(shown)}</text>'
+            return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{_escape(text)}</text>'
+        x, y, anchor = position, height - (18 if bottom_title else 10), "middle"
         return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{_escape(text)}</text>'
 
     svg_parts.append('<g class="grid-layer">')
@@ -1038,7 +1093,7 @@ def _render_chart_svg(
         if not horizontal:
             at = min(at, width - len(x_labels_txt[i]) * 4)
         if at - last_tick >= (16 if horizontal else max_x_len * 7 + 4):
-            svg_parts.append(axis_text(at, x_labels_txt[i], left=horizontal))
+            svg_parts.append(axis_text(at, x_labels_txt[i], left=horizontal, full=str(xs[i]) if horizontal else None))
             last_tick = at
     if bottom_title:
         svg_parts.append(

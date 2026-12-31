@@ -275,6 +275,10 @@ Exemple sans service externe :
   strictement équivalents, cache_key="catalogue:v1" remplace l’identité de
   toutes les captures ; la portée, la fonction et les inputs restent dans
   la clé. Ne pas utiliser cette option pour fusionner des accès différents.
+  Une entrée dont la classe est déclarée dans le script est identifiée par
+  l’objet classe : son résultat n’est réutilisé que dans cette session,
+  quelle que soit la portée. Pour le partager, déclarer la classe dans un
+  module importé ; voir MODULES.md.
 • Sans durée, pas de réutilisation après résolution. Les durées sont testées
   à la prochaine demande de cette clé, pas par minuterie. Après ttl, pendant
   stale_while_revalidate, une ancienne réponse de la même clé peut rester

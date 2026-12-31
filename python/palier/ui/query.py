@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import math
-import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from contextvars import ContextVar
@@ -20,6 +18,7 @@ from ..reactive.identity import reader_key
 from ..reactive.owner import Owner, current_owner
 from ..reactive.signal import _Pending
 from ..user import UserContext
+from ._modules import input_key
 from .jobs import Context, Result, Ticket
 from .screen import current
 
@@ -115,8 +114,8 @@ class Query(Derived[T]):
             key: tuple[Any, ...] = ()
             if shared or fresh or stale or namespace is not None:
                 # The key includes types as well as values. It is never unpickled.
-                payload = pickle.dumps(sorted(values.items()), protocol=5)
-                key = (*self._prefix, hashlib.sha256(payload).digest())
+                reader = getattr(func, "__qualname__", "query") if shared else ""
+                key = (*self._prefix, *input_key(values, shared=reader))
 
             async def compute(ctx: Context, publish: Callable[[Result], None]) -> Any:
                 if "ctx" in signature.parameters:

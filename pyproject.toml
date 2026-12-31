@@ -48,7 +48,7 @@ include = [
     "/assets/studio", "/brand", "/docs/DEBUG_ONLY_CHECKS.md",
     "/docs/fr/", "/docs/CHARTS.md", "/docs/EXAMPLES.md", "/docs/REPORTS.md", "/docs/STUDIO.md", "/CHANGELOG.md",
     "/llms.txt", "/docs/REACTIVITY.txt", "/docs/MIGRATION.md", "/docs/THREAT_MODEL.md", "/docs/REMOTE_TABLES.md",
-    "/docs/COMPATIBILITY.md", "/docs/DEPLOYMENT.md", "/docs/OPERATIONS.md", "/docs/CONFIGURATION.md", "/docs/ERRORS.md", "/docs/DEPENDENCIES.md",
+    "/docs/COMPATIBILITY.md", "/docs/DEPLOYMENT.md", "/docs/OPERATIONS.md", "/docs/CONFIGURATION.md", "/docs/ERRORS.md", "/docs/MODULES.md", "/docs/DEPENDENCIES.md",
     "/docs/CHAT.md", "/docs/CHAT_ARCHITECTURE.md",
     "/examples/reactive/*.py", "/examples/reactive/sales.csv", "/examples/reactive/retail.csv",
 ]

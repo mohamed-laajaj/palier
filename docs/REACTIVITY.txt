@@ -342,7 +342,10 @@ permits reuse; stale_while_revalidate keeps the prior result during refresh.
 The default scope is session. User scope requires trusted identity. Global
 sharing is public. Reuse a cache_key only for truly equivalent clients.
 Shared caches and in-flight deduplication live inside one Python worker
-process, never across --workers > 1 or --isolate-sessions.
+process, never across --workers > 1 or --isolate-sessions. An input whose
+class is declared in the app script is identified by the class object: its
+result is reused in that session only, whatever the scope. Declare the class
+in an imported module to share it; see MODULES.md.
 
 Commands, forms and concurrency
 -------------------------------

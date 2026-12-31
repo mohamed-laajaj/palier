@@ -58,6 +58,14 @@ signatures et trois exemples. Utiliser palier docs --json pour un outil.
   argument au lieu de passer une lambda. Un if au niveau du script ne sert
   qu'au montage ; placer le calcul conditionnel dans @p.derived et les
   changements de structure dans @p.view.
+• Un signal est une référence, pas une valeur : l’utiliser dans if x,
+  f"Bonjour {x}" ou str(x) lève ReactiveError au lieu d’afficher son adresse
+  objet. Passez le signal à une sortie (p.text(nom)), formatez nom() dans
+  @p.derived ou @p.view, ou utilisez repr(nom) pour le débogage :
+
+      nom = p.input("Nom", "Ada", key="nom")
+      p.text(nom)
+      p.text(p.derived(lambda: f"Bonjour {nom()}"))
 • p.select à options fixes, p.slider, p.number, p.toggle et p.input renvoient un état. Un
   bind= permet d'utiliser un p.state existant, un key= de nommer le contrôle.
   Les saisies d'un même événement sont validées puis appliquées ensemble.
@@ -300,12 +308,29 @@ Exemple sans service externe :
   un menu multiple, p.Selection() reprend la convention empty= du contrôle.
   Si l’échec survient après un démontage irréversible, la session affiche
   une erreur au lieu de continuer sur un écran incohérent. Une commande
-  async reçoit ses arguments et éventuellement ctx ; sa valeur de retour
-  devient commande.result. pending et error sont aussi des signaux.
+  async ne peut ni lire un signal vivant (x(), x.peek()) ni modifier un état
+  (x.set(...)) : passez les entrées via args=(...), lisez une requête prête
+  par devis(), renvoyez une valeur pour la publier dans commande.result (ou
+  utilisez invalidates=[...]), et réservez une commande synchrone (def) aux
+  écritures sur p.state. pending et error sont aussi des signaux.
   Une commande peut lire une requête prête par devis(). Une commande
   async lit la version disponible au clic, même après un await. Si cette
   donnée est indispensable, préférez args=(devis,) : ce lien désactive
   le bouton tant que la valeur manque ou reste périmée.
+
+      compteur = p.state(0, key="compteur")
+
+      @p.command
+      def incrementer():
+          compteur.set(compteur() + 1)
+
+      @p.command
+      async def enregistrer(valeur):
+          return f"Enregistré : {valeur}"
+
+      p.button("Incrémenter", command=incrementer)
+      p.button("Enregistrer", command=enregistrer, args=(compteur,))
+      p.text(p.derived(lambda: enregistrer.result() or "En attente"))
   invalidates=[...] ne s’applique qu’après un succès (requêtes ou sources SQL).
   Changer de page ne coupe pas une commande acceptée : si sa vue n’existe
   plus, une notification annonce son succès ou son échec. La fermeture
@@ -798,7 +823,9 @@ True
 
 • x est une référence. x() lit et enregistre une dépendance directe dans
   un calcul. x.peek() lit le dernier instantané validé hors calcul. Un test
-  « if x » sur une référence est une erreur : écrire « if x() ».
+  « if x » ou une mise en chaîne « f"{x}" » / « str(x) » sur une référence
+  lève ReactiveError : écrire « if x() » ou « f"{x()}" » dans une formule
+  (repr(x) reste disponible pour le débogage).
 • Une fonction dérivée est synchrone et sans effet de bord. Le moteur suit
   les lectures réellement effectuées, y compris dans les fonctions appelées.
   Il ne tente pas de déduire les mutations Python ni les changements de fichiers.

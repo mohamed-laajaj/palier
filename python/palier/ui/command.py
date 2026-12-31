@@ -11,7 +11,7 @@ from typing import Any, Literal, overload
 from ..diagnostics import Refusal, public_message, report, trace, with_reference
 from ..reactive import Derived, Signal, State
 from ..reactive.owner import acting, current_owner
-from ..reactive.signal import _Pending, command_runtime
+from ..reactive.signal import _Pending, async_command, command_runtime
 from .jobs import CancelToken, Context, Result, Ticket
 from .query import Query, _command_snapshot, command_queries
 from .screen import Props, current
@@ -110,9 +110,11 @@ class Command:
 
             async def submit(ctx: Context, publish: Callable[[Result], None]) -> Any:
                 token = command_queries.set(captured)
+                async_token = async_command.set(True)
                 try:
                     return await self._invoke(args, ctx)
                 finally:
+                    async_command.reset(async_token)
                     command_queries.reset(token)
 
             def receive(outcome: Result) -> None:
@@ -173,9 +175,11 @@ def command(
     """Turn a function into a write that the reader triggers with p.button or p.form.
 
     The returned p.Command is not called directly. The function may be def or async def; a
-    parameter named ctx receives the p.Context. invalidates= refreshes those queries or SQL
-    datasets after a success. A failed command, or one with an unknown outcome, is not
-    replayed.
+    parameter named ctx receives the p.Context. A synchronous def command may read and write
+    p.state; an async def command cannot read live signals or call .set()—pass inputs via
+    button args=, read ready queries with query(), and return a value for .result.
+    invalidates= refreshes those queries or SQL datasets after a success. A failed command,
+    or one with an unknown outcome, is not replayed.
 
     Example:
 

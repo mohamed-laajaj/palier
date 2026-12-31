@@ -17,6 +17,15 @@ signal itself to an output. Read it with signal() in a tracked calculation
 or a view. A top-level if does not subscribe. Do not mutate a published
 container; return a new value when its contents change.
 
+A signal is a reference, not a value. Using it in if signal:, f"{signal}" or
+str(signal) raises ReactiveError instead of silently showing an object
+address. Pass the signal directly to an output, format signal() inside
+@p.derived or @p.view, or use repr(signal) for debugging:
+
+    name = p.input("Name", "Ada", key="name")
+    p.text(name)
+    p.text(p.derived(lambda: f"Hello {name()}"))
+
 A command can write to a state. Derived calculations are pure, synchronous
 and take no arguments. A batch publishes the settled state, not the sequence
 of intermediate writes. Dependencies follow the branch actually read. Equal
@@ -342,6 +351,26 @@ A form calls its command with one dictionary by key or label. Validation
 belongs in the command. Use invalidates=[read] or read.refresh() for reads
 affected by a successful write. Observe pending, error and result. An unknown
 outcome is not permission to retry; reconcile with the system of record.
+
+A synchronous def @p.command runs on the session thread and can read or write
+p.state directly. An async def @p.command runs off the session thread and
+cannot read live signals (signal(), signal.peek()) or call state.set(...).
+Pass inputs through button args=, read a ready @p.query with query(), and
+return a value to publish it on command.result (or use invalidates=[...]):
+
+    count = p.state(0, key="count")
+
+    @p.command
+    def increment():
+        count.set(count() + 1)
+
+    @p.command
+    async def save(current):
+        return f"Saved {current}"
+
+    p.button("Increment", command=increment)
+    p.button("Save", command=save, args=(count,))
+    p.text(p.derived(lambda: save.result() or "Idle"))
 
 invalidates=[read] and read.refresh() clear only the matching scope prefix
 inside the handling worker (for scope="user", only that user's entries, never

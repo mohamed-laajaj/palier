@@ -29,7 +29,24 @@ structural_reads: ContextVar[tuple[Owner, dict[Signal[Any], int]] | None] = Cont
 )
 # Only the synchronous command dispatcher may read without subscribing.
 command_runtime: ContextVar[Any] = ContextVar("palier_command_runtime", default=None)
+# Set while an async @p.command coroutine runs outside the session thread.
+async_command: ContextVar[bool] = ContextVar("palier_async_command", default=False)
 StructuralUpdate = Callable[[], Callable[[], None] | None]
+
+_SIGNAL_TEXT = (
+    "A signal is a reference, not a value. Pass it to an output, "
+    "read signal() inside @p.derived or @p.view, or use repr(signal) for debugging."
+)
+_ASYNC_COMMAND_READ = (
+    "An async @p.command cannot read live signals or state. "
+    "Pass values via p.button(..., args=(...)), read a ready @p.query with query(), "
+    "return a value for command.result, or use a synchronous @p.command."
+)
+_ASYNC_COMMAND_WRITE = (
+    "An async @p.command cannot mutate state. "
+    "Return a value to expose it via command.result, refresh reads with "
+    "@p.command(invalidates=[...]), or use a synchronous @p.command."
+)
 
 
 class ValuePending(Refusal, ReactiveError):
@@ -101,6 +118,12 @@ class Signal(Generic[T]):
     def __bool__(self) -> bool:
         raise ReactiveError("A signal is a reference. Use signal() inside @derived.")
 
+    def __str__(self) -> str:
+        raise ReactiveError(_SIGNAL_TEXT)
+
+    def __format__(self, spec: str) -> str:
+        raise ReactiveError(_SIGNAL_TEXT)
+
     def __call__(self) -> T:
         reader = evaluating.get()
         if reader is not None and reader in reader.owner.runtime._path:
@@ -118,6 +141,8 @@ class Signal(Generic[T]):
                 ancestor = ancestor.parent
         elif reader is None and command_runtime.get() is self.owner.runtime:
             return self.peek()
+        elif async_command.get():
+            raise ReactiveError(_ASYNC_COMMAND_READ)
         else:
             raise ReactiveError("Use signal() inside @derived or @view, or signal.peek() for a snapshot.")
         owner._check_source(self.owner)
@@ -140,6 +165,8 @@ class Signal(Generic[T]):
 
     def peek(self) -> T:
         """Read the committed snapshot. Never silently omit a dependency."""
+        if async_command.get():
+            raise ReactiveError(_ASYNC_COMMAND_READ)
         self.owner._check_live()
         self.owner._check_access()
         self.owner.runtime._check_thread()
@@ -210,6 +237,8 @@ class State(Signal[T]):
         owner._bindings.callback(self._guards.remove, entry)
 
     def set(self, value: T) -> None:
+        if async_command.get():
+            raise ReactiveError(_ASYNC_COMMAND_WRITE)
         self.owner._check_live()
         self.owner._check_access()
         if command_runtime.get() is self.owner.runtime:

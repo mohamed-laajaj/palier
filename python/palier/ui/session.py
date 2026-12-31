@@ -364,12 +364,15 @@ class ReactiveSession:
         screen = self.screen
         sync_url = isinstance(changes, _Navigation)
         with _view_commit(screen):
+            # A local edit can change a linked menu indirectly via its domain.
+            # Compare encoded parameters, never application objects.
+            before = (
+                screen.urls.params()
+                if self._history_params is not None and not isinstance(changes, _HistoryNavigation)
+                else None
+            )
             if callable(changes):
-                # Compare encoded URL values, never application objects.
-                before = screen.urls.params() if self._history_params is not None else None
                 changes()
-                if before is not None and screen.urls.params() != before:
-                    self._history_params = None
             else:
                 if isinstance(changes, _HistoryNavigation):
                     self._history_params = changes.raw
@@ -383,6 +386,8 @@ class ReactiveSession:
                         screen.jobs.resume()
                     for state, value in {**screen.changed_files(), **changes}.items():
                         state.set(value)
+            if before is not None and screen.urls.params() != before:
+                self._history_params = None
         self._flush(sync_url=sync_url)
 
     def _flush(self, *, sync_url: bool = False) -> None:
@@ -451,6 +456,13 @@ class ReactiveSession:
         self._retired.clear()
         query = screen.urls.params()
         history = self._history_params
+        # A later job can constrain an already restored menu. A field that
+        # was absent from the history entry is still not an edit.
+        if history is not None and any(
+            key in history and self._sent_query.get(key) == history[key] != value
+            for key, value in query.items()
+        ):
+            self._history_params = history = None
         if history is not None and not sync_url:
             # Back/Forward can predate a field, including one mounted by a
             # later query. Publishing its default would truncate Forward.

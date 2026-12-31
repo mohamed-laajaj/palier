@@ -68,7 +68,7 @@ PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv
 ```
 
 - `--no-uv` conserve l’environnement que vous avez figé. Sinon, `uv` peut résoudre les dépendances PEP 723 au démarrage. Sous POSIX, envoyez un seul `SIGTERM` au processus `palier run` que vous avez lancé : `uv` le transmet au lanceur imbriqué. Viser tout le groupe peut forcer l’arrêt. Testez ensemble votre superviseur et votre lanceur.
-- `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions. Dès réception de la demande d’arrêt, les workers ignorent les rechargements en attente, mais ne peuvent pas annuler un rechargement déjà commencé.
+- `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions. Dès réception de la demande d’arrêt, les workers ignorent les rechargements en attente, mais ne peuvent pas annuler un rechargement déjà commencé. Cela ne fige pas le code. Un worker redémarré et chaque nouvelle session avec `--isolate-sessions` ou `--run-timeout` relisent les fichiers. Utilisez un répertoire immuable par version ; sinon deux versions peuvent servir en même temps.
 - Donnez à chaque instance un `TMPDIR` privé et existant (`TMP` ou `TEMP` sous Windows). Les envois et les résultats paginés y sont écrits. Si le dossier manque, le serveur s’arrête au démarrage sur une panique Rust qui cite `upload_dir`.
 - Palier ne balaie jamais `TMPDIR` et ne devine aucun PID mort au démarrage, afin de ne jamais supprimer le dossier d’une instance active (y compris entre conteneurs sur un volume partagé). Pour retirer les temporaires d’une instance même après un `SIGKILL` de `palier-server`, attribuez-lui une racine éphémère dédiée avec `tools/operations/instance_tmp.py` (ou un gestionnaire de service tel que systemd `PrivateTmp=yes` / stockage éphémère de conteneur) :
 
@@ -160,7 +160,9 @@ En mode `jwt`, définissez `PALIER_JWT_SECRET` ou `PALIER_JWKS_FILE`, avec `PALI
 
 L’identité est contrôlée à l’arrivée d’une connexion ou d’une requête HTTP. En mode `jwt`, un WebSocket ouvert authentifié par un jeton portant `exp` est fermé par connexion à l’échéance (code de fermeture `4401`, motif `token expired`), ce qui bloque tout nouvel événement et envoi sur cette connexion ; la reconnexion avec un jeton renouvelé de même identité et mêmes rôles reprend la session sans rejouer de commande. L’application de `exp` n’assure pas une révocation en ligne avant l’échéance, et en mode `headers` les en-têtes proxy ne portent pas d’expiration : un WebSocket déjà ouvert reste actif jusqu’à sa fermeture par le proxy ou le redémarrage du serveur. Si l’accès doit cesser immédiatement, contrôlez les droits courants dans la source de données à chaque lecture et à chaque commande, puis fermez la connexion sur le proxy ou redémarrez l’instance.
 
-Un autre compte ne peut pas reprendre une session : le serveur répond 403. Après un changement de compte dans le même onglet, le client actuel du navigateur continue d’essayer l’ancienne session : fermez l’onglet et ouvrez l’adresse dans un nouveau.
+Le serveur refuse la reprise par un autre compte (403). Après une coupure anormale, le navigateur vérifie la session via `GET /session-check`. Transmettez la même identité et le même préfixe que pour le WebSocket. En cas de changement de propriétaire confirmé, il abandonne l’ancienne session et ses saisies. Une panne réseau ne suffit pas à établir ce changement.
+
+Une saisie locale encore en file peut reprendre si l’identité et le contrôle correspondent. Une modification déjà transmise sans accusé de réception peut avoir été appliquée : vérifiez la valeur après reconnexion. La rejouer systématiquement pourrait écraser une édition plus récente d’un autre onglet. Une commande n’est jamais renvoyée automatiquement.
 
 ## Limites et quotas
 
@@ -354,7 +356,7 @@ La base ne porte pas de numéro de schéma : gardez la sauvegarde prise avant ch
 
 | Événement | Ce qui se passe | Que faire |
 |---|---|---|
-| Un worker meurt | Il est relancé. Les contrôles compatibles et les états simples reviennent ; les commandes, formulaires, envois et sélections de table ne sont pas rejoués | Vérifier `worker_exits` et la sortie d’erreur |
+| Un worker meurt | Il redémarre. Un point de reprise peut restaurer les états simples. Même avec `PALIER_WORKER_CHECKPOINT=0`, le même onglet peut rétablir les contrôles compatibles si l’identité correspond ; pas les commandes, formulaires, envois ou sélections de table | Vérifier `worker_exits` et la sortie d’erreur |
 | Le serveur ou l’hôte redémarre | Toutes les sessions sont perdues ; les navigateurs en reçoivent de nouvelles | Rapprocher les écritures qui étaient en cours |
 | Le serveur est tué (`SIGKILL`, mémoire épuisée) | Un dossier `palier-uploads-*` reste dans `TMPDIR` et le démarrage suivant ne le supprime pas | Lancez chaque instance via `tools/operations/instance_tmp.py --parent ...` (ou systemd `PrivateTmp=yes`) afin de ne supprimer que sa racine possédée à la sortie ; sinon ne supprimez le dossier que quand aucune instance n’utilise ce `TMPDIR` |
 | `palier run` est tué seul (`kill -9`, mémoire épuisée) | Son serveur a son propre groupe de processus et continue de répondre ; le démarrage suivant échoue avec `Address already in use` | Trouver `palier-server` avec `ps`, lui envoyer `SIGTERM`, puis démarrer. Un superviseur qui tue par groupe de processus ne l’atteint pas |

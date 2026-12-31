@@ -68,7 +68,7 @@ PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv
 ```
 
 - `--no-uv` keeps your pinned environment. Otherwise `uv` can resolve PEP 723 dependencies at startup. On POSIX, send one `SIGTERM` to the outer `palier run` only: `uv` forwards it to the inner launcher. Signalling the whole group can force shutdown. Test your supervisor and launcher together.
-- `PALIER_WATCH=0` stops an edited file from reloading every session. Workers ignore queued reloads once they receive the shutdown request, but cannot undo a reload already in progress.
+- `PALIER_WATCH=0` stops an edited file from reloading every session. Workers ignore queued reloads once they receive the shutdown request, but cannot undo a reload already in progress. This does not freeze code. A restarted worker, and every new session with `--isolate-sessions` or `--run-timeout`, reads the files again. Keep one immutable directory per version to avoid serving two versions at once.
 - Give each instance a private, existing `TMPDIR` (`TMP` or `TEMP` on Windows). Uploads and paged results are written there. If the folder is missing, the server stops at start with a Rust panic that names `upload_dir`.
 - Palier never scans `TMPDIR` or guesses dead PIDs at startup, because doing so would risk deleting an active instance's directory (for example across containers sharing a volume). To remove an instance's temporary files even after `palier-server` receives `SIGKILL`, give each instance its own ephemeral directory with `tools/operations/instance_tmp.py` (or a service manager such as systemd `PrivateTmp=yes` / container ephemeral storage):
 
@@ -160,7 +160,9 @@ In `jwt` mode set one of `PALIER_JWT_SECRET` or `PALIER_JWKS_FILE`, with `PALIER
 
 Identity is checked when a connection or an HTTP request arrives. In `jwt` mode, an open WebSocket authenticated by a token with `exp` is closed per connection at `exp` (close code `4401`, reason `token expired`), blocking further events and updates on that connection; reconnecting with a renewed token for the same identity and roles resumes the session without replaying commands. Enforcing `exp` does not perform online IdP revocation before `exp`, and in `headers` mode proxy headers carry no expiration claim so an open WebSocket stays live until closed by the proxy or server restart. If access must end at once, check current rights in the data source on every read and command, and close the connection at the proxy or restart the instance.
 
-Another account cannot resume a session: the server answers 403. After an account switch in the same tab, the current browser client keeps retrying the previous session: close the tab and open the address in a new one.
+A different account cannot resume a session (403). After an abnormal disconnect, the browser checks `GET /session-check`. Forward the same identity and path prefix as for the WebSocket. A confirmed owner mismatch clears the old session and its edits. A network failure alone does not establish a mismatch.
+
+A queued local edit can resume when both identity and control match. An edit already sent but not acknowledged might have been applied: check the value after reconnecting. Always resending it could overwrite a later edit from another tab. Commands are never retried automatically.
 
 ## Limits and quotas
 
@@ -354,7 +356,7 @@ The database carries no schema version: keep the backup taken before each upgrad
 
 | Event | What happens | What to do |
 |---|---|---|
-| A worker crashes | It is restarted. Compatible controls and simple states come back; commands, forms, uploads and table selections are not replayed | Check `worker_exits` and standard error |
+| A worker crashes | It restarts. A checkpoint may restore simple states. Even with `PALIER_WORKER_CHECKPOINT=0`, the same tab may restore compatible controls if identity still matches; not commands, forms, uploads or table selections | Check `worker_exits` and standard error |
 | The server or host restarts | All sessions are lost; browsers get new ones | Reconcile writes that were in progress |
 | The server is killed (`SIGKILL`, out of memory) | A `palier-uploads-*` folder stays in `TMPDIR` and the next start does not remove it | Launch each instance under `tools/operations/instance_tmp.py --parent ...` (or systemd `PrivateTmp=yes`) so only that instance's owned root is removed on exit; otherwise delete the folder only when no instance uses that `TMPDIR` |
 | `palier run` itself is killed (`kill -9`, out of memory) | Its server runs in its own process group and keeps serving; the next start fails with `Address already in use` | Find `palier-server` with `ps`, send it `SIGTERM`, then start. A supervisor that kills by process group does not reach it |

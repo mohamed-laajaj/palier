@@ -56,6 +56,7 @@ def capture(
     program = Program(Path(path), project, compile(source, path, "exec", dont_inherit=True))
     elements: dict[str, Props] = {}
     buffers: dict[str, Props] = {}
+    assets: dict[str, Props] = {}
 
     def receive(op: Props) -> None:
         kind = op["op"]
@@ -65,6 +66,8 @@ def capture(
             elements.pop(op["id"], None)
         elif kind == "table":
             buffers[op["ref"]] = op
+        elif kind == "asset":
+            assets[op["ref"]] = op
         elif kind == "page":
             emit(op)
 
@@ -83,6 +86,13 @@ def capture(
             live = {op["props"]["ref"] for op in elements.values() if op["kind"] == "dataframe"}
             for ref in buffers.keys() - live:
                 del buffers[ref]
+            live_assets = {
+                op["props"]["ref"]
+                for op in elements.values()
+                if op["kind"] in ("image", "download_button") and isinstance(op["props"].get("ref"), str)
+            }
+            for ref in assets.keys() - live_assets:
+                del assets[ref]
 
         settle()
         # Apply parameters in declaration order. The first can change the
@@ -129,6 +139,10 @@ def capture(
                 ref = element["props"]["ref"]
                 if ref in buffers:
                     emit(buffers.pop(ref))
+            if element["kind"] in ("image", "download_button"):
+                ref = element["props"].get("ref")
+                if isinstance(ref, str) and ref in assets:
+                    emit(assets.pop(ref))
         return list(elements.values())
     finally:
         app.close()

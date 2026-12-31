@@ -374,7 +374,15 @@ def histogram(
         counts: list[int] = []
         if lo is not None:
             n = bins if lo < hi else 1
-            edges = [lo, *(lo + (hi - lo) * i / n for i in range(1, n)), hi]
+            lo_f, hi_f = float(lo), float(hi)
+            # Keep exact lo + (hi - lo) * i / n on finite ranges (avoids ULP drift on 0.7);
+            # divide first only when hi - lo overflows to inf (e.g. [-1e308, 1e308]).
+            span_val = hi_f - lo_f
+            if math.isfinite(span_val):
+                edges = [lo, *(lo_f + span_val * i / n for i in range(1, n)), hi]
+            else:
+                bin_step = (hi_f / n) - (lo_f / n)
+                edges = [lo, *(lo_f + bin_step * i for i in range(1, n)), hi]
             if prepared is not None:
                 counts = [0] * n
                 for i, count in zip(table["_bin"], table["_count"], strict=True):
@@ -385,7 +393,7 @@ def histogram(
         keys = [(edges[i], edges[i + 1], i == len(counts) - 1) for i in range(len(counts))]
         # Shorten display tails only when boundaries remain distinguishable.
         # The numeric edges and selection keys above stay exact.
-        step = abs(edges[-1] - edges[0]) / len(counts) if counts else 0
+        step = abs((float(edges[-1]) / len(counts)) - (float(edges[0]) / len(counts))) if counts else 0
         digits = max(2, min(10, 1 - math.floor(math.log10(step)))) if 0 < step < math.inf else 2
         names = [
             str(edge) if isinstance(edge, int) or 0 < abs(edge) < 10**-digits

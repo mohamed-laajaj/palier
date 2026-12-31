@@ -92,10 +92,13 @@ def _initialize(db: sqlite3.Connection) -> None:
                 raise
             sleep(delay)
             delay = min(delay * 2, 0.1)
+    db.execute("PRAGMA synchronous=NORMAL")
     with db:
         db.execute("BEGIN IMMEDIATE")
         for statement in _SCHEMA:
             db.execute(statement)
+        if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+            db.execute("PRAGMA user_version=1")
 
 
 class _SQLite:
@@ -180,9 +183,16 @@ class _SQLite:
         return ident
 
     def rename(self, scope: str, thread: str, title: str) -> None:
+        if type(title) is not str:
+            raise ValueError("Conversation title must be a string.")
+        if any(not ch.isprintable() for ch in title):
+            raise ValueError("Conversation title must contain only printable characters.")
+        cleaned = title.strip()
+        if not cleaned or len(cleaned) > 200:
+            raise ValueError("Conversation title must be 1 to 200 printable characters.")
         with self._transaction(write=True) as db:
             _require(db.execute("UPDATE chat_threads SET title=?,updated=? WHERE scope=? AND id=?",
-                                (title, time_ns(), scope, thread)).rowcount)
+                                (cleaned, time_ns(), scope, thread)).rowcount)
 
     def delete(self, scope: str, thread: str) -> None:
         with self._transaction(write=True) as db:

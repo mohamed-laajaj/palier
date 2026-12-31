@@ -286,15 +286,22 @@ class Runner(threading.Thread):
         ident = message["id"]
         token = ident.partition("-")[0]
         screen = self.session.screen
+        freed_bytes = len(blob)
         try:
             if "path" in message:
-                blob = Path(message["path"]).read_bytes()
+                path = Path(message["path"])
+                try:
+                    freed_bytes = path.stat().st_size
+                except OSError:
+                    pass
+                blob = path.read_bytes()
+                freed_bytes = len(blob)
             if screen and (stage := screen.uploads.get(token)):
                 stage(ident, UploadedFile(message["name"], message["mime"], blob))
         except OSError:
             pass  # The session was evicted and its spool file has been removed.
         finally:
-            self._emit({"op": "upload_freed", "bytes": len(blob), "file_id": ident})
+            self._emit({"op": "upload_freed", "bytes": freed_bytes, "file_id": ident})
 
     def _timed(self, action, *args, chat_mount: bool = False) -> None:
         self.session.begin_run()
@@ -309,6 +316,7 @@ class Runner(threading.Thread):
             self.session.last_cancelled = True
             report(exc)
         finally:
+            elapsed = time.perf_counter() - start
             base = self.revision
             if not self.session.last_cancelled:
                 self.revision += 1
@@ -318,7 +326,7 @@ class Runner(threading.Thread):
                 "op": "run",
                 "busy": False,
                 "cancelled": self.session.last_cancelled,
-                "ms": round((time.perf_counter() - start) * 1000, 1),
+                "ms": round(elapsed * 1000, 1),
                 "native": {**self._native(), "base": base},
                 **self.session.stats(),
             }
@@ -327,8 +335,26 @@ class Runner(threading.Thread):
                 self._restoring = False
             if not self.session.last_cancelled and env_bool("PALIER_WORKER_CHECKPOINT"):
                 saved = self.session.checkpoint()
-                self._emit({"op": "checkpoint", "state": saved if len(json.dumps(saved)) <= 65536 else None})
+                size = len(json.dumps(saved, ensure_ascii=False).encode("utf-8"))
+                self._emit({"op": "checkpoint", "state": saved if size <= 65536 else None})
             self._emit(done)
+            if (
+                elapsed >= 2.0
+                and not self._background
+                and not self.session.last_cancelled
+                and os.environ.get("_PALIER_LOCAL_TERMINAL") == "1"
+                and sys.stderr is not None
+                and sys.stderr.isatty()
+            ):
+                try:
+                    print(
+                        f"palier: slow synchronous turn ({elapsed:.1f}s) blocks other sessions in this worker; "
+                        "move blocking I/O to @p.query / @p.command or increase --workers.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except (OSError, ValueError):
+                    pass
             if self._telemetry_log:
                 self._log_telemetry(done)
 
@@ -609,7 +635,10 @@ class Worker:
                 self._entry_revision = _source_revision(self.path) if self.watching else None
             self.pipe.send({"op": "invalidate", "sid": "*"})
             for runner in list(self.runners.values()):
-                runner.inbox.put(("reload", self.program))
+                if hasattr(runner, "enqueue"):
+                    runner.enqueue("reload", self.program)
+                else:
+                    runner.inbox.put(("reload", self.program))
 
     def _on_runner_exit(self, sid: str, runner: Runner) -> None:
         if self.runners.get(sid) is runner:
@@ -678,7 +707,13 @@ class Worker:
                 return
             if kind == "upload":
                 if not runner.enqueue(kind, (message, blob)):
-                    size = Path(message["path"]).stat().st_size if "path" in message else len(blob)
+                    if "path" in message:
+                        try:
+                            size = Path(message["path"]).stat().st_size
+                        except OSError:
+                            size = 0
+                    else:
+                        size = len(blob)
                     runner._emit({"op": "upload_freed", "bytes": size, "file_id": message["id"]})
                 return
             if kind not in ("events", "resume"):

@@ -9,7 +9,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from ..dataset import Selection
+from ..dataset import ALL, NULL, Selection
+from ..dataset.selection import _Predicate
 from ..reactive import Owner, State
 from ..reactive.owner import current_owner
 
@@ -57,6 +58,8 @@ def _pack(
     def child(item: Any) -> Any:
         return _pack(item, depth + 1, budget, finite_decimals=finite_decimals)
 
+    if kind is _Predicate:
+        return ["predicate", value.value]
     if kind is Selection:
         return ["selection", [child(value.keys), value.empty]]
     if kind in (tuple, list, dict):
@@ -89,6 +92,12 @@ def _unpack(raw: Any, depth: int = 0) -> Any:
         return datetime.fromisoformat(data)
     if tag == "decimal":
         return Decimal(data)
+    if tag == "predicate":
+        if data == "all":
+            return ALL
+        if data == "null":
+            return NULL
+        raise ValueError
     if tag == "selection":
         return Selection(_unpack(data[0], depth + 1), data[1])
     if tag == "dict" and isinstance(data, dict):

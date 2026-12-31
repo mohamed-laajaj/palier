@@ -153,7 +153,11 @@ def compile_expr(
     b = compile_expr(value.right, pl=pl, sql=sql, schema=schema, signature=signature, operand=True)
     if sql:
         if value.op == "/":
-            return f"((1.0 * {a}) / NULLIF({b}, 0))"
+            float_type = {
+                "postgres": "DOUBLE PRECISION",
+                "bigquery": "FLOAT64",
+            }.get(getattr(getattr(sql, "source", None), "dialect", ""), "DOUBLE")
+            return f"(CAST({a} AS {float_type}) / NULLIF(CAST({b} AS {float_type}), 0))"
         return f"({a} {value.op} {b})"
     if value.op == "/":
         # Polars evaluates both branches of a when(). Null out zero *before*

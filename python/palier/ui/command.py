@@ -205,6 +205,7 @@ def button(
     disabled: bool | Signal[bool] | Callable[[], bool] = False,
     key: str | None = None,
     variant: Literal["primary", "secondary", "tertiary"] = "secondary",
+    queue: bool = False,
     span: int | None = None,
 ) -> None:
     """Button that runs a @p.command.
@@ -212,11 +213,13 @@ def button(
     args is a tuple, or a function returning one; a signal in it is replaced by its value.
     The command receives the values the button was showing, kept on the server: the browser
     never sends them. The button is disabled while the command is pending or an argument is
-    still loading.
+    still loading. Set queue=True to let clicks wait for an in-flight input turn on slow links.
     """
     screen = current()
     if not isinstance(command, Command) or command.jobs is not screen.jobs:
         raise TypeError("button requires a @p.command declared in this session.")
+    if type(queue) is not bool:
+        raise TypeError("queue must be a boolean.")
 
     current_owner()._check_source(command.pending.owner)
 
@@ -244,16 +247,19 @@ def button(
         fields["disabled"] = fields.pop("arguments") is None or captured._stale
         return fields
 
+    props: Props = {
+        "label": label,
+        "command": True,
+        "pending": command.pending,
+        "error": command.error,
+        "arguments": captured,
+        "type": variant,
+    }
+    if queue:
+        props["queue"] = True
     ident = screen.element(
         "button",
-        {
-            "label": label,
-            "command": True,
-            "pending": command.pending,
-            "error": command.error,
-            "arguments": captured,
-            "type": variant,
-        },
+        props,
         render=render,
         key=key,
         span=span,

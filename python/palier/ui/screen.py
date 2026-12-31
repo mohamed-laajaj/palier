@@ -98,7 +98,7 @@ class Screen:
         self.forms: dict[str, dict[str, str]] = {}
         self.submits: dict[str, tuple[str, Any]] = {}
         self.uploads: dict[str, Callable[[str, UploadedFile], None]] = {}
-        self.assets: dict[str, bytes] = {}
+        self.assets: dict[str, tuple[bytes, str, str | None]] = {}
         self._element_assets: dict[str, str] = {}
         self._resident_assets: set[str] = set()
         self.commands: dict[str, Callable[[str], Callable[[], None]]] = {}
@@ -179,15 +179,24 @@ class Screen:
     def reserve(self) -> tuple[int, ...]:
         return (*self.prefix, next(self._indices))
 
-    def stage_asset(self, ref: str, content: bytes) -> None:
+    def stage_asset(
+        self,
+        ref: str,
+        content: bytes,
+        *,
+        mime: str = "text/javascript",
+        filename: str | None = None,
+    ) -> None:
         """Queue an asset blob unless this session already retains it on the server."""
         if ref not in self._resident_assets:
-            self.assets[ref] = content
+            self.assets[ref] = (content, mime, filename)
 
     def _retire(self, ref: str) -> None:
         handle = self.results.pop(ref, None)
         if handle is not None:
             handle.retire()
+        if ref and ref not in self._tables.values():
+            self.jobs.broker.release_table(ref, self.jobs.scope)
 
     def is_suspended(self, ident: str) -> bool:
         owner = self.owners.get(ident)
@@ -364,9 +373,12 @@ class Screen:
         yield from self.notices
         self.notices.clear()
         live_assets = set(self._element_assets.values())
-        for name, content in self.assets.items():
+        for name, (content, mime, filename) in self.assets.items():
             if name in live_assets and name not in self._resident_assets:
-                yield {"op": "asset", "ref": name, "mime": "text/javascript", "blob": content}
+                asset_op: Props = {"op": "asset", "ref": name, "mime": mime, "blob": content}
+                if filename is not None:
+                    asset_op["filename"] = filename
+                yield asset_op
                 self._resident_assets.add(name)
         self.assets.clear()
         self._resident_assets &= live_assets
@@ -393,11 +405,20 @@ class Screen:
             op = materialize()
             if ident in self.controls and self.controls[ident].state in url_states:
                 op["props"]["url_bound"] = True
+            if op["kind"] in ("download_button", "image") and isinstance(op["props"].get("ref"), str):
+                ref = op["props"]["ref"]
+                self._element_assets[ident] = ref
+                if ref in self.assets and ref not in self._resident_assets:
+                    content, mime, filename = self.assets.pop(ref)
+                    asset_op = {"op": "asset", "ref": ref, "mime": mime, "blob": content}
+                    if filename is not None:
+                        asset_op["filename"] = filename
+                    yield asset_op
+                    self._resident_assets.add(ref)
             self._published.add(ident)
             self.table_roots.pop(ident, None)
             previous = self._tables.get(ident, "")
-            if previous != op["props"].get("ref"):
-                self._retire(previous)
+            new_ref = op["props"].get("ref") if op["kind"] == "dataframe" else None
             if op["kind"] == "dataframe" and op["props"].get("remote"):
                 props = op["props"]
                 self._tables[ident] = props["ref"]
@@ -416,16 +437,26 @@ class Screen:
                             "ref": props["ref"],
                             "blob": blob,
                             "base_table": root.ref,
-                            "previous_table": self._tables[ident],
+                            "previous_table": previous,
                         }
                     else:
-                        self.runtime.work.table_bytes += len(blob)
-                        yield {"op": "table", "ref": props["ref"], "blob": blob}
+                        already_resident = (
+                            not self.exporting
+                            and os.environ.get("PALIER_TABLE_SLICES") == "1"
+                            and self.jobs.broker.claim_table(props["ref"], self.jobs.scope)
+                        )
+                        if already_resident:
+                            yield {"op": "table", "ref": props["ref"], "blob": b""}
+                        else:
+                            self.runtime.work.table_bytes += len(blob)
+                            yield {"op": "table", "ref": props["ref"], "blob": blob}
                 self._tables[ident] = props["ref"]
                 if root is not None:
                     self.table_roots[ident] = root
             else:
                 self._tables.pop(ident, None)
+            if previous and previous != new_ref:
+                self._retire(previous)
             if ident in self._filter_views:
                 # Cache only the emitted envelope, after removing any table IPC or handle.
                 self._filter_views[ident] = (self._filter_views[ident][0], op)
@@ -462,6 +493,7 @@ class Screen:
             self.results.clear()
             for result in results:
                 step(result.retire)
+            step(self.jobs.broker.release_scope_tables, self.jobs.scope)
             step(self.jobs.close)
             step(self.jobs._release_lease)
             if self.chat is not None:

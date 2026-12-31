@@ -276,23 +276,92 @@ def table(
     return Table(Filtered(screen, ident), selection)
 
 
-def download(label: str, *, data: Filtered, format: str = "xlsx", span: int | None = None) -> None:
-    """Button that downloads a table's rows as CSV or XLSX.
+def download(
+    label: str,
+    *,
+    data: Filtered | bytes | str | Callable[[], bytes | str] | Signal[bytes] | Signal[str],
+    format: str = "xlsx",
+    filename: str | None = None,
+    mime: str | None = None,
+    safe_formulas: bool = False,
+    excel_types: Literal["text", "native"] = "text",
+    span: int | None = None,
+) -> None:
+    """Button that downloads a table's rows (CSV/XLSX) or arbitrary bytes/text.
 
-    data is the .filtered cursor of a p.table of this screen, not a frame. The file follows the
-    table's search and sort, not its checked rows.
+    For a table, pass its .filtered cursor (follows search and sort, not checked rows).
+    Set safe_formulas=True to neutralize leading spreadsheet formula characters in CSV,
+    or excel_types="native" to emit native Excel date/numeric cells in XLSX.
+    For raw bytes, text, or a signal/callable returning them, also pass filename=.
 
     Example:
 
         table = p.table({"city": ["Lyon", "Paris"]})
         p.download("Export", data=table.filtered, format="csv")
     """
-    if format not in ("csv", "xlsx"):
-        raise ValueError("Expected format='csv' or 'xlsx'.")
-    if not isinstance(data, Filtered) or data.screen is not current():
-        raise ValueError("data must be the .filtered cursor of a table on this screen.")
-    current_owner()._check_source(data.owner)
-    current().element("table_download", {"label": label, "table_id": data.ident, "format": format}, span=span)
+    screen = current()
+    if isinstance(data, Filtered):
+        if format not in ("csv", "xlsx"):
+            raise ValueError("Expected format='csv' or 'xlsx'.")
+        if excel_types not in ("text", "native"):
+            raise ValueError("Expected excel_types='text' or 'native'.")
+        if type(safe_formulas) is not bool:
+            raise TypeError("Expected safe_formulas=True or False.")
+        if data.screen is not screen:
+            raise ValueError("data must be the .filtered cursor of a table on this screen.")
+        current_owner()._check_source(data.owner)
+        props: Props = {"label": label, "table_id": data.ident, "format": format}
+        if filename is not None:
+            if not isinstance(filename, str) or not filename.strip():
+                raise ValueError("filename must be a non-empty string.")
+            props["filename"] = filename.strip()
+        if safe_formulas:
+            props["safe_formulas"] = True
+        if excel_types == "native":
+            props["excel_types"] = "native"
+        screen.element("table_download", props, span=span)
+        return
+
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("Raw downloads require a non-empty filename= (or pass table.filtered).")
+    clean_name = filename.strip()
+    media = mime.strip() if isinstance(mime, str) and mime.strip() else (
+        "text/plain; charset=utf-8" if isinstance(data, str) else "application/octet-stream"
+    )
+
+    def _to_bytes(raw: Any) -> bytes:
+        val = raw() if callable(raw) and not isinstance(raw, Signal) else raw
+        if isinstance(val, str):
+            return val.encode("utf-8")
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            return bytes(val)
+        raise TypeError("Raw download data must be bytes, str, a signal, or a callable returning them.")
+
+    if isinstance(data, Signal):
+        def render_raw(fields: Props) -> Props:
+            blob = _to_bytes(fields.pop("raw"))
+            ref = Hasher("palier.download.v1").str_field(clean_name).str_field(media).bytes_field(b"data", blob).hexdigest()
+            screen.stage_asset(ref, blob, mime=media, filename=clean_name)
+            fields["ref"] = ref
+            return fields
+
+        screen.element(
+            "download_button",
+            {"label": label, "filename": clean_name, "raw": data},
+            render=render_raw,
+            span=span,
+        )
+        return
+
+    blob = _to_bytes(data)
+    ref = Hasher("palier.download.v1").str_field(clean_name).str_field(media).bytes_field(b"data", blob).hexdigest()
+    screen.stage_asset(ref, blob, mime=media, filename=clean_name)
+    screen.element(
+        "download_button",
+        {"label": label, "filename": clean_name, "ref": ref},
+        span=span,
+        asset=ref,
+    )
 
 
 def _chart_style(fmt: str | None, unit: str | None) -> Props:
@@ -381,8 +450,10 @@ def _chart(
         raise ValueError("select must name the chart's x column.")
     if bind is not None and select is None:
         raise ValueError("Set select=x to bind a chart selection.")
-    if order not in ("x", "value"):
-        raise ValueError("Expected order='x' or 'value'.")
+    if order not in ("x", "value", "data", "auto"):
+        raise ValueError("Expected order='x', 'value', 'data' or 'auto'.")
+    if order == "data" and isinstance(data, Warehouse):
+        raise ValueError("order='data' requires local data; SQL tables have no intrinsic row order. Use order='x' or order='value'.")
     if y is None and agg != "count":
         raise ValueError("y is required unless agg='count'.")
     _check_block_data(data)
@@ -398,7 +469,13 @@ def _chart(
             y = agg if agg != x else f"{agg}_value"
         groups = data.group_by(x, color) if color is not None else data.group_by(x)
         grouped = groups.summarize({y: Measure(agg, column, preserve_null=True)})
-        source = (grouped.sort(y, descending=True) if order == "value" and color is None else grouped.sort(x)).frame
+        if order == "value" and color is None:
+            source = grouped.sort(y, descending=True).frame
+        elif isinstance(data, Dataset) and order in ("data", "auto"):
+            # Dataset.group_by() uses maintain_order=True, preserving first-seen input order.
+            source = grouped.frame
+        else:
+            source = grouped.sort(x).frame
     else:
         if agg != "sum" or select is not None:
             raise ValueError("Use p.data(...) for grouping and linked categories.")
@@ -406,8 +483,14 @@ def _chart(
 
     def props(rows: Any, caption: str | None, ref: str | None, threshold: float | None,
               selection_keys: list[Any] | None = None) -> Props:
+        if order == "data":
+            chart_sort: Any = False
+        elif order == "auto":
+            chart_sort = False if isinstance(data, Warehouse) else "auto"
+        else:
+            chart_sort = not isinstance(data, (Dataset, Warehouse))
         out: Props = chart_props(
-            mark, rows, x, y, color, "", "", height, sort=not isinstance(data, (Dataset, Warehouse)),
+            mark, rows, x, y, color, "", "", height, sort=chart_sort,
             selection_keys=selection_keys, cadence=cadence,
         )
         # Groups at the same x can arrive in any order. Keep the palette
@@ -578,6 +661,7 @@ def line(
     zero: bool | None = ...,
     reference: str | TextSignal | None = ...,
     key: str | None = ...,
+    order: str = ...,
     zoom_group: str | None = ...,
     select: str,
     bind: State[Selection[Any]] | None = ...,
@@ -604,6 +688,7 @@ def line(
     zero: bool | None = ...,
     reference: str | TextSignal | None = ...,
     key: str | None = ...,
+    order: str = ...,
     zoom_group: str | None = ...,
     select: None = ...,
     bind: None = ...,
@@ -629,6 +714,7 @@ def line(
     zero: bool | None = None,
     reference: str | TextSignal | None = None,
     key: str | None = None,
+    order: str = "auto",
     zoom_group: str | None = None,
     select: str | None = None,
     bind: State[Selection[Any]] | None = None,
@@ -642,7 +728,8 @@ def line(
 
     A p.data dataset is grouped by x, and select= works, as in p.bar. cadence="day" leaves a
     gap for each missing day. Use zero=True for a common origin, False for a tight axis, None
-    for automatic limits.
+    for automatic limits. Numeric and temporal axes sort ascending by default; string
+    categories keep input order unless order="x" is passed.
     """
     return _chart(
         "line",
@@ -661,7 +748,7 @@ def line(
         bind=bind,
         key=key,
         zoom_group=zoom_group,
-        order="x",
+        order=order,
     )
 
 
@@ -669,6 +756,7 @@ def line(
 def area(
     data: Dataset | Warehouse, *, x: str, y: str, color: str | None = ..., agg: Operation = ...,
     title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    order: str = ...,
     zoom_group: str | None = ..., span: int | None = ..., select: str,
     bind: State[Selection[Any]] | None = ..., format: str | None = ..., unit: str | None = ...,
     y_ref: float | NumberSignal | None = ..., label: str | None = ...,
@@ -680,6 +768,7 @@ def area(
 def area(
     data: Any, *, x: str, y: str, color: str | None = ..., agg: Operation = ...,
     title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    order: str = ...,
     zoom_group: str | None = ..., span: int | None = ..., select: None = ...,
     bind: None = ..., format: str | None = ..., unit: str | None = ...,
     y_ref: float | NumberSignal | None = ..., label: str | None = ...,
@@ -690,6 +779,7 @@ def area(
 def area(
     data: Any, *, x: str, y: str, color: str | None = None, agg: Operation = "sum",
     title: str | TextSignal | None = None, height: int = 300, key: str | None = None,
+    order: str = "auto",
     zoom_group: str | None = None, span: int | None = None, select: str | None = None,
     bind: State[Selection[Any]] | None = None,
     format: str | None = None,
@@ -703,5 +793,5 @@ def area(
     or "percent".
     """
     return _chart("area", data, x=x, y=y, color=color, agg=agg, title=title, height=height,
-                  key=key, zoom_group=zoom_group, span=span, select=select, bind=bind, order="x",
+                  key=key, zoom_group=zoom_group, span=span, select=select, bind=bind, order=order,
                   stacked=stacked, format=format, unit=unit, y_ref=y_ref, label=label, cadence=cadence)

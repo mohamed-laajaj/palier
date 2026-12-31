@@ -14,6 +14,7 @@ from importlib import import_module
 from typing import Any
 
 from ..dataset.sql import Statement
+from ..knobs import env_int
 from ._filters import predicates
 from .jobs import Context
 from .results import (
@@ -126,10 +127,21 @@ class PostgresResult(DirectResult):
         convert: Callable[..., Any],
     ) -> PostgresResult:
         ctx.cancel_token.raise_if_cancelled()
-        # Keep the exported snapshot outside the normal query pool. Otherwise a
-        # handful of idle tabs could starve their own page and export requests.
-        root = await import_module("asyncpg").connect(dsn)
+        loop_state = vars(asyncio.get_running_loop())
+        active = loop_state.setdefault("_palier_snapshots", set())
+        opening = loop_state.get("_palier_snapshots_opening", 0)
+        cap = env_int("PALIER_MAX_PG_SNAPSHOTS", default=16, minimum=1, maximum=1024)
+        if len(active) + opening >= cap:
+            raise RuntimeError(
+                f"PostgreSQL snapshot limit reached (PALIER_MAX_PG_SNAPSHOTS={cap}). "
+                "Close unused remote tables or raise PALIER_MAX_PG_SNAPSHOTS."
+            )
+        loop_state["_palier_snapshots_opening"] = opening + 1
+        root = None
         try:
+            # Keep the exported snapshot outside the normal query pool. Otherwise a
+            # handful of idle tabs could starve their own page and export requests.
+            root = await import_module("asyncpg").connect(dsn)
             ctx.cancel_token.raise_if_cancelled()
             await root.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             snapshot = await root.fetchval("SELECT pg_export_snapshot()")
@@ -163,13 +175,16 @@ class PostgresResult(DirectResult):
                 str(limit_ms), limit_ms,
             )
             ctx.cancel_token.raise_if_cancelled()
-            vars(asyncio.get_running_loop()).setdefault("_palier_snapshots", set()).add(
-                root
-            )
+            active.add(root)
             return self
         except BaseException:
-            root.terminate()
+            if root is not None:
+                root.terminate()
             raise
+        finally:
+            loop_state["_palier_snapshots_opening"] = max(
+                0, loop_state.get("_palier_snapshots_opening", 1) - 1
+            )
 
     def _dispose(self) -> None:
         if self.root is not None:

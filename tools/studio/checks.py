@@ -100,6 +100,18 @@ def studio(browser, folder):
         expect(frame.locator("h1")).to_have_text("Ventes")
         expect(page.locator("#undo")).to_have_accessible_name("Annuler")
         expect(page.locator("#save")).to_have_text("Télécharger le CSS")
+        viewport = page.viewport_size
+        for width in (320, 375):
+            page.set_viewport_size({"width": width, "height": 640})
+            expect(page.locator("#save")).to_be_in_viewport()
+            assert page.evaluate("""() => {
+                const box = selector => document.querySelector(selector).getBoundingClientRect();
+                return document.documentElement.scrollWidth <= innerWidth &&
+                    box("#language").left >= box(".wordmark").right + 8 &&
+                    box("#save").right <= innerWidth && box("#save").left >= 0;
+            }""")
+        if viewport:
+            page.set_viewport_size(viewport)
         page.locator('[data-example="contrast"]').click()
         page.locator("#name").fill("Blue Lake")
         page.locator("#name").blur()

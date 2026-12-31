@@ -97,6 +97,7 @@ class Screen:
         self.uploads: dict[str, Callable[[str, UploadedFile], None]] = {}
         self.assets: dict[str, bytes] = {}
         self._element_assets: dict[str, str] = {}
+        self._resident_assets: set[str] = set()
         self.commands: dict[str, Callable[[str], Callable[[], None]]] = {}
         self.bindings: dict[State[Any], list[tuple[Owner, Callable[[Any], Any]]]] = {}
         self.bound_defaults: list[Control] = []
@@ -174,6 +175,11 @@ class Screen:
 
     def reserve(self) -> tuple[int, ...]:
         return (*self.prefix, next(self._indices))
+
+    def stage_asset(self, ref: str, content: bytes) -> None:
+        """Queue an asset blob unless this session already retains it on the server."""
+        if ref not in self._resident_assets:
+            self.assets[ref] = content
 
     def _retire(self, ref: str) -> None:
         handle = self.results.pop(ref, None)
@@ -355,9 +361,11 @@ class Screen:
         self.notices.clear()
         live_assets = set(self._element_assets.values())
         for name, content in self.assets.items():
-            if name in live_assets:
+            if name in live_assets and name not in self._resident_assets:
                 yield {"op": "asset", "ref": name, "mime": "text/javascript", "blob": content}
+                self._resident_assets.add(name)
         self.assets.clear()
+        self._resident_assets &= live_assets
         for ident in self._removed:
             yield {"op": "del", "id": ident}
         self._removed.clear()
@@ -467,4 +475,5 @@ class Screen:
             self._removed.clear()
             self.table_roots.clear()
             self._element_assets.clear()
+            self._resident_assets.clear()
             self.assets.clear()

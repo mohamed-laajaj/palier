@@ -208,7 +208,7 @@ def component(
         render=render,
         asset=ref,
     )
-    screen.assets[ref] = content
+    screen.stage_asset(ref, content)
     return state
 
 
@@ -247,4 +247,4 @@ def plotly(
         render=render,
         asset=ref,
     )
-    screen.assets[ref] = content
+    screen.stage_asset(ref, content)

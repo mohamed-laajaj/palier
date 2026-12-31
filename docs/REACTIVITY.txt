@@ -183,6 +183,8 @@ snapshots. Query state exposes loading, stale, error and refresh(). ttl
 permits reuse; stale_while_revalidate keeps the prior result during refresh.
 The default scope is session. User scope requires trusted identity. Global
 sharing is public. Reuse a cache_key only for truly equivalent clients.
+Shared caches and in-flight deduplication live inside one Python worker
+process, never across --workers > 1 or --isolate-sessions.
 
 Commands, forms and concurrency
 -------------------------------
@@ -191,6 +193,24 @@ A form calls its command with one dictionary by key or label. Validation
 belongs in the command. Use invalidates=[read] or read.refresh() for reads
 affected by a successful write. Observe pending, error and result. An unknown
 outcome is not permission to retry; reconcile with the system of record.
+
+invalidates=[read] and read.refresh() clear only the matching scope prefix
+inside the handling worker (for scope="user", only that user's entries, never
+another user's) and never broadcast across sibling workers or push live to
+already-open sessions. Within that worker, a pre-invalidation in-flight read
+is detached so its late completion cannot repopulate the cache; an in-flight
+read in another worker can still complete and populate that worker's local
+cache when ttl > 0. Choose a freshness strategy explicitly:
+- Keep ttl=0 (default) to prevent reuse of completed responses. A read
+  already in flight can still return old data. Validate the source version
+  when committing a write.
+- Use a short ttl (optionally with stale_while_revalidate) when bounded
+  staleness across workers is acceptable.
+- Run --workers 1 (without --isolate-sessions) when one in-process cache must
+  be invalidated for all sessions.
+- If you keep multiple workers and caching together, include a source-side
+  version or timestamp in inputs so cache keys advance without cross-worker
+  invalidation.
 
 Open examples/reactive/reservations.py in two independent browser sessions.
 The SQLite primary key arbitrates a race for a workshop seat. Refresh the

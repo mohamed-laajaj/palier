@@ -260,8 +260,26 @@ Exemple sans service externe :
 • Sans durée, pas de réutilisation après résolution. Les durées sont testées
   à la prochaine demande de cette clé, pas par minuterie. Après ttl, pendant
   stale_while_revalidate, une ancienne réponse de la même clé peut rester
-  visible, atténuée. refresh() invalide le cache de la requête ; les vues
-  déjà ouvertes dans une autre session ne sont pas repoussées en direct.
+  visible, atténuée. refresh() et invalidates=[...] n’invalident que le
+  préfixe de la portée courante dans le worker qui traite la commande (en
+  scope="user", uniquement cette identité, jamais un autre utilisateur) ;
+  aucune invalidation n’est diffusée aux autres processus (--workers > 1 ou
+  --isolate-sessions) et les vues déjà ouvertes dans une autre session ne
+  sont pas repoussées en direct. Dans ce même worker, une lecture déjà en
+  vol avant l’invalidation est détachée afin que sa réponse tardive ne
+  réécrive pas le cache local ; dans un autre worker, une lecture en vol
+  peut encore se terminer et remplir son propre cache si ttl > 0.
+  Stratégie de fraîcheur explicite :
+  - laisser ttl=0 (défaut) pour éviter la réutilisation des réponses
+    terminées. Une lecture déjà en vol peut encore livrer une ancienne
+    valeur ; valider la version à la source lors de l’écriture ;
+  - choisir un ttl court (éventuellement avec stale_while_revalidate)
+    lorsqu’un décalage borné entre workers est acceptable ;
+  - utiliser --workers 1 (sans --isolate-sessions) si une invalidation en
+    mémoire doit couvrir toutes les sessions ;
+  - pour conserver plusieurs workers et du cache, intégrer dans inputs une
+    version ou un horodatage lu à la source plutôt que supposer une
+    invalidation distribuée.
 • p.button(..., command=..., args=lambda: (valeur(),)) capture les arguments
   de la version affichée. Tant qu’un argument est en attente ou périmé, le
   bouton reste visible et désactivé. Une commande synchrone peut écrire des p.state :

@@ -1,0 +1,106 @@
+# Passer à Palier 1.0
+
+[English](../MIGRATION.md) · [Accueil](README.md)
+
+Palier monte un graphe réactif par session. Il ne fournit plus de moteur compatible Streamlit.
+
+## Depuis une version de développement
+
+- Déclarez `locale = "fr"` dans `[ui]` de `palier.toml` pour conserver le français. `p.page(locale=...)` est prioritaire. `p.locale()` permet de traduire les libellés de votre application. Une charte peut imposer le format numérique indépendamment de la langue.
+- Si votre ancien thème n’existe plus, utilisez `"contrast"` dans le TOML et le Python, ou `themes.CONTRAST`. Les CSS déjà enregistrés restent lisibles. Studio en crée un nouveau au lieu d’écraser le vôtre.
+- Les exemples, leurs colonnes et leurs paramètres d’URL utilisent des noms anglais. Les préférences du tableau de factures utilisent désormais `billing.invoices`. Les données locales ne sont pas effacées. Le nouvel exemple `chat_history.py` crée une base à côté du script. Pour retrouver les anciennes conversations, pointez le stockage sur la base SQLite d’origine.
+- `keep_alive=True` conserve les pages visitées et suspend les panneaux cachés. Sur `p.tabs`, il faut aussi `lazy=True`. Utilisez des clés distinctes. Par défaut, le démontage est inchangé.
+- Un dictionnaire Plotly ne reçoit plus de modèle implicite. Déclarez le modèle si nécessaire. `layout.height` est prioritaire sur la hauteur du composant. Vérifiez le rendu dans l’application et dans l’export HTML.
+
+## 1. Partir de votre code actuel
+
+- **Application réactive du prototype** : remplacez les imports de `palier.v2` par `palier`. Supprimez la ligne `api = "Palier"` de `palier.toml`, pas vos sections `[sources]` et `[warehouses.*]`. Si le fichier est vide, retirez-le. Utilisez `palier run app.py`, sans `--profile` ni variable de sélection du moteur.
+- **Application Streamlit ou premier prototype natif** : conservez l’original à part. Remplacer l’import ne traduit pas un script impératif. Les contrôles renvoient des signaux, les calculs suivent leurs lectures et les commandes ne se déclenchent qu’au clic. Commencez par un écran et comparez quelques parcours sur les mêmes données.
+- **Outils** : l’éditeur visuel, le convertisseur de scripts, les diagnostics AST et les certificats des prototypes ne font pas partie de cette distribution. L’inspecteur décrit une exécution réelle, pas une preuve d’équivalence.
+
+Lancez `palier init pilote` pour créer un devis, ou créez vous-même `app.py`. Pour les fichiers et les DataFrames, installez aussi l’option `data` décrite dans le [guide d’installation](README.md#installation).
+
+## 2. Séparer la déclaration des calculs
+
+Avant, dans un script Streamlit :
+
+```python
+import streamlit as st
+
+n = st.slider("Quantité", 1, 100, 4)
+prix = st.number_input("Prix", min_value=0, value=25)
+st.metric("Montant", f"{n * prix} €")
+if st.checkbox("Voir le calcul"):
+    st.write(f"{n} × {prix}")
+```
+
+Après, dans le nouveau `app.py` :
+
+```python
+import palier as p
+p.page(locale="fr")
+
+n = p.slider("Quantité", 1, 100, 4, key="n")
+prix = p.number("Prix", 25, min=0, key="prix")
+montant = p.derived(lambda: n() * prix())
+p.metric("Montant", montant, format="EUR")
+details = p.toggle("Voir le calcul", key="details")
+
+@p.view
+def calcul():
+    if details():
+        p.text(p.derived(lambda: f"{n()} × {prix()}"))
+```
+
+Lancez `palier run --inspect app.py`. Le montant initial est 100,00 €. Avec une quantité de 7, il passe à 175,00 €. Cochez puis décochez « Voir le calcul » : seul le détail apparaît puis disparaît. Dans « Pourquoi ce calcul ? », sélectionnez le montant et cliquez sur son nœud : la quantité et le prix sont ses deux sources, pas la case à cocher.
+
+### Les traductions utiles
+
+| Habitude Streamlit | Écriture native | Ce qui change |
+|---|---|---|
+| `st.session_state["x"]` | `x = p.state(0)`, puis `bind=x` | Déclarer l’état au-dessus des branches qui le partagent. |
+| `st.selectbox` / `st.multiselect` | `p.select(..., multiple=False / True)` | Le retour est une référence. Passer celle-ci à un composant ; lire `x()` dans une formule. |
+| `st.columns(2)` | `with p.grid(2):` | Les enfants occupent la grille dans leur ordre de déclaration. |
+| `st.tabs` | `a, b = p.tabs(["A", "B"])` | Utiliser `with a:` ; pour un montage à la demande, `lazy=True` et `@a` sur une fonction. |
+| `if st.checkbox(...):` | Contrôle externe et `if afficher():` dans `@p.view` | Lire un contrôle créé par cette même vue pour reconstruire son propre parent est refusé. |
+| Calcul local sur DataFrame | `@p.derived` | Lire les dépendances dans la formule et renvoyer une nouvelle valeur. Ne pas muter le tableau d’entrée. |
+| `st.cache_data` sur une lecture distante | `@p.query(inputs=..., scope=..., ttl=...)` | Déclarer les paramètres, la durée et les droits de partage. Ce n’est pas un cache de fonctions synchrones arbitraires. |
+| `if st.button(...):` | `@p.command` puis `p.button(..., command=...)` | L’écriture ne part que sur clic. Une commande peut invalider ses sources après succès. |
+| `st.rerun()` après écriture | `invalidates=[source]` ou `source.refresh()` | Invalider la lecture concernée au lieu de recommencer le script. |
+| `st.dataframe` et téléchargement | `t = p.table(d)` puis `p.download("Excel", data=t.filtered)` | Le curseur réutilise le tri et la recherche du tableau Rust. |
+
+## 3. Migrer les données sans dupliquer les filtres
+
+Dans [l’exemple d’exploration](../../examples/reactive/exploration.py), la région filtre les produits disponibles et les commandes. Avec le fichier [sales.csv](../../examples/reactive/sales.csv) à côté du script :
+
+```python
+import palier as p
+p.page(locale="fr")
+
+ventes = p.data("sales.csv")
+region = p.select("Région", ventes.distinct("region"), key="region")
+zone = ventes.where(region=region)
+produit = p.select("Produit", zone.distinct("product"), key="product")
+vue = zone.where(product=produit)
+p.metric("CA", vue.sum("revenue"), format="EUR")
+p.metric("Commandes", vue.count())
+table = p.table(vue)
+p.download("Exporter", data=table.filtered, format="xlsx")
+```
+
+Vérifiez **South / Stool → 900 € et 2 commandes**. Pour un filtre multiple, une sélection vide signifie « tout » par défaut. Utilisez `empty="none"` pour demander zéro ligne. La liste Python `[]` n’autorise jamais une ligne. Pour une barre liée, utilisez `barres = p.bar(zone, x="product", y="ca", select="product")` puis `zone.where(product=barres.selection)`.
+
+Pour passer à SQL, remplacez la source par un nom déclaré dans `[warehouses.ventes]` et conservez les noms de colonnes. Les opérations prises en charge s’exécutent dans l’entrepôt. Les menus SQL arrivent de façon asynchrone, triés avec les valeurs nulles en dernier. Ne dépendez pas de l’ordre de lecture d’un fichier pour choisir une valeur initiale. Un export ordinaire ne couvre que la projection reçue. Pour figer toute la vue SQL sur disque et la parcourir par pages, voir [le mode distant](REMOTE_TABLES.md). Voir [les limites et les politiques SQL](REACTIVITY.txt).
+
+## 4. Distinguer une lecture d’une mutation
+
+Dans [l’exemple de réservation](../../examples/reactive/reservations.py), la disponibilité est une requête et la réservation une commande. Les arguments du bouton appartiennent à la révision affichée. Un clic obsolète est refusé, mais deux sessions peuvent encore vouloir la même place : utilisez une contrainte d’unicité et une transaction côté base, ainsi que `ctx.intent_id` pour rendre une nouvelle tentative idempotente.
+
+Les paramètres d’une requête passent par `inputs=`. Le code asynchrone ne lit pas directement les signaux. Par défaut, le cache est privé. Utilisez `scope="user"` pour des résultats propres à une identité authentifiée et `scope="global"` uniquement pour des résultats publics. Ne forcez pas la même `cache_key` sur des clients qui consultent des tenants, environnements ou périmètres différents.
+
+## 5. Comparer les résultats et basculer
+
+1. Rejouez vos parcours dans les deux applications, avec les mêmes données et des sessions indépendantes. Testez aussi la liste d’autorisations vide et un changement de filtre pendant une requête.
+2. Sur le devis, essayez `palier export html app.py --param n=7 --param details=true --strict -o devis.html`. Ouvrez le fichier hors connexion. Il doit contenir 175,00 € et le détail. Les contrôles et les commandes ne rejouent pas Python.
+3. Vérifiez le graphe et les compteurs SQL avec `--inspect`, pas avec les diagnostics AST des anciens profils. La référence de l’API installée est disponible via `palier docs --llm` ou `palier docs --json`.
+4. Ne basculez que les écrans dont les dépendances ont une traduction satisfaisante. Palier n’est pas un remplacement automatique de `st.data_editor`, des composants Streamlit tiers ni de `--edit`. Les autres applications peuvent rester dans leurs dossiers actuels.

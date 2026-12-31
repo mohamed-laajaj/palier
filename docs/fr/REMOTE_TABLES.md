@@ -1,0 +1,93 @@
+# Tables SQL au-delà de 100 000 lignes — Palier 1.0
+
+[English](../REMOTE_TABLES.md) · [Accueil](README.md)
+
+Par défaut, une table SQL ordinaire refuse de dépasser `max_rows` (100 000 lignes). Pour demander le résultat complet, choisissez un mode explicitement. Les modes paginés ne relancent pas un `LIMIT 100001` avant la vraie requête.
+
+| Appel | Comportement |
+| --- | --- |
+| `p.table(vue)` | Projection ordinaire bornée, sauf si un budget est configuré sur la source. |
+| `p.table(vue, remote=True)` | Résultat distant, même si la projection est petite. |
+| `p.table(vue, remote="auto")` | Arrow local si la projection estimée tient dans 16 Mio et que son IPC réel tient aussi, sinon résultat distant. |
+| `p.table(vue, max_local_bytes=8 << 20)` | Mode automatique avec un budget de 8 Mio. Un budget nul force le mode distant. |
+
+Le budget porte sur le résultat transféré à Rust, pas sur les données scannées par l’entrepôt ni sur toute la mémoire du processus. Pour les sources SQL, `max_local_bytes`, `target_batch_bytes` et `result_ttl` sont aussi des arguments des pilotes et des options `[warehouses.nom]` dans `palier.toml`. Les budgets indiqués sur la table priment sur ceux de la source.
+
+## Espace disque des résultats paginés
+
+Le worker limite à **2 Gio** par défaut les fichiers Parquet temporaires des résultats et de leurs variantes de tri/recherche, lecteurs ouverts et écritures en cours compris. Réglez ce plafond **par processus Python** avec `PALIER_RESULT_MAX_BYTES` (en octets). Le dépassement interrompt l’écriture et libère le fichier partiel sans supprimer les résultats actifs. Les fichiers de travail internes des moteurs SQL et les résultats conservés chez le fournisseur ne sont pas compris.
+
+Chaque lecture conserve ses droits, sa fraîcheur, sa sélection et son identifiant. Le partage porte sur les **octets identiques**, pas sur le texte SQL : il ne dispense pas de réexécuter la requête. Le flux est comparé à un fichier vivant compatible avant d’allouer une nouvelle copie. Deux créations simultanées peuvent réserver deux fichiers pendant l’écriture ; elles convergent à la publication. Le dernier lecteur libère le stockage.
+
+## Exemple
+
+Installez `palier[remote]` pour DuckDB, `palier[remote,postgres]` ou `palier[remote,bigquery]` selon le pilote. Pour essayer sans entrepôt ni fichier de données, lancez `palier run examples/reactive/orders_sql.py` : [cet exemple](../../examples/reactive/orders_sql.py) génère trois millions de lignes avec DuckDB. Une connexion `database=":memory:"` est neuve à chaque requête.
+
+Exemple avec une base DuckDB locale contenant une table `orders` :
+
+```python
+from pathlib import Path
+
+import palier as p
+
+database = Path(__file__).with_name("sales.duckdb")
+source = p.sql.duckdb("orders", database=str(database))
+orders = p.data(source).select("id", "region", "amount")
+minimum = p.number("Montant minimum", 0, min=0)
+visible = orders.where(amount=p.gte(minimum)).sort("amount", "id", descending=True)
+table = p.table(visible, remote="auto", row_key="id", searchable=True)
+p.metric("Commandes sélectionnées", p.derived(lambda: len(table.selection().keys)))
+p.download("Exporter la vue", data=table.filtered, format="csv")
+```
+
+Le tri et la recherche du tableau s’appliquent à l’export, pas aux autres vues du graphe. Les cases cochées ne restreignent pas le téléchargement. Pour un instantané HTML hors ligne, publiez une projection ordinaire de taille maîtrisée, par exemple `p.table(vue.limit(5000))`.
+
+## Ce qui est figé
+
+Chaque résultat possède une version opaque de session. Les pages, les sélections et l’export s’y rattachent. Une nouvelle projection repart sans sélection. La grille, le tri et la recherche portent sur **les lignes déjà autorisées** : appliquez les droits à la source ou dans `policy=`, jamais via le champ de recherche.
+
+Les résultats distants expirent après `result_ttl` secondes (300 par défaut, à régler sur la source). Une nouvelle page ou un nouvel export sur une version expirée renvoie HTTP 410 ; une référence retirée de la session n’est plus accessible. Lors d’une reconnexion (y compris F5), Palier redemande les résultats expirés encore affichés. Cela peut lancer une nouvelle requête facturable. Les résultats valides sont conservés si leurs paramètres n’ont pas changé. Vous pouvez aussi appeler `vue.refresh()` dans une commande pour publier une nouvelle version. Palier ne rejoue pas la source sous une ancienne référence. Un export déjà ouvert garde son lecteur, tant que le pilote permet encore la lecture. La table Arrow locale, elle, suit la durée de vie de la vue.
+
+Un résultat supplanté avant publication est libéré dès le départ de son dernier lecteur, sans attendre son expiration. Un tri suivi de la suppression ou du remplacement de sa colonne conserve l’ordre des valeurs d’origine, y compris avant une limite. Les clés de tri internes ne sont pas exportées.
+
+### DuckDB
+
+En mode automatique, `EXPLAIN` fournit une estimation avant lecture. Faute d’estimation exploitable, le moteur choisit le mode distant. Si la projection dépasse la prévision, les lots déjà lus et la suite du **même lecteur Arrow** alimentent un Parquet temporaire privé. Il n’y a pas de deuxième exécution de la projection.
+
+Le worker termine ce fichier avant la première page. Il conserve au plus deux variantes récentes de tri et recherche par résultat. Les demandes identiques attendent le même calcul ; les pages des autres variantes restent disponibles. Prévoyez du disque pour le fichier, les variantes, les lecteurs encore ouverts et les tris temporaires. Une modification ultérieure de la source ne modifie pas le fichier.
+
+### PostgreSQL
+
+Avec une `row_key`, le pilote conserve une transaction `REPEATABLE READ READ ONLY` qui publie un instantané. Le comptage initial vérifie aussi l’unicité et l’absence de clés nulles. Chaque page et chaque curseur d’export importe le même instantané. Les pages successives repartent du dernier tuple de tri, avec la clé pour départager les égalités. Pour un saut sans repère, une requête avec `OFFSET` lit uniquement les clés de tri, puis la page est recherchée par valeur. Un index composite adapté aide ; un saut arbitraire n’est pas à coût constant.
+
+Le dimensionnement doit prévoir une connexion supplémentaire par résultat direct ouvert, en plus du pool de lecture. Limitez `result_ttl` : une longue transaction peut retarder le nettoyage MVCC. Sans clé stable, Palier fige le curseur dans un Parquet privé au lieu d’inventer une clé de pagination. En mode automatique, le planificateur estime le volume avant lecture ; un petit résultat qui déborde suit aussi ce chemin sur disque.
+
+Le curseur PostgreSQL ne fournit pas toujours la précision et l’échelle de `NUMERIC`. Palier transporte alors les chiffres en texte avec leur type logique : le tri et les comparaisons restent décimaux dans la grille Arrow et dans le repli Parquet, sans conversion en flottant. Un identifiant texte comme `00123` reste du texte.
+
+La recherche textuelle dépend de la collation de la base, notamment pour la casse des lettres accentuées. Une requête de KPI indépendante ne participe pas à cette transaction. Utilisez des projections déterministes : un instantané MVCC ne fige pas les générateurs aléatoires ni une source externe.
+
+### BigQuery : contrat testé hors ligne
+
+Pour une table nommée, Palier épingle `FOR SYSTEM_TIME AS OF` à une date commune aux requêtes issues du même `p.data(...)` lorsqu’une table distante est déclarée. `refresh()` renouvelle cette date. Désactivez ce comportement avec `snapshot="off"` si la source ne le supporte pas. Le SQL libre de `p.sql.query` n’est pas réécrit : précisez l’instantané dans la requête si nécessaire.
+
+Avec une portée partageable et un `ttl` positif, les montages d’une même source dans le même worker réutilisent la date de référence pendant ce délai, dans la même portée d’accès. Les KPI identiques peuvent ainsi partager leur cache. Chaque grille conserve sa propre référence de session. Les sessions ouvertes ne changent pas de date quand une autre session actualise la source.
+
+- La requête de base est exécutée une fois. Le pilote attend sa destination et mesure le résultat avec `num_bytes` **avant le transfert**. Les octets de la source scannée ne permettent pas de prédire la taille de la réponse. Le mode automatique ne garantit donc pas un coût BigQuery maximal.
+- Avec `d.sort("rang").select("id", "libelle")`, la destination conserve en privé la clé de tri nécessaire aux recherches ultérieures. Seules les colonnes projetées sont affichées, recherchées et exportées.
+- Les pages demandent un intervalle au job terminé (`jobs.getQueryResults`). L’export lit sa destination, en un flux Storage Read Arrow si disponible avec `palier[bigquery-storage]`, sinon par REST (`read_api="rest"` le force). Une lecture Storage partielle n’est jamais reprise en REST au risque de dupliquer des lignes.
+- Un nouveau tri ou filtre de grille peut lancer un **nouveau job** sur la destination, pas sur la table métier. Les deux variantes les plus récentes sont réutilisées. `maximum_bytes_billed` est transmis à chaque job. Ce n’est ni un budget cumulé ni une promesse de gratuité. La disparition d’une destination ne déclenche pas une relecture de la source.
+- Les tests utilisent le SDK avec un transport local simulé et des lots synthétiques DATE, NUMERIC, BIGNUMERIC et STRUCT. Les droits, les contraintes d’accès aux destinations anonymes, les coûts, l’ordre physique des flux et l’annulation sur le service GCP n’ont **pas** été validés en production.
+
+Avec `--inspect`, le prochain bilan d’exécution distingue chargements, recherches, tris, recherches avec tri et réutilisations. Dans la session, un même job identifié par projet, région et identifiant ne compte qu’une fois. Relire une page ou exporter une destination ne crée pas de coût de requête supplémentaire dans ce bilan. Les slot-heures sont la somme des `slot_millis` connus divisée par 3 600 000. Comme pour les octets traités et facturés, une mesure manquante est signalée et rend le total partiel ou indisponible. Ce diagnostic ne remplace pas un relevé de facturation.
+
+## Sélection, débit et fichiers
+
+Sur une page comme à l’export, `q` cherche du texte dans les colonnes publiques. Le filtre HTTP `filter=0:>=200` compare la première colonne numériquement ; `filter=2:=00123` demande une égalité sur la troisième colonne et conserve les zéros initiaux d’un texte. Sans opérateur, le filtre cherche une sous-chaîne. Les comparaisons d’ordre sur les colonnes non numériques sont refusées (HTTP 400), pas remplacées par une recherche littérale. Ces paramètres ne modifient pas les prédicats du jeu de données.
+
+Sans `row_key`, la table est en lecture seule. La clé doit être entière ou textuelle, unique et non nulle. En mode distant, le worker valide la version et les positions servies. Il conserve les clés de 16 384 positions et celles déjà sélectionnées. La limite est de **256 clés explicites**, sans « Tout sélectionner ». Un doublon, une position inconnue, une version périmée ou un dépassement invalide toute la modification.
+
+Rust demande les pages et les lots au worker, hors du thread du graphe. Un flux ne reçoit qu’un crédit à la fois : la consommation du corps HTTP autorise le lot suivant (`export_next`). Chaque crédit porte l’identifiant du flux, la séquence et la limite de trame. Une coupure HTTP envoie `export_cancel`. La lecture active est interrompue selon les capacités du pilote ; aucune autre tranche n’est demandée. Huit places sont réservées aux pages et quatre aux exports distants, avec au plus **deux exports par session** (HTTP 429 au-delà). Si le transport HTTP ne réclame plus de bloc pendant 30 secondes (`PALIER_EXPORT_IDLE_MS=30000`), le serveur interrompt le flux et rend la place. Ce délai commence après la livraison d’un bloc au transport, pas pendant le calcul du lot suivant. La jauge `active_remote_exports` de `/metrics` indique le nombre de places occupées.
+
+Une page fournit au plus 500 lignes. La cible `target_batch_bytes` des trames d’export vaut 1 Mio par défaut, en comptant l’enveloppe Arrow. Une ligne indivisible peut dépasser la cible ; la limite absolue reste 2 Mio. Une page ou une ligne individuelle trop large est refusée, jamais tronquée. Le lot source du pilote et ses buffers peuvent être plus grands qu’une trame.
+
+Le paramètre HTTP historique `filter=` réserve les séparateurs `,` et `;;` ; utilisez une condition SQL paramétrée pour ces valeurs littérales. Le CSV couvre la projection complète et conserve le texte brut, y compris un préfixe `=`. Pour des textes non fiables, importez le CSV en colonnes texte ou préférez le XLSX typé. Le XLSX utilise une seule feuille et un flux ZIP64 : **1 048 575 lignes de données** plus l’en-tête, 16 384 colonnes et 32 767 unités UTF-16 par cellule. Au-delà du nombre de lignes, la grille masque le lien Excel et le bouton XLSX propose explicitement le CSV. Le serveur ne change pas de format à l’insu de l’appelant. Pour les types imbriqués ou binaires, choisissez le CSV ou projetez le texte en SQL. Pour BigQuery, les textes sont vérifiés lot par lot sans rescan : une cellule incompatible tardive interrompt le téléchargement.

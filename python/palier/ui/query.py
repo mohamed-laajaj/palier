@@ -1,0 +1,289 @@
+"""Reactive reads with explicit argument snapshots, optional sharing and latest-wins publication."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import inspect
+import math
+import pickle
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import aclosing
+from contextvars import ContextVar
+from copy import deepcopy
+from typing import Any, Literal, TypeVar, cast, overload
+
+from ..cache import _seconds
+from ..reactive import Derived, ReactiveError, Signal, State
+from ..reactive.identity import reader_key
+from ..reactive.owner import current_owner
+from ..reactive.signal import _Pending
+from ..user import UserContext
+from .jobs import Context, Result, Ticket
+from .screen import current
+
+T = TypeVar("T")
+Scope = Literal["session", "user", "global"]
+command_queries: ContextVar[dict[Any, Result] | None] = ContextVar("palier_command_queries", default=None)
+Inputs = Mapping[str, Any] | Callable[[], Mapping[str, Any]]
+
+
+def _duration(value: float | str) -> float:
+    seconds = float(_seconds(value) or 0)
+    if seconds < 0 or not math.isfinite(seconds):
+        raise ValueError("Cache durations must be finite and non-negative.")
+    return seconds
+
+
+class Query(Derived[T]):
+    """Like a derived signal, but starts a task when its input snapshot changes."""
+
+    kind = "query"
+
+    def __init__(
+        self,
+        func: Callable[..., Any],
+        *,
+        inputs: Inputs | None = None,
+        scope: Scope = "session",
+        ttl: float | str = 0,
+        stale_while_revalidate: float | str = 0,
+        stream: bool = False,
+        namespace: tuple[Any, ...] | None = None,
+        cache_key: str | None = None,
+    ) -> None:
+        if scope not in ("session", "user", "global"):
+            raise ValueError("Query scope must be session, user or global.")
+        if cache_key is not None and (not isinstance(cache_key, str) or not cache_key.strip()):
+            raise ValueError("cache_key must be a non-empty string.")
+        if stream:
+            if not inspect.isasyncgenfunction(func):
+                raise TypeError("@stream expects an async generator.")
+            self.kind = "stream"
+        elif inspect.isgeneratorfunction(func) or inspect.isasyncgenfunction(func):
+            raise TypeError("Use @stream with an async generator.")
+        if current_owner().island:
+            raise ReactiveError("A chat block needs frozen data, not a live query.")
+        exporting = current().exporting
+        jobs = self._jobs = current().jobs
+        user = jobs.user
+        principal: object = jobs.scope
+        if scope == "user" and user.authenticated and user.id:
+            principal = user
+        elif scope == "global":
+            principal, user = "global", UserContext()
+        shared = principal is not jobs.scope
+        self._scope = scope if shared else "session"
+        self._driver = namespace[0] if namespace else None
+        fresh, stale = _duration(ttl), _duration(stale_while_revalidate)
+        signature = inspect.signature(func)
+        self._active: Ticket | None = None
+        self._paused_in_flight = False
+        self._epoch = State(0)
+        pulse = State(0)
+        # A graph-local node number is not a cache identity. Conditional
+        # controls and dynamic views allocate different IDs in each session.
+        self._prefix: tuple[Any, ...]
+        if namespace is None:
+            self._prefix = (
+                principal,
+                "query",
+                reader_key(func, cache_key=cache_key, notify=True) if shared else object(),
+            )
+        else:
+            self._prefix = (principal, "warehouse", *namespace)
+
+        def start() -> Ticket:
+            self._stop()
+            self._paused_in_flight = False
+            self._epoch()
+            parameters = inputs() if callable(inputs) else inputs
+            values = {k: v() if isinstance(v, Signal) else v for k, v in (parameters or {}).items()}
+            if "ctx" in values:
+                raise ValueError("ctx is reserved for the request context.")
+            values = deepcopy(values)
+            key: tuple[Any, ...] = ()
+            if shared or fresh or stale or namespace is not None:
+                # The key includes types as well as values. It is never unpickled.
+                payload = pickle.dumps(sorted(values.items()), protocol=5)
+                key = (*self._prefix, hashlib.sha256(payload).digest())
+
+            async def compute(ctx: Context, publish: Callable[[Result], None]) -> Any:
+                if "ctx" in signature.parameters:
+                    values["ctx"] = ctx
+                if not stream:
+                    if inspect.iscoroutinefunction(func):
+                        return await func(**values)
+                    result = await jobs.broker.worker.sync_read(func, values, ctx)
+                    return await result if inspect.isawaitable(result) else result
+                if exporting:
+                    # A stream may never end. Freeze its first complete frame
+                    # and close the generator before resolving dependent reads.
+                    async with aclosing(func(**values)) as frames:
+                        return deepcopy(await anext(frames, None))
+                last = None
+                async for item in func(**values):
+                    ctx.cancel_token.raise_if_cancelled()
+                    last = deepcopy(item)
+                    publish(Result(last, done=False))
+                    await asyncio.sleep(0)  # A producer may yield without ever awaiting I/O.
+                return last
+
+            def receive(result: Result) -> None:
+                pulse.set(pulse.version + 1)
+
+            ticket = jobs.start(
+                compute, receive, key=key, user=user, ttl=fresh, swr=stale, shared=shared,
+                user_async=namespace is None and (stream or inspect.iscoroutinefunction(func)),
+            )
+            if ticket.flight:
+                jobs.readers[ticket] = self._restart
+            self._active = ticket
+            return ticket
+
+        request = Derived(start)
+        request.kind = "request"
+
+        def snapshot() -> Result:
+            current_request = request()
+            pulse()
+            return current_request.outcome
+
+        status = Derived(snapshot)
+        status.kind = "response"
+
+        def read() -> T:
+            result = status()
+            if result.pending:
+                raise _Pending
+            if result.error:
+                raise result.error
+            return cast(T, result.value)
+
+        super().__init__(read)
+        self.owner.on_cleanup(self._stop)
+        self.owner.on_suspend(self._suspend)
+        self.owner.on_resume(self._resume)
+        self.loading = Derived(lambda: not status().done)
+        self.stale = Derived(lambda: status().stale)
+        self.error = Derived(lambda: str(exc) if (exc := status().error) else None)
+
+    def __call__(self) -> T:
+        snapshot = command_queries.get()
+        if snapshot is None:
+            return super().__call__()
+        # Async commands cannot touch the live graph from the worker loop.
+        result = snapshot.get(self)
+        if result is None or result.pending or result.stale:
+            raise ReactiveError("Query unavailable at command dispatch. Bind it to button args=.")
+        if result.error:
+            raise ReactiveError(str(result.error))
+        return cast(T, deepcopy(result.value))
+
+    def data(self) -> T:
+        return self()
+
+    def _diagnostics(self) -> dict[str, Any]:
+        ticket = self._active
+        return {
+            "scope": self._scope,
+            "driver": self._driver,
+            "cache": ticket.cache if ticket else "idle",
+            "wait_ns": ticket.elapsed_ns if ticket else None,
+            "stale": bool(ticket and ticket.outcome.stale),
+        }
+
+    def _read_stale(self) -> bool:
+        return super()._read_stale() or (self._active is not None and self._active.outcome.stale)
+
+    def _stop(self) -> None:
+        ticket, self._active = self._active, None
+        if ticket is not None and ticket.flight is not None:
+            self._jobs.runtime.work.query_cancels += 1
+            self._jobs.readers.pop(ticket, None)
+            ticket.cancel()
+
+    def _suspend(self) -> None:
+        if self._active is not None and self._active.flight is not None:
+            self._stop()
+            self._paused_in_flight = True
+
+    def _resume(self) -> None:
+        if self._paused_in_flight and not self.owner.disposed:
+            self._paused_in_flight = False
+            self._epoch.set(self._epoch.version + 1)
+
+    def invalidate_cache(self) -> None:
+        self.owner._check_live()
+        self.owner._check_access()
+        self.owner.runtime._check_idle(allow_batch=True)
+        self._jobs.broker.forget(self._prefix)
+
+    def refresh(self) -> None:
+        self.invalidate_cache()
+        self._restart()
+
+    def _restart(self) -> None:
+        if self.owner.disposed:
+            return
+        if self.owner.suspended:
+            self._paused_in_flight = True
+            return
+        self._epoch.set(self._epoch.version + 1)
+
+
+@overload
+def query(func: Callable[..., Awaitable[T]], /) -> Query[T]: ...
+
+
+@overload
+def query(func: Callable[..., T], /) -> Query[T]: ...
+
+
+@overload
+def query(
+    *,
+    inputs: Inputs | None = None,
+    cache_key: str | None = None,
+    scope: Scope = "session",
+    ttl: float | str = 0,
+    stale_while_revalidate: float | str = 0,
+) -> Callable[[Callable[..., Awaitable[T] | T]], Query[T]]: ...
+
+
+def query(
+    func: Callable[..., Any] | None = None,
+    /,
+    *,
+    inputs: Inputs | None = None,
+    cache_key: str | None = None,
+    scope: Scope = "session",
+    ttl: float | str = 0,
+    stale_while_revalidate: float | str = 0,
+) -> Any:
+    def decorate(fn: Callable[..., Any]) -> Query[Any]:
+        return Query(
+            fn,
+            inputs=inputs,
+            cache_key=cache_key,
+            scope=scope,
+            ttl=ttl,
+            stale_while_revalidate=stale_while_revalidate,
+        )
+
+    return decorate(func) if func is not None else decorate
+
+
+@overload
+def stream(func: Callable[..., AsyncIterator[T]], /) -> Query[T]: ...
+
+
+@overload
+def stream(*, inputs: Inputs | None = None) -> Callable[[Callable[..., AsyncIterator[T]]], Query[T]]: ...
+
+
+def stream(func: Callable[..., Any] | None = None, /, *, inputs: Inputs | None = None) -> Any:
+    def decorate(fn: Callable[..., Any]) -> Query[Any]:
+        return Query(fn, inputs=inputs, stream=True)
+
+    return decorate(func) if func is not None else decorate

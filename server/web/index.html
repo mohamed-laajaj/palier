@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Palier</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cstyle%3E.b{stroke:%230f0f0f}.w{stroke:%23135b42}@media(prefers-color-scheme:dark){.b{stroke:%23eee}.w{stroke:%2360a286}}%3C/style%3E%3Cpath class='b' stroke-width='4' d='M3 11h11v11h15'/%3E%3Cpath class='w' stroke-width='3' d='M20 15.5h9'/%3E%3C/svg%3E">
+<link rel="preload" href="/fonts/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
+<script type="module" src="/app.js"></script>
+</head>
+<body class="palier-app">
+<div id="offline" role="status" hidden>Connection lost. Reconnecting…</div>
+<header id="top" class="pal-header">
+  <div id="brand" role="img" aria-label="palier">
+    <svg width="24" height="24" viewBox="0 0 32 32" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11h11v11h15" stroke="currentColor" stroke-width="4"/><path class="water" d="M20 15.5h9" stroke-width="3"/></svg>
+    <span class="brand-wordmark" style="font-weight:600;font-size:17px;letter-spacing:-0.03em;line-height:1">palier</span>
+  </div>
+  <div id="brand-custom" class="brand-custom" hidden></div>
+  <div id="state">
+    <output id="run" title="Node executions in the last interaction, excluding cache replays"></output>
+    <div id="tools">
+      <button type="button" class="tool" id="fold" aria-controls="sidebar" aria-expanded="true" aria-label="Show or hide the sidebar" title="Show or hide the sidebar" hidden><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11v9h-11zM6 3.5v9"/></svg></button>
+      <button type="button" class="tool" id="theme" aria-label="Switch between light and dark" title="Switch between light and dark"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 0 0 11z" fill="currentColor"/></svg></button>
+    </div>
+  </div>
+</header>
+<div id="shell" class="bar">
+  <aside id="sidebar" class="pal-sidebar" aria-label="Controls" hidden></aside>
+  <main id="main" class="pal-main"></main>
+</div>
+<div id="toasts" aria-live="polite"></div>
+</body>
+</html>

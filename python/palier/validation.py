@@ -1,0 +1,75 @@
+"""Validate control domains and untrusted wire values."""
+
+import math
+from collections.abc import Callable, Iterable
+from typing import Any
+
+from .errors import PalierError
+
+_JS_SAFE_INTEGER = 2**53 - 1
+
+
+def _unwrap(value: Any) -> Any:
+    if hasattr(value, "item") and not isinstance(value, (dict, list, tuple, set)):
+        try:
+            return value.item()
+        except (ValueError, TypeError, IndexError, AttributeError):
+            return value
+    return value
+
+
+def _raw_option_items(options: Any) -> list[Any]:
+    """Extract unwrapped items in caller order (DataFrame/Polars first column or iterable)."""
+    if hasattr(options, "columns") and hasattr(options, "iloc") and getattr(options, "ndim", 0) == 2:
+        raw_items = options.iloc[:, 0].tolist() if len(options.columns) else []
+    elif type(options).__module__.startswith("polars") and hasattr(options, "to_series") and hasattr(options, "width"):
+        raw_items = options.to_series(0).to_list() if options.width else []
+    elif isinstance(options, Iterable):
+        raw_items = list(options)
+    else:
+        raw_items = []
+    return [_unwrap(item) for item in raw_items]
+
+
+def _options(options: Any, format_func: Callable[[Any], str]) -> tuple[list, list[str]]:
+    # A DataFrame supplies options from its first column, not column names.
+    raw_items = _raw_option_items(options)
+    values: list[Any] = []
+    labels: list[str] = []
+    seen: dict[str, Any] = {}
+    for v in raw_items:
+        lbl = str(format_func(v))
+        if lbl in seen:
+            # Distinct options collapsing to the same label are still an error;
+            # identical duplicate values (e.g. ['a', 'a', 'b']) deduplicate cleanly.
+            if seen[lbl] == v and type(seen[lbl]) is type(v):
+                continue
+            raise PalierError("Widget labels must be distinct. Use format_func to disambiguate options.")
+        seen[lbl] = v
+        values.append(v)
+        labels.append(lbl)
+    return values, labels
+
+
+def _need(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _number(raw: Any, like: type) -> int | float:
+    if isinstance(raw, int):
+        _need(abs(raw) <= _JS_SAFE_INTEGER, "integer is not representable by the browser")
+    _need(isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw), "not a number")
+    if like is int:
+        _need(abs(raw) <= _JS_SAFE_INTEGER and raw == int(raw), "not a safe integer")
+    return int(raw) if like is int else float(raw)
+
+
+def _between(value, low, high):
+    _need((low is None or value >= low) and (high is None or value <= high), "out of range")
+    return value
+
+
+def _string(raw: Any, max_chars: int | None = None) -> str:
+    _need(isinstance(raw, str) and (max_chars is None or len(raw) <= max_chars), "not a valid text")
+    return raw

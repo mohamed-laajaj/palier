@@ -1,0 +1,410 @@
+//! `palier-server <host> <port> <python> <app.py>`.
+//! Supports `PALIER_WORKERS=N` to run a pool of Python worker processes across CPU cores.
+
+mod app;
+mod chat;
+mod frames;
+mod http;
+mod ratelimit;
+mod remote;
+mod session;
+mod tables;
+
+use std::error::Error;
+use std::net::{IpAddr, SocketAddr};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tokio::process::{Child, Command};
+use tokio::task::JoinSet;
+
+use app::{App, AuthMode, IpNet, ServerConfig};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve_main(args))
+}
+
+fn env_usize_strict(name: &str, default: usize, min: usize, max: usize) -> Result<usize, Box<dyn Error>> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default);
+            }
+            let parsed = trimmed.parse::<usize>().map_err(|_| {
+                format!("invalid {name}={raw:?}; expected integer in {min}..={max}")
+            })?;
+            if parsed < min || parsed > max {
+                return Err(format!("invalid {name}={raw:?}; expected integer in {min}..={max}").into());
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn env_u64_strict(name: &str, default: u64, min: u64) -> Result<u64, Box<dyn Error>> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default);
+            }
+            let parsed = trimmed.parse::<u64>().map_err(|_| {
+                format!("invalid {name}={raw:?}; expected integer >= {min}")
+            })?;
+            if parsed < min {
+                return Err(format!("invalid {name}={raw:?}; expected integer >= {min}").into());
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn env_f64_nonneg_strict(name: &str, default: f64) -> Result<f64, Box<dyn Error>> {
+    match std::env::var(name) {
+        Err(_) => Ok(default),
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(default);
+            }
+            let parsed = trimmed.parse::<f64>().map_err(|_| {
+                format!("invalid {name}={raw:?}; expected finite number >= 0")
+            })?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err(format!("invalid {name}={raw:?}; expected finite number >= 0").into());
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => false,
+            "1" | "true" | "yes" | "on" => true,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+fn load_server_config(local_only: bool) -> Result<ServerConfig, Box<dyn Error>> {
+    let max_sessions = env_usize_strict("PALIER_MAX_SESSIONS", 500, 1, 100_000)?;
+    let max_connections = env_usize_strict("PALIER_MAX_CONNECTIONS", 2048, 1, 100_000)?;
+    let session_ttl = Duration::from_secs(env_u64_strict("PALIER_SESSION_TTL_S", 600, 1)?);
+    let ws_ping_interval = Duration::from_secs(env_u64_strict("PALIER_WS_PING_S", 20, 1)?);
+    let cancel_on_disconnect = env_bool("PALIER_CANCEL_ON_DISCONNECT", true);
+    let run_timeout = match std::env::var("PALIER_RUN_TIMEOUT_S") {
+        Err(_) => None,
+        Ok(raw) if raw.trim().is_empty() => None,
+        Ok(raw) => {
+            let n = raw.trim().parse::<u64>().map_err(|_| {
+                format!("invalid PALIER_RUN_TIMEOUT_S={raw:?}; expected integer >= 0")
+            })?;
+            (n > 0).then_some(Duration::from_secs(n))
+        }
+    };
+    let raw_auth = std::env::var("PALIER_AUTH_MODE").unwrap_or_default();
+    let auth_mode = match raw_auth.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => AuthMode::None,
+        "headers" => AuthMode::Headers,
+        "jwt" => AuthMode::Jwt,
+        other => {
+            return Err(format!(
+                "invalid PALIER_AUTH_MODE={other:?}; expected 'none', 'headers', or 'jwt'"
+            )
+            .into());
+        }
+    };
+    let jwt_secret = std::env::var("PALIER_JWT_SECRET")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let setting = |name| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    let jwks = if let Some(path) = setting("PALIER_JWKS_FILE") {
+        let keys: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        if !keys["keys"].as_array().is_some_and(|set| !set.is_empty()) {
+            return Err("PALIER_JWKS_FILE requires a non-empty JWKS".into());
+        }
+        Some(keys)
+    } else { None };
+    if auth_mode == AuthMode::Jwt && jwt_secret.is_some() == jwks.is_some() {
+        return Err("PALIER_AUTH_MODE=jwt requires exactly one of PALIER_JWT_SECRET or PALIER_JWKS_FILE".into());
+    }
+    let base_path = setting("PALIER_BASE_PATH").unwrap_or_default();
+    let base_path = base_path.trim_end_matches('/').to_owned();
+    if !base_path.is_empty() && (!base_path.starts_with('/') || base_path[1..].split('/').any(|s|
+        s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))) {
+        return Err("Invalid PALIER_BASE_PATH; expected /my-app/".into());
+    }
+    let frame_ancestors = setting("PALIER_FRAME_ANCESTORS");
+    if let Some(origins) = &frame_ancestors {
+        for origin in origins.split_ascii_whitespace() {
+            if origin == "'self'" { continue; }
+            let uri: axum::http::Uri = origin.parse()?;
+            if !matches!(uri.scheme_str(), Some("https" | "http")) || uri.authority().is_none()
+                || uri.path() != "/" || uri.query().is_some() || origin.contains([';', '*', '@', ',', '#']) {
+                return Err("Expected explicit iframe parent origins or 'self'".into());
+            }
+        }
+        axum::http::HeaderValue::from_str(origins)?;
+    }
+    let mut trusted_proxies = Vec::new();
+    if let Ok(raw_proxies) = std::env::var("PALIER_TRUSTED_PROXIES") {
+        for part in raw_proxies.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                trusted_proxies.push(IpNet::parse(trimmed)?);
+            }
+        }
+    }
+    let proxy_secret = std::env::var("PALIER_PROXY_SECRET")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if auth_mode == AuthMode::Headers
+        && !local_only
+        && trusted_proxies.is_empty()
+        && proxy_secret.is_none()
+    {
+        return Err(
+            "PALIER_AUTH_MODE=headers on a non-loopback host requires PALIER_TRUSTED_PROXIES or PALIER_PROXY_SECRET"
+                .into(),
+        );
+    }
+    let rate_limit_rps = env_f64_nonneg_strict("PALIER_RATE_LIMIT_RPS", 0.0)?;
+    let shutdown_grace = Duration::from_secs(env_u64_strict("PALIER_SHUTDOWN_GRACE_S", 5, 1)?);
+
+    Ok(ServerConfig {
+        local_only,
+        max_sessions,
+        max_connections,
+        session_ttl,
+        export_idle: Duration::from_millis(env_u64_strict("PALIER_EXPORT_IDLE_MS", 30_000, 1)?),
+        ws_ping_interval,
+        cancel_on_disconnect,
+        run_timeout,
+        auth_mode,
+        jwt_secret,
+        jwks,
+        jwt_issuer: setting("PALIER_JWT_ISSUER"),
+        jwt_audience: setting("PALIER_JWT_AUDIENCE"),
+        metrics_token: setting("PALIER_METRICS_TOKEN"),
+        base_path,
+        frame_ancestors,
+        trusted_proxies,
+        proxy_secret,
+        rate_limit_rps,
+        shutdown_grace,
+    })
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn spawn_worker(app: &App, slot: usize, python: &str, script: &str) -> std::io::Result<Child> {
+    // The Rust supervisor owns the outer directory. A killed interpreter
+    // cannot run TemporaryDirectory finalizers, even on a normal shutdown.
+    let results = app.upload_dir().join(format!("results-{slot}"));
+    std::fs::create_dir_all(&results)?;
+    Command::new(python)
+        .env("PALIER_RESULT_DIR", results)
+        .args(["-m", "palier.worker", script])
+        .env("PALIER_WORKER_HELLO", "1")
+        .env("PALIER_TABLE_SLICES", "1")
+        .env("PALIER_WORKER_CHECKPOINT", if env_bool("PALIER_WORKER_CHECKPOINT", true) { "1" } else { "0" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
+async fn run_worker(app: &App, slot: usize, child: &mut Child) -> std::io::Result<()> {
+    let input = child.stdin.take().ok_or_else(|| std::io::Error::other("no worker stdin"))?;
+    let mut output = child.stdout.take().ok_or_else(|| std::io::Error::other("no worker stdout"))?;
+    let greeting = tokio::time::timeout(Duration::from_secs(30), frames::read(&mut output))
+        .await.map_err(|_| std::io::Error::other("Python worker did not initialize in time"))??;
+    if !matches!(greeting, Some((frames::FromWorker::Ready, _))) {
+        return Err(std::io::Error::other("Python worker failed to initialize"));
+    }
+    app.install_worker(slot, input).await;
+    // Drain stdout while sending recovery frames. Both streams are bounded
+    // pipes and a restoration may itself produce large data frames.
+    tokio::try_join!(app.restore_attached(slot), app.follow_worker(slot, output))?;
+    Ok(())
+}
+
+/// A failed reader, malformed frame or dead interpreter must not stop unrelated
+/// sessions. A bounded backoff also prevents a broken script from spinning.
+async fn supervise(
+    app: Arc<App>, slot: usize, mut child: Child, python: String, script: String,
+) {
+    let min_delay = Duration::from_millis(100);
+    let mut delay = min_delay;
+    loop {
+        let start = std::time::Instant::now();
+        let result = run_worker(&app, slot, &mut child).await;
+        if app.is_draining() {
+            let _ = child.wait().await;
+            return;
+        }
+        app.worker_lost(slot);
+        match result {
+            Ok(()) => eprintln!("palier: worker {slot} stopped; restarting"),
+            Err(err) => eprintln!("palier: worker {slot} failed: {err}; restarting"),
+        }
+        let _ = child.kill().await;
+        let results = app.upload_dir().join(format!("results-{slot}"));
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(results)).await;
+        if start.elapsed() >= Duration::from_secs(30) {
+            delay = min_delay;
+        }
+        loop {
+            tokio::time::sleep(delay).await;
+            if app.is_draining() {
+                return;
+            }
+            delay = (delay * 2).min(Duration::from_secs(10));
+            match spawn_worker(&app, slot, &python, &script) {
+                Ok(replacement) => {
+                    child = replacement;
+                    break;
+                }
+                Err(err) => eprintln!("palier: cannot restart worker {slot}: {err}"),
+            }
+        }
+    }
+}
+
+async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    let [host, port, python, script] = args.as_slice() else {
+        return Err("usage: palier-server <host> <port> <python> <app.py>".into());
+    };
+    let address: IpAddr = host.parse()?;
+    let config = load_server_config(address.is_loopback())?;
+    let listener = TcpListener::bind((address, port.parse()?)).await?;
+    let worker_count = env_usize_strict("PALIER_WORKERS", 1, 1, 32)?;
+    let shutdown_grace = config.shutdown_grace;
+    let app = Arc::new(App::starting(worker_count, config));
+    let mut workers = JoinSet::new();
+    for slot in 0..worker_count {
+        let child = spawn_worker(&app, slot, python, script)?;
+        workers.spawn(supervise(app.clone(), slot, child, python.clone(), script.clone()));
+    }
+
+    let sweeper = app.clone();
+    let mut sweeper_shutdown = app.shutdown_watch();
+    let mut sweep_every = Duration::from_secs(30)
+        .min((app.config.session_ttl / 2).max(Duration::from_secs(1)));
+    if let Some(timeout) = app.config.run_timeout {
+        // Detect a blocked interpreter promptly; a 30 s sweep interval would
+        // otherwise dwarf the cancellation grace on long runs.
+        sweep_every = sweep_every.min(
+            (timeout / 10).clamp(Duration::from_millis(100), Duration::from_secs(1))
+        );
+    }
+    let sweeper_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(sweep_every) => sweeper.sweep().await,
+                _ = sweeper_shutdown.changed() => break,
+            }
+        }
+    });
+
+    if worker_count > 1 {
+        println!("  palier: http://{}{}/ ({worker_count} workers)", listener.local_addr()?, app.config.base_path);
+    } else {
+        println!("  palier: http://{}{}/", listener.local_addr()?, app.config.base_path);
+    }
+
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let drain_app = app.clone();
+    let mut server_task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            http::router(drain_app.clone()).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+            .with_graceful_shutdown(async move {
+                let _ = graceful_rx.await;
+                drain_app.begin_drain();
+            })
+            .await
+    });
+
+    let mut exit_err: Option<Box<dyn Error>> = None;
+    tokio::select! {
+        served = &mut server_task => {
+            match served {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => exit_err = Some(err.into()),
+                Err(err) => exit_err = Some(err.into()),
+            }
+        }
+        // A supervisor exits normally only during drain. Worker process failures
+        // are handled *inside* the supervisor and never reach this branch.
+        Some(Err(error)) = workers.join_next() => exit_err = Some(error.into()),
+        _ = shutdown_signal() => {}
+    }
+
+    // Flip /ready to 503, reject new WebSockets, notify active WebSockets, and drain HTTP.
+    app.begin_drain();
+    let _ = graceful_tx.send(());
+    if !server_task.is_finished() {
+        match tokio::time::timeout(shutdown_grace, &mut server_task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) if exit_err.is_none() => exit_err = Some(err.into()),
+            Ok(Err(err)) if exit_err.is_none() => exit_err = Some(err.into()),
+            Ok(_) => {}
+            Err(_) => {
+                server_task.abort();
+                let _ = server_task.await;
+            }
+        }
+    }
+
+    sweeper_handle.abort();
+    let _ = sweeper_handle.await;
+    // A worker blocked in application code must not stall server shutdown.
+    let _ = tokio::time::timeout(shutdown_grace, async {
+        app.close_all_sessions().await;
+        while workers.join_next().await.is_some() {}
+    }).await;
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+    drop(app);
+
+    if let Some(err) = exit_err {
+        return Err(err);
+    }
+    Ok(())
+}

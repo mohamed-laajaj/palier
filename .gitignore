@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.coverage
+.DS_Store
+.claude/
+server/target/
+/dist/
+/bench/
+.mypy_cache/
+.ruff_cache/
+*.palier-cert.json
+**/node_modules/
+
+# Local register data (not source)
+*.palier.sqlite3
+*.palier.sqlite3-*
+examples/reactive/sample_invoices.parquet

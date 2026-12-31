@@ -1,0 +1,332 @@
+"""Run against an ephemeral local PostgreSQL only. No configured DSN is ever used."""
+
+import asyncio
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pyarrow as pa
+import pytest
+from palier.ui.remote import RemoteReads
+from test_warehouse_results import _credit, _decode, _drive
+
+
+@pytest.fixture(scope="module")
+def dsn():
+    pytest.importorskip("asyncpg")
+    if os.name == "nt" or os.getuid() == 0:
+        pytest.skip("This ephemeral cluster requires an unprivileged Unix user.")
+    bins = os.environ.get("PALIER_TEST_PG_BIN")
+    if not bins:
+        pgserver = pytest.importorskip("pgserver")
+        bins = str(Path(pgserver.__file__).parent / "pginstall" / "bin")
+    with tempfile.TemporaryDirectory(prefix="pg-", dir="/tmp") as work:
+
+        def run(binary, *args):
+            subprocess.run(
+                [str(Path(bins) / binary), *args],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+
+        pgdata = str(Path(work) / "db")
+        run(
+            "initdb",
+            "-D",
+            pgdata,
+            "-U",
+            "palier",
+            "-A",
+            "trust",
+            "--no-locale",
+            "-E",
+            "UTF8",
+        )
+        run(
+            "pg_ctl",
+            "-D",
+            pgdata,
+            "-l",
+            str(Path(work) / "pg.log"),
+            "-o",
+            f"-h '' -k {work}",
+            "start",
+        )
+        try:
+            yield f"postgresql://palier@/postgres?host={work}"
+        finally:
+            run("pg_ctl", "-D", pgdata, "-m", "fast", "stop")
+
+
+def test_postgres_repeatable_read_seek_null_ties_and_disposal(mount, dsn):
+    import asyncpg
+
+    async def execute(query):
+        con = await asyncpg.connect(dsn)
+        try:
+            await con.execute(query)
+        finally:
+            await con.close()
+
+    asyncio.run(
+        execute("""
+        CREATE TABLE samples AS
+        SELECT i AS id, CASE WHEN i % 4 = 0 THEN NULL ELSE i % 3 END AS score,
+               'record-' || i AS label FROM generate_series(0, 10020) AS t(i);
+        CREATE UNIQUE INDEX samples_id ON samples(id);
+        CREATE INDEX samples_score ON samples(score, id);
+    """)
+    )
+    app, ops = mount(f"""
+        import palier as p
+        s = p.sql.postgres(dsn={dsn!r}, target_batch_bytes=8192)
+        d = p.sql.query(s,"select * from samples where id >= $1::integer",params=[1])
+        p.table(d.sort("score").where(id=p.gt(0)), remote=True, row_key="id",key="result")
+    """)
+    app.settle()
+    assert not [el for el in ops if el.get("kind") == "error"], ops
+    (result,) = app.screen.results.values()
+    assert result.backend == "postgres" and result.base.rows == 10020
+    # Change values and membership after the result is opened but before any page.
+    asyncio.run(
+        execute(
+            "UPDATE samples SET score=8 WHERE id=2; DELETE FROM samples WHERE id=12; INSERT INTO samples VALUES(10021,0,'new')"
+        )
+    )
+    expected = sorted(
+        range(1, 10021), key=lambda i: (i % 4 == 0, i % 3 if i % 4 else 0, i)
+    )
+
+    async def exercise():
+        replies = []
+        service = RemoteReads(replies.append)
+
+        async def page(offset, **opts):
+            await service.serve(_credit(offset=offset, limit=20, **opts), result)
+            return _decode(replies[-1])["id"].to_pylist()
+
+        assert await page(0) == expected[:20]
+        view = next(iter(result.cache.values()))
+        assert 20 in view.anchors
+        assert await page(20) == expected[20:40]
+        assert await page(7500) == expected[7500:7520]
+        assert await page(7520) == expected[7520:7540]
+        assert await page(7540) == expected[7540:7560]
+        assert await page(1, q="record-9", sort=0, desc=True) == list(
+            range(9998, 9978, -1)
+        )
+        assert await page(10019, sort=0, desc=True) == [1]
+        await service.serve(_credit("export_next", stream="cancelled"), result)
+        assert not replies[-1]["params"]["done"]
+        assert result.pool.get_idle_size() < result.pool.get_size()
+        await service.serve(_credit("export_cancel", stream="cancelled"), None)
+        assert result.pool.get_idle_size() == result.pool.get_size()
+        replies.clear()
+        await service.serve(_credit("export_next"), result)
+        result.retire()
+        assert result._leases == 1
+        while not replies[-1]["params"]["done"]:
+            await service.serve(_credit("export_next", seq=len(replies)), None)
+        assert all(len(r["blob"]) <= 8192 for r in replies)
+        table = pa.concat_tables([_decode(r) for r in replies])
+        assert table["id"].to_pylist() == expected
+        assert table["score"][expected.index(2)].as_py() == 2
+        assert result.root is None and not result._leases
+
+    _drive(result, exercise)
+
+
+@pytest.mark.parametrize("end", ["expire_and_cancel", "close_tab"])
+def test_snapshot_pool_and_parquet_released_after_interrupted_exports(mount, dsn, end):
+    app, ops = mount(f"""
+        import palier as p
+        s = p.sql.postgres(dsn={dsn!r}, target_batch_bytes=8192)
+        d = p.sql.query(s, "select i as id from generate_series(1,10020) t(i)")
+        p.table(d, remote=True, row_key="id", key="live")
+        p.table(d, remote=True, key="disk")
+    """)
+    app.settle()
+    assert not [op for op in ops if op.get("kind") == "error"], ops
+    results = {r.backend: r for r in app.screen.results.values()}
+    pg, disk = results["postgres"], results["duckdb"]
+    worker = app.program.broker.worker
+    root = pg.root
+    service = RemoteReads(lambda reply: None)
+
+    async def open_exports():
+        for name, result in results.items():
+            await service.serve(_credit("export_next", stream=name, sort=0, desc=True), result)
+            assert result._leases == 1
+        assert pg.pool.get_idle_size() < pg.pool.get_size()
+        assert not root.is_closed() and worker.spool.used > 0
+        return disk.base.path, service.readers["duckdb"].file.path
+
+    async def disconnect():
+        if end == "expire_and_cancel":
+            for result in results.values():
+                result.retire()  # The TTL callback, with an export still holding a lease.
+            await asyncio.sleep(0)
+            assert all(path.exists() for path in paths) and not root.is_closed()
+            for name in results:
+                await service.serve(_credit("export_cancel", stream=name), None)
+        else:
+            await service.close()
+        assert not service.readers and all(not r._leases for r in results.values())
+        assert pg.root is None and root.is_closed()
+        assert not vars(asyncio.get_running_loop())["_palier_snapshots"]
+        assert pg.pool.get_idle_size() == pg.pool.get_size()
+        assert worker.spool.used == 0 and not any(path.exists() for path in paths)
+
+    # Keep the worker alive like a second tab: process shutdown must not mask leaks.
+    worker.attach()
+    try:
+        paths = _drive(pg, open_exports)
+        if end == "close_tab":
+            app.close()
+        _drive(pg, disconnect)
+    finally:
+        worker.release()
+
+
+def test_postgres_auto_small_and_duplicate_key_fail_closed(mount, dsn):
+    app, ops = mount(f"""
+        import palier as p
+        s = p.sql.postgres(dsn={dsn!r})
+        d = p.sql.query(s,"select i as id from generate_series(1,30) t(i)")
+        p.table(d.sort("id", descending=True), max_local_bytes=65536, row_key="id",key="tiny")
+        p.table(p.sql.query(s, "select 1 as id union all select 1 as id"),remote=True, row_key="id")
+    """)
+    app.settle()
+    assert any(
+        o.get("kind") == "dataframe" and o["props"]["result_backend"] == "arrow"
+        for o in ops
+    ), ops
+    assert any(o.get("kind") == "error" and "unique" in o["props"]["body"] for o in ops)
+    blob = next(o["blob"] for o in ops if o["op"] == "table")
+    assert pa.ipc.open_stream(blob).read_all()["id"].to_pylist() == list(
+        range(30, 0, -1)
+    )
+    assert not app.screen.results
+
+
+def test_hidden_sort_key_supports_seek_and_never_appears_in_a_page(mount, dsn):
+    app, ops = mount(f"""
+        import palier as p
+        d = p.sql.query(p.sql.postgres(dsn={dsn!r}), "SELECT i AS id, i*2 AS amount FROM generate_series(1,8) AS t(i)")
+        rows = d.sort("amount", descending=True).with_columns(amount=p.col("amount")*-1).limit(5)
+        p.metric("top", rows.select("id").limit(2).sum("id"))
+        p.table(rows, remote=True, row_key="id", key="t")
+    """)
+    app.settle()
+    assert not [o for o in ops if o.get("kind") == "error"]
+    assert [o["props"]["value"] for o in ops if o.get("kind") == "metric"] == ["15"]
+    (result,) = app.screen.results.values()
+
+    async def verify():
+        replies = []
+        service = RemoteReads(replies.append)
+        for offset in (0, 2):
+            await service.serve(_credit(offset=offset, limit=2), result)
+            page = _decode(replies[-1])
+            assert page.column_names == ["id", "amount"]
+            assert page["id"].to_pylist() == [8-offset, 7-offset]
+            assert page["amount"].to_pylist() == [-2*(8-offset), -2*(7-offset)]
+
+    _drive(result, verify)
+
+
+def test_superseded_postgres_results_release_transactions_before_delivery(mount, dsn):
+    app, ops = mount(f"""
+        import palier as p
+        n = p.number("First", 0, key="n")
+        d = p.sql.query(p.sql.postgres(dsn={dsn!r}), "SELECT i AS id FROM generate_series(1,1000) AS t(i)")
+        p.table(d.where(id=p.gte(n)), row_key="id", remote=True, key="t")
+    """)
+    jobs = app.screen.jobs
+    discarded = []
+    for value in range(1, 7):
+        assert jobs.wait(5)
+        (outcome,) = jobs.ready.values()
+        assert not outcome.error and not outcome.value.root.is_closed()
+        discarded.append(outcome.value)
+        app.update(app.prepare({"k:n": value}))
+    app.settle()
+    assert not [o for o in ops if o.get("kind") == "error"]
+    (result,) = app.screen.results.values()
+
+    async def verify():
+        assert all(h.expired and h.root is None for h in discarded)
+        assert not result.expired and not result.root.is_closed()
+        assert len(vars(asyncio.get_running_loop())["_palier_snapshots"]) == 1
+
+    _drive(result, verify)
+
+
+def test_postgres_narrow_multiplication_uses_existing_projection_metadata(mount, dsn):
+    app, ops = mount(f"""
+        import palier as p
+        d = p.sql.query(p.sql.postgres(dsn={dsn!r}), "SELECT 50000 AS n, 60000 AS price")
+        p.metric("amount", d.with_columns(total=p.col("n") * p.col("price")).sum("total"))
+    """)
+    app.settle()
+    assert not [o for o in ops if o.get("kind") == "error"]
+    assert [o["props"]["value"] for o in ops if o.get("kind") == "metric"] == ["3000000000"]
+
+
+def test_http_numeric_and_filter_parity_across_budgets(dsn, tmp_path):
+    """Same PostgreSQL projection through Arrow, a live snapshot and the Parquet fallback."""
+    import csv
+    import io
+    import json
+    from urllib.error import HTTPError
+    from urllib.parse import urlencode
+
+    from test_server_boundaries import SERVER, _app, _get
+    from test_server_protocol import _settled
+    from websockets.sync.client import connect
+
+    if not SERVER.is_file():
+        pytest.skip("Build the release server first.")
+    script = f"""
+        import palier as p
+        d = p.sql.query(p.sql.postgres(dsn={dsn!r}), '''SELECT * FROM (VALUES
+            (100, 2.00, '00123'), (200, 10.00, '123'), (300, 30.00, '00123.0'),
+            (400, -1.0001, 'A'), (500, -1.1, 'a'), (600, NULL, 'B'),
+            (700, 2.0, 'C'), (800, 900719925474099300001.001, 'D'),
+            (900, 900719925474099300001.0009, 'E')
+        ) AS s(id, amount, code)''')
+        p.table(d, row_key="id", remote="auto", max_local_bytes=65536, key="arrow")
+        p.table(d, row_key="id", remote="auto", max_local_bytes=1, key="postgres")
+        p.table(d, remote=True, key="duckdb")
+    """
+    with _app(tmp_path, script) as url, connect(url.replace("http:", "ws:") + "/ws") as ws:
+        sid = json.loads(ws.recv(timeout=5))["sid"]
+        elems = _settled(ws)
+        for key in ("arrow", "postgres", "duckdb"):
+            props = elems["k:" + key]["props"]
+            assert props["result_backend"] == key
+            base = f"{url}/table/{sid}/{props['ref']}"
+            for params, expected in [
+                ({"sort": 1}, [500, 400, 100, 700, 200, 300, 900, 800, 600]),
+                ({"sort": 1, "filter": "0:>=200"}, [500, 400, 700, 200, 300, 900, 800, 600]),
+                ({"sort": 1, "filter": "1:>900719925474099300001.0009"}, [800]),
+                ({"sort": 1, "filter": "1:=2.000"}, [100, 700]),
+                ({"sort": 0, "filter": "2:=00123"}, [100]),
+                ({"sort": 0, "filter": "2:=a"}, [400, 500]),
+                ({"sort": 0, "filter": "0:<=299.99;;2:123"}, [100, 200]),
+                ({"sort": 0, "filter": "0:<1e2"}, []),
+                ({"sort": 0, "q": ">=200"}, []),
+            ]:
+                query = "?" + urlencode({**params, "limit": 20})
+                page = json.loads(_get(base + query))
+                assert page["total"] == len(expected), (key, params, page)
+                assert [r[0] for r in page["rows"]] == expected, (key, params)
+                rows = list(csv.reader(io.StringIO(_get(base + "/export" + query).decode())))
+                assert rows[0] == ["id", "amount", "code"]
+                assert [int(r[0]) for r in rows[1:]] == expected
+            for suffix in ("", "/export"):
+                with pytest.raises(HTTPError) as error:
+                    _get(base + suffix + "?" + urlencode({"filter": "2:>123"}))
+                assert error.value.code == 400

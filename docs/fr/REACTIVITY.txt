@@ -1,0 +1,800 @@
+Palier 1.0 — vues dynamiques, requêtes et commandes
+====================================================
+
+English: ../REACTIVITY.txt
+
+La langue par défaut est l’anglais. Pour les parcours décrits ici, ajoutez
+locale = "fr" dans la section [ui] du palier.toml à côté du script. Le choix
+explicite de p.page(locale=...) est prioritaire. Les valeurs des données et
+les clés restent en anglais. Avec p.navigation, labels={"Orders": "Commandes"}
+traduit le nom visible sans changer les liens, la reprise de session ni
+--param page=Orders. Le format numérique peut être défini dans la charte.
+
+Avec keep_alive=True, p.navigation et p.tabs(..., lazy=True) suspendent les
+panneaux déjà visités au lieu de les démonter. Leurs calculs et leurs vues
+attendent la reprise. Un changement de garde structurelle peut remonter un
+panneau. Les événements cachés sont rejetés, les commandes déjà acceptées
+peuvent se terminer et les lectures en attente redémarrent à la reprise.
+Utilisez des clés distinctes. L’export n’inclut que le panneau actif.
+
+Palier monte le script une fois par session, sans
+analyse des instructions Python. Un changement de contrôle recalcule les
+formules concernées et envoie uniquement les éléments à mettre à jour au
+serveur Rust.
+
+Essayer le devis
+----------------
+Depuis le dépôt, avec Palier installé et le serveur compilé :
+
+    palier run --inspect examples/reactive/app.py
+
+Passer la quantité de 4 à 7 : le montant passe de 100 à 175 €. Ouvrir
+« Pourquoi ce calcul ? » et choisir « Montant » : seule la multiplication
+est réévaluée. Le prix, le titre et la grille ne sont pas republiés.
+
+
+Aucun fichier de configuration n’est nécessaire. Pour partir d’un exemple :
+
+    palier init devis
+    palier run --inspect devis/app.py
+
+L’inspecteur est réservé à l’adresse de bouclage. Pour adapter une application
+existante, voir MIGRATION.md. La commande palier docs --llm affiche les
+signatures et trois exemples. Utiliser palier docs --json pour un outil.
+
+    import palier as p
+
+    p.page(title="Devis", layout="wide")
+    p.title("Simulateur de devis")
+    with p.grid(2):
+        quantite = p.slider("Quantité", 1, 100, 4)
+        prix = p.number("Prix unitaire (€)", 25, min=0)
+
+    montant = p.derived(lambda: quantite() * prix())
+    p.metric("Montant", montant, format="EUR")
+
+• Transmettre la référence à un composant (montant), lire une valeur dans
+  une formule (quantite()). On peut écrire @p.derived sur une fonction sans
+  argument au lieu de passer une lambda. Un if au niveau du script ne sert
+  qu'au montage ; placer le calcul conditionnel dans @p.derived et les
+  changements de structure dans @p.view.
+• p.select à options fixes, p.slider, p.number, p.toggle et p.input renvoient un état. Un
+  bind= permet d'utiliser un p.state existant, un key= de nommer le contrôle.
+  Les saisies d'un même événement sont validées puis appliquées ensemble.
+  Une seule saisie invalide rejette tout le lot. Des changements successifs
+  d’un même filtre en attente sont fusionnés. Une réponse de fond ou
+  l’annulation du tour précédent ne supprime pas le dernier réglage en attente. Ce traitement ne
+  s’applique jamais à une sélection de lignes ni à une commande.
+• Les conteneurs s'imbriquent : with p.sidebar:, with p.grid(3): ou
+  with p.card("Total"):. Les sorties p.title, p.text, p.markdown et p.metric
+  acceptent des références. Une erreur de formule remplace uniquement ses
+  sorties et disparaît au prochain calcul réussi.
+• À la reconnexion, les paramètres de l’adresse priment sur les anciens
+  filtres url= de la session, comme avec le bouton Retour. Le navigateur
+  retient les valeurs validées des champs modifiés, y compris les remises
+  à zéro côté serveur ; les champs url= sont restaurés depuis l’adresse.
+• Modifier le code, palier.toml ou un fichier de données surveillé provoque
+  un nouveau montage avec reprise des champs compatibles (voir plus bas).
+  PALIER_WATCH=0 désactive cette surveillance en arrière-plan. À chaque tour,
+  p.data vérifie néanmoins la version des fichiers CSV et Parquet : si un
+  fichier a changé, tous ses calculs réactifs sont invalidés ensemble. Un
+  remplacement pendant la lecture peut interrompre le rendu plutôt que
+  publier des chiffres de deux versions. Les modules Python restent partagés
+  dans un worker ; --isolate-sessions sépare les interpréteurs.
+
+Monter une vue, changer d’onglet et filtrer en cascade
+-----------------------------------------------------
+Avec l’option data installée :
+
+    .venv/bin/palier run --inspect examples/reactive/exploration.py
+
+Sélectionner « South », puis « Lamp » (1 400 €). Revenir à North : « Lamp »
+n’y est pas proposé, le menu passe à « Desk » (1 800 €). Cocher « Comparer
+les produits » puis ouvrir « Commandes » : le graphique disparaît et le
+tableau montre les deux ventes de bureaux dans North.
+
+    ventes = p.data("sales.csv")
+    region = p.select("Région", ventes.distinct("region"))
+    secteur = ventes.where(region=region)
+    produit = p.select("Produit", secteur.distinct("product"))
+    commandes = secteur.where(product=produit)
+    afficher = p.toggle("Afficher les commandes")
+    note = p.state("")
+
+    @p.view
+    def details():
+        if afficher():
+            p.input("Note", bind=note)
+            p.table(commandes)
+
+• Seuls les appels directs comme afficher() définissent la structure.
+  Passer une référence à une sortie, par exemple p.text(note), met à jour
+  cette sortie sans remonter la branche. Déclarer les contrôles qui décident
+  de la structure au-dessus de la vue. Une vue ne peut pas écrire dans un état.
+• Au démontage, les éléments sont retirés du serveur et les abonnements
+  détachés. Les lectures lancées dans la branche perdent leur abonnement ;
+  une lecture partagée ne s’annule qu’au départ du dernier lecteur. Les
+  états locaux disparaissent ; bind=note conserve ici la saisie dans le parent.
+  Déclarer une requête qui décide de la structure avant la vue, ou passer
+  directement la requête locale à une sortie. Lire un contrôle créé dans
+  la branche pour décider de sa structure lève ReactiveError : au clic, le
+  remontage aurait réinitialisé ce contrôle. Lire l’état parent de bind=
+  ou placer le contrôle dans le parent ; p.text(controle) reste valide.
+• p.select accepte aussi une fonction sans argument ou un signal d’options.
+  Il renvoie alors un signal de lecture : utiliser ce résultat dans where.
+  Pendant une attente initiale, le menu est désactivé et les calculs en aval
+  attendent. Une liste vide désactive le menu et donne None en choix simple.
+  Dans where, None signifie IS NULL et non « aucun résultat ». Pour ne rien
+  afficher, transmettre explicitement [] tant qu’aucun choix n’est disponible.
+  Si un choix disparaît, le premier disponible est affiché ; en mode multiple,
+  seuls les choix encore présents sont retenus, selon la convention empty=.
+  Sans bind=, le dernier choix demandé revient s’il redevient valide, sauf
+  si l’utilisateur a fait un autre choix entre-temps. Avec bind=, le choix
+  effectif corrige aussi l’état partagé avant les calculs en aval. Un menu
+  vide ou en attente ne bloque pas les autres contrôles liés à cet état.
+  Au premier montage, les menus déclarés ensemble stabilisent l’état
+  partagé avant le premier rendu des @p.view de ce niveau, même si les
+  vues précèdent les menus dans le script. La révision du graphe reste à 0.
+  Quand un clic monte un menu, la correction du choix et le clic sont
+  publiés dans la même révision. Les contrôles d’une branche qui échoue
+  ne contraignent pas le parent, y compris au premier montage. Si les options
+  dépendent du choix lui-même, prévoir un choix stable : un menu qui exclut
+  sans cesse sa propre valeur affiche une erreur locale au lieu de boucler.
+  La valeur nulle a son propre libellé, distinct des chaînes « None » et
+  « NULL ». Le filtre s’applique à la valeur typée et non au libellé.
+• Par défaut, les panneaux sont montés ensemble et le navigateur change
+  d’onglet sans requête :
+
+    resume, lignes = p.tabs(["Résumé", "Lignes"], default="Résumé")
+    with resume:
+        p.metric("CA", commandes.sum("revenue"))
+    with lignes:
+        p.table(commandes)
+
+  Pour ne monter que le contenu visible, utiliser des fonctions plutôt que
+  des blocs with. Les onglets acceptent aussi un dictionnaire libellé → fonction.
+
+    resume, lignes = p.tabs(["Résumé", "Lignes"], lazy=True)
+
+    @resume
+    def indicateurs():
+        p.metric("CA", commandes.sum("revenue"))
+
+    @lignes
+    def detail():
+        p.table(commandes)
+
+Réserver la même place dans deux sessions
+-----------------------------------------
+    .venv/bin/palier run --inspect examples/reactive/reservations.py
+
+Ouvrir la page dans deux fenêtres indépendantes, par exemple une normale et
+une privée. Les deux proposent initialement la place 1 de l’atelier Python.
+Réserver dans la première, puis dans la seconde : la seconde reçoit un
+conflit. Actualiser et réserver à nouveau dans celle-ci pour obtenir la
+place 2. Le fichier reservations.palier.sqlite3 est créé à côté de l’exemple
+et conserve les réservations entre lancements.
+
+Le navigateur fixe la génération, la révision affichée et l’identifiant
+d’intention au clic. Les arguments viennent de la vue côté serveur, pas
+d’un dictionnaire de valeurs proposé par le navigateur. Les boutons d’une
+même commande sont indisponibles pendant son exécution. Une intention
+obsolète n’est jamais réattribuée à une nouvelle vue. Le registre de la
+session retient les 4 096 dernières intentions acceptées.
+
+Cette protection ne remplace pas une transaction en base : deux sessions
+peuvent chacune avoir une vue valide du même siège. L’exemple impose
+l’unicité de (atelier, place) et de ctx.intent_id en SQLite. Pour une
+écriture externe, conserver la clé d’idempotence et vérifier la version
+métier dans la même transaction. Une déconnexion ne prouve pas l’annulation
+d’une écriture déjà reçue par le service distant.
+
+Lectures et écritures asynchrones
+---------------------------------
+Exemple sans service externe :
+
+    import asyncio
+    import palier as p
+
+    n = p.number("Quantité", 2, min=1)
+
+    @p.query(inputs={"quantite": n}, ttl="30s", stale_while_revalidate="5m")
+    async def devis(quantite: int, ctx: p.Context) -> int:
+        await asyncio.sleep(0.2)  # Simule un aller-retour externe.
+        ctx.cancel_token.raise_if_cancelled()
+        return quantite * 25
+
+    p.metric("Montant", devis, format="EUR")
+    p.text(p.derived(lambda: f"TTC : {devis() * 1.2:.2f} €"))
+
+    @p.command(invalidates=[devis])
+    def relire():
+        """Invalider le devis après un clic."""
+
+    p.button("Actualiser", command=relire)
+
+• @p.query accepte async def pour un pilote asynchrone ou def pour un SDK
+  bloquant. Palier exécute def dans un thread, hors de la boucle partagée.
+  Ne placez pas un appel bloquant dans un async def. L’annulation écarte les
+  retours périmés ; pour interrompre aussi un SDK synchrone, utilisez ses
+  délais et vérifiez ctx.cancel_token entre les lots. Pour temporiser,
+  ctx.cancel_token.wait(secondes) renvoie True dès l’annulation.
+• inputs accepte une correspondance nom → signal ou une fonction synchrone
+  qui lit des signaux et renvoie une correspondance. Ces valeurs sont
+  copiées avant passage à asyncio. Les fonctions async ne lisent pas le
+  graphe de session et ne le modifient pas depuis leur propre thread.
+  Une requête sans entrée ne repart pas à chaque mouvement d’un filtre.
+• Une lecture sans résultat disponible suspend les formules et affiche un
+  indicateur, pas une erreur. devis() et devis.data() sont équivalents dans
+  un calcul. devis.loading, devis.stale et devis.error sont des signaux.
+  p.data(devis) accepte aussi une requête qui renvoie un tableau en mémoire.
+• Les pilotes SQL et les pages distantes ont leur propre boucle par worker.
+  Les fonctions def utilisent un pool distinct (32 threads au maximum,
+  dont 28 au plus pour une même déclaration). Les coroutines applicatives
+  partagent normalement une boucle. Si une nouvelle tâche ne démarre pas
+  sous 30 ms, deux boucles de secours au plus peuvent prendre le relais.
+  Cela ne déplace pas une coroutine déjà démarrée et ne rend pas les
+  appels bloquants sûrs dans async def. Seul le thread de la session
+  publie les résultats. Un changement de paramètres révoque l’ancien ticket,
+  même si le pilote finit par répondre malgré l’annulation. Le dernier
+  lecteur qui se retire déclenche l’annulation de la tâche et du jeton.
+  Utiliser un pilote asynchrone ou asyncio.to_thread pour une opération
+  bloquante ; annuler une attente ne tue pas un thread Python.
+• @p.stream reçoit les mêmes inputs et décore un générateur async. Chaque
+  yield fournit un instantané complet, pas un fragment à concaténer. Si le
+  consommateur prend du retard, seul le dernier instantané reste en attente.
+  À la reconnexion, les lectures suspendues repartent, pas les commandes.
+• scope="session" par défaut. scope="user" mutualise par identité authentifiée
+  complète (rôles compris) ; un anonyme reste privé. scope="global" est une
+  déclaration explicite de données publiques, avec ctx.user anonyme. Ne pas
+  y capturer de données privées. Déclarer toutes les variations dans inputs.
+  La clé ne dépend ni de la position des widgets au montage ni de l’ordre
+  des arguments nommés. Le partage d’un appel en cours et le cache concernent un même programme
+  dans un même worker, jamais plusieurs processus. Les résultats partagés
+  doivent être copiables. Le cache est borné à 256 entrées et 64 Mio estimés.
+  Si une fonction imbriquée capture un client, un avertissement signale
+  que le partage exige la même instance. Pour des clients recréés mais
+  strictement équivalents, cache_key="catalogue:v1" remplace l’identité de
+  toutes les captures ; la portée, la fonction et les inputs restent dans
+  la clé. Ne pas utiliser cette option pour fusionner des accès différents.
+• Sans durée, pas de réutilisation après résolution. Les durées sont testées
+  à la prochaine demande de cette clé, pas par minuterie. Après ttl, pendant
+  stale_while_revalidate, une ancienne réponse de la même clé peut rester
+  visible, atténuée. refresh() invalide le cache de la requête ; les vues
+  déjà ouvertes dans une autre session ne sont pas repoussées en direct.
+• p.button(..., command=..., args=lambda: (valeur(),)) capture les arguments
+  de la version affichée. Tant qu’un argument est en attente ou périmé, le
+  bouton reste visible et désactivé. Une commande synchrone peut écrire des p.state :
+  en cas d’exception avant publication, les écritures du lot sont abandonnées.
+  Les bornes des nombres s’appliquent aussi à set(). Pour réinitialiser
+  un menu multiple, p.Selection() reprend la convention empty= du contrôle.
+  Si l’échec survient après un démontage irréversible, la session affiche
+  une erreur au lieu de continuer sur un écran incohérent. Une commande
+  async reçoit ses arguments et éventuellement ctx ; sa valeur de retour
+  devient commande.result. pending et error sont aussi des signaux.
+  Une commande peut lire une requête prête par devis(). Une commande
+  async lit la version disponible au clic, même après un await. Si cette
+  donnée est indispensable, préférez args=(devis,) : ce lien désactive
+  le bouton tant que la valeur manque ou reste périmée.
+  invalidates=[...] ne s’applique qu’après un succès (requêtes ou sources SQL).
+  Changer de page ne coupe pas une commande acceptée : si sa vue n’existe
+  plus, une notification annonce son succès ou son échec. La fermeture
+  définitive de la session peut l’interrompre. Le graphe ne peut pas annuler
+  des effets externes : l’application reste responsable de leur atomicité.
+
+Essayer les ventes
+------------------
+Dans l'environnement du dépôt, installer l'option data (Polars), puis lancer :
+
+    uv pip install --python .venv/bin/python -e ".[data]"
+    .venv/bin/palier run --inspect examples/reactive/sales.py
+
+Sélectionner « South » : 4 commandes, 3 250 € et 3 barres par produit. La table
+utilise les mêmes lignes, avec pagination, tri et export du serveur Rust.
+
+Essayer le tableau de facturation
+-------------------------
+Après installation de l’option data et compilation du serveur du dépôt :
+
+    .venv/bin/palier run --inspect examples/reactive/billing_dashboard.py
+
+Au premier lancement, sample_invoices.py génère localement sample_invoices.parquet à
+côté du script. Le fichier, ignoré par Git, ne contient que des factures
+fictives. Chaque client a une facture. Les retours comptent des unités,
+pas des clients. Aucun compte ni service externe n’est nécessaire.
+
+1. Choisir « June to September 2026 », tous segments. Les 500 000 factures
+   représentent 122 289 947 € et 2 813 580 unités, dont 6 495 retournées.
+2. Cliquer sur North. Les barres conservent le contexte de comparaison ; les
+   indicateurs, la courbe et le tableau ne portent que sur North :
+   30 903 078 €, 126 364 clients, 710 909 unités et 1 403 retours.
+   Cliquer à nouveau sur la barre ou choisir « Tout afficher » pour effacer
+   le filtre. Le sélecteur sous le graphique fonctionne aussi au clavier.
+3. Sélectionner Island puis août. Island n’a pas de facture en août.
+   Le filtre reste visible, le tableau et l’export ne contiennent aucune
+   ligne de données. Le total national ne revient pas sans action explicite.
+4. En septembre, sur North, rechercher P000 et trier customer_id par ordre
+   décroissant. Les exports CSV et XLSX contiennent les mêmes 254 clients,
+   y compris les résultats au-delà de la première page de 200 lignes.
+
+Relier les vues
+---------------
+Avec les colonnes du fichier de démonstration :
+
+    import palier as p
+    invoices = p.data("sample_invoices.parquet")
+    mois = p.select("Période", invoices.distinct("month"))
+    segments = p.select("segment", invoices.distinct("segment"), multiple=True)
+    base = invoices.where(month=mois, segment=segments)
+    regions = p.bar(base, x="region", y="revenue", select="region")
+    vue = base.where(region=regions.selection)
+    p.metric("CA", vue.sum("revenue"), format="EUR")
+    p.metric("Clients", vue.count())
+    p.line(vue, x="invoice_date", y="revenue")
+    clients = p.table(vue, row_key="customer_id")
+    p.download("Exporter", data=clients.filtered, format="xlsx")
+
+• p.data accepte un CSV ou un Parquet relatif au script, un alias local
+  de [sources] dans palier.toml, un DataFrame Pandas/Polars, une LazyFrame
+  Polars ou une table Arrow. distinct renvoie une liste pour une source locale
+  fixe, un signal pour un plan réactif ou un entrepôt SQL.
+• where accepte des valeurs et des signaux. p.ALL ou une sélection vide
+  laisse passer toutes les lignes ; multiple=True, empty="none" permet
+  d’inverser cette convention. Une liste, un ensemble ou un tuple Python
+  vide ne donne jamais accès à des lignes. p.NULL vise les valeurs nulles.
+  Les filtres interactifs ne remplacent pas les permissions de la source.
+• Sur un Dataset, p.bar, p.line et p.area regroupent par x, par défaut
+  avec la somme de y. Avec select=x, .data donne les valeurs agrégées,
+  .selection la clé et .filtered les lignes sources correspondantes.
+  Pour p.scatter, select nomme un identifiant unique. Pour p.heatmap,
+  select=(x, y) désigne les deux axes ; pour p.histogram, select=x
+  retient les lignes d’une classe, maximum inclus dans la dernière.
+  p.waterfall et p.bullet conservent l’ordre des lignes (select=x unique).
+  Voir CHARTS.md pour les formats et les exports.
+  p.bar(d, x="Région", agg="count") compte les lignes, y compris les
+  catégories nulles. y="Région" est équivalent ; une autre colonne y ne
+  compte que ses valeurs non nulles. order="value" place les nulls en fin.
+  Les lignes sélectionnées dans un tableau sont retrouvées par row_key
+  (entier ou chaîne, unique, sans valeur nulle), pas par position visuelle.
+  Les clés de lignes disparues sont retirées. Dans une formule, lire
+  clients.selection().keys pour obtenir les identifiants sélectionnés.
+• clients.filtered est un curseur destiné à p.download, pas un DataFrame.
+  Le navigateur résout la référence du tableau, la recherche et le tri au
+  clic. Rust exporte toutes les lignes correspondantes, pas seulement les
+  lignes surlignées. Recherche et tri ne relancent pas de calcul Python.
+
+Plans locaux et limites
+-----------------------
+where, select, sort, limit et group_by("Région").agg(Lignes="sum") composent
+un plan Polars. Pour un autre traitement, lire vue.to_polars(), to_arrow()
+ou to_pandas() dans une formule et renvoyer une nouvelle valeur. Ne pas
+modifier une table partagée en place.
+
+Les appels sum, mean, min, max et count déclarés sur le même objet avant
+sa première évaluation partagent une projection. Chaque valeur conserve
+son propre signal. Pour nommer plusieurs mesures en une fois :
+
+    stats = vue.aggregate(ca=p.sum("CA (€)"), clients=p.count())
+    p.metric("CA", stats["ca"], format="EUR")
+
+Ne pas confondre une projection de quatre indicateurs avec l’ensemble de
+l’interaction : le filtre et le regroupement journalier ont chacun leur plan.
+Sur le cockpit, la période est conservée en mémoire ; un clic régional ne
+relit pas le Parquet. Lorsqu’un filtre direct conserve colonnes et ordre,
+Rust peut réutiliser la table déjà présentée à cette session. Python envoie
+alors les indices des lignes retenues. Rust conserve la base et la sélection
+tant que cette vue est active ; retirer le filtre réutilise la base. Une
+projection ou un tri intermédiaire, une nouvelle période ou l’absence de
+base publiée implique un envoi Arrow normal, limité à la vue demandée.
+
+Parquet : partage des lignes entre sessions
+-------------------------------------------
+Deux sessions du même programme, dans le même worker, peuvent utiliser
+les mêmes buffers Polars. Il suffit de déclarer le fichier normalement :
+
+    ventes = p.data("ventes.parquet")
+    vue = ventes.where(region=region).select("id", "montant")
+    p.table(vue, row_key="id")
+
+À région identique, la seconde session rejoint la lecture en cours ou
+reprend les lignes déjà disponibles. Chaque session a son propre objet
+DataFrame, ses contrôles et ses sélections. Changer de région ne change
+pas l’autre écran. Un alias de [sources] et son chemin direct désignent
+la même source. Le registre ne conserve aucune copie après la libération
+du dernier Dataset qui détient le résultat.
+
+Le partage porte sur les lignes matérialisées depuis un fichier Parquet
+local, avec les mêmes étapes where, select, sort et limit et les mêmes
+valeurs typées. Les calculs sur des frames déjà chargées, les expressions
+Polars personnalisées, les agrégations et les listes distinctes ne sont
+pas mis en commun par ce mécanisme. Les agrégations seules restent
+paresseuses. Le transfert Arrow à Rust reste propre à chaque session.
+Deux processus distincts, notamment en mode --isolate-sessions, ne
+partagent pas ces buffers Python.
+
+Pour mettre à jour le fichier, écrire la nouvelle version à côté puis
+la renommer sur l’ancienne. Palier vérifie le chemin résolu, l’identité
+du fichier, sa taille et ses horodatages avant de réutiliser les lignes.
+Un changement détecté en cours de lecture invalide cette lecture. Un
+rechargement du programme repart avec un registre vide.
+
+Requêtes SQL : filtrer et agréger avant le transfert
+---------------------------------------------------
+Installer uniquement les pilotes voulus : palier[duckdb], palier[postgres]
+ou palier[bigquery]. Exemple de sources nommées dans palier.toml :
+
+
+    [warehouses.ventes]
+    driver = "duckdb"
+    database = "demo.duckdb"
+    table = "ventes"
+    max_rows = 5000
+    scope = "user"
+    ttl = "5m"
+    swr = "30s"
+
+    [warehouses.commandes]
+    driver = "postgres"
+    dsn_env = "APP_POSTGRES_DSN"
+    table = "public.commandes"
+    user_column = "responsable"
+    role_column = "equipe"
+
+    [warehouses.factures]
+    driver = "bigquery"
+    table = "mon-projet.finance.factures"
+    project = "mon-projet"
+    location = "EU"
+    maximum_bytes_billed = 1000000000
+
+Les connexions ne s’ouvrent qu’à la demande. Les fichiers DuckDB configurés
+sont relatifs au dossier du projet. PostgreSQL lit le DSN dans l’environnement.
+BigQuery utilise les identifiants par défaut du SDK. La limite de facturation
+s’applique à chaque requête, pas à l’ensemble des interactions.
+
+    import palier as p
+
+    ventes = p.data("ventes")
+    regions = p.bar(ventes, x="region", y="montant", select="region")
+    vue = ventes.where(region=regions.selection)
+    stats = vue.aggregate(total=p.sum("montant"), lignes=p.count())
+    p.metric("Total", stats["total"], format="EUR")
+    p.metric("Lignes", stats["lignes"])
+    details = p.table(vue.sort("id").limit(500), row_key="id")
+    p.download("Exporter ces 500 lignes au plus", data=details.filtered)
+
+Autre écriture : p.data(p.sql.duckdb("ventes", database="demo.duckdb")).
+Les options de cache sont également acceptées par les constructeurs SQL
+et p.data("ventes", scope="user", ttl="5m", swr="30s"). Par défaut :
+scope="session", ttl=0, swr=0. Deux lecteurs d’une même requête en cours
+partagent son exécution dans le périmètre choisi. Sans durée, une lecture
+ultérieure ne réutilise pas la réponse. swr est l’abréviation SQL de
+stale_while_revalidate. refresh() invalide les projections de la source
+dans ce périmètre. Réserver scope="global" aux résultats publics.
+
+Les trois constructeurs acceptent policy=lambda user: {"equipe": user.roles}
+pour ajouter une restriction à la source. user_column et role_column de la
+configuration s’appliquent ensemble. Avec une politique, une identité absente
+ou une liste de rôles autorisés vide ne donne aucune ligne. Une politique
+ramène un cache global au périmètre utilisateur. Sans politique,
+les droits sont ceux de la connexion. Les applications en production doivent
+aussi configurer les droits du compte SQL et les contrôles côté entrepôt.
+
+Les paramètres sont liés par le pilote. where, select, distinct, group_by, sort et
+limit produisent des sous-requêtes SQL. Chaque vue demande sa projection :
+un regroupement pour les barres, une requête pour les mesures d’un même
+objet, une autre pour le détail. Ce n’est pas une garantie du nombre de
+lectures physiques ni du volume facturé. Un clic sur une barre ne rapatrie
+pas la relation de départ. Le mécanisme share_rows reste strictement local.
+
+Si le pilote signale une colonne de mesure inconnue, Palier isole l’erreur
+et peut relancer les mesures valides ensemble. Les erreurs de quota ou de
+connexion ne déclenchent pas ces relances. L’inspecteur compte les appels
+au pilote, relances comprises, pas les lectures en cache. Les octets déclarés
+par BigQuery sont comptés une seule fois par travail partagé lors de sa
+livraison, et non une fois par session. Ce n’est pas un relevé de facturation.
+
+max_rows (100 000 par défaut) borne les lignes retournées par projection,
+pas le travail de l’entrepôt. Une ligne témoin supplémentaire détecte un
+dépassement : le rendu est refusé, jamais tronqué silencieusement. Réduire
+la vue ou demander une limite explicite. Le tri, la recherche et l’export
+du tableau ordinaire portent sur la projection transférée à Rust, sans lancer
+d’export illimité de l’entrepôt. Pour alimenter un menu, par exemple
+p.select("Mois", ventes.distinct("mois")), le serveur demande uniquement
+les valeurs distinctes triées à l’entrepôt, avec la même limite de retour.
+
+Une table SQL avec remote=True sert la projection autorisée complète par
+pages, sans limite max_rows. Avec remote="auto", max_local_bytes (16 Mio
+par défaut) arbitre entre une table Arrow locale et un résultat paginé.
+Le CSV et le XLSX suivent le même tri et la même recherche. Le XLSX requiert
+une feuille (1 048 575 lignes de données au maximum) ; sinon utiliser CSV.
+Les résultats distants expirent après result_ttl secondes (300 par défaut).
+Voir docs/fr/REMOTE_TABLES.md avant d’activer ce mode sur une source facturée.
+PostgreSQL partage un pool de 1 à 8 connexions par DSN et boucle de worker.
+Chaque résultat distant avec row_key garde en plus une connexion de lecture
+pour son instantané jusqu’à expiration ou fermeture, hors export en cours.
+
+Filtres, mesures et SQL paramétré
+----------------------------------------
+    import palier as p
+
+    seuil = p.number("Seuil", 10, min=0, url="min")
+    source = p.sql.duckdb(database="ventes.duckdb")
+    ventes = p.sql.query(source, "SELECT * FROM ventes WHERE prix >= ?", params=[seuil])
+    vue = ventes.where(qte=p.between(2, 8), statut=p.ne("annulée"))
+    vue = vue.with_columns(montant=p.col("prix") * p.col("qte"))
+    p.metric("Clients", vue.count_distinct("client_id"))
+    p.metric("Médiane", vue.median("montant"))
+    p.metric("P90", vue.quantile("montant", 0.9))
+
+• Un tuple (2, 8), une liste ou un ensemble signifie IN : 2 ou 8, pas 3.
+  p.between(2, 8) inclut les deux bornes et tous les intermédiaires.
+  Sur une colonne horodatée, une borne date ne s’étend pas à la fin de la
+  journée. Utiliser des dates-heures explicites ou une borne supérieure
+  stricte au début du jour suivant.
+  p.gt, p.gte, p.lt, p.lte et p.ne acceptent des signaux. p.ne(p.NULL)
+  signifie IS NOT NULL. distinct() trie les valeurs, nulles en dernier.
+• with_columns ajoute ou remplace une colonne à sa position d’origine.
+  Toutes les expressions d’un même appel lisent les valeurs d’entrée :
+  d.with_columns(ca=p.col("ca")*2, avant=p.col("ca")) conserve le CA initial
+  dans avant. Enchaîner deux appels pour réutiliser le nouveau CA.
+  Si la projection n’est pas encore connue, Palier demande les noms sans
+  transférer les lignes (préparation PostgreSQL, schéma DuckDB, simulation
+  BigQuery). Avec select ou group_by(...).summarize, les noms sont déjà connus.
+  Les opérateurs sont +, -, * et /. Une division par zéro donne une valeur nulle.
+  En local, les opérandes entiers de 8, 16 ou 32 bits et les décomptes sont
+  élargis en Int64. Quand Palier lit les métadonnées de la source, il traite
+  aussi ces opérandes en BIGINT sur DuckDB et PostgreSQL. Sans information
+  de type (par exemple après une projection explicite), les types du moteur
+  s’appliquent. Au-delà des limites du type, convertir à la source.
+• count_distinct ignore les valeurs nulles ; quantile prend une fraction de 0 à 1 et
+  interpole linéairement. Le compilateur BigQuery produit PERCENTILE_CONT
+  et non une estimation. Une médiane peut donc être coûteuse.
+• p.sql.query attend un seul SELECT ou WITH de confiance. Les commentaires,
+  un point-virgule final et ceux dans les chaînes de texte sont acceptés.
+  Passez les valeurs dans params : ? pour DuckDB, $1, $2… pour PostgreSQL,
+  @p1, @p2… pour BigQuery. La politique de la source porte sur les colonnes
+  du résultat SQL : exposez les colonnes nécessaires et imposez aussi les
+  autorisations dans la base. N’interpolez jamais un paramètre utilisateur.
+
+Saisie, liens et extensions
+----------------------------------
+    import palier as p
+    from datetime import date
+
+    jour = p.date("Jour", date(2026, 1, 1), url="jour")
+    periode = p.date("Période", (date(2026, 1, 1), date(2026, 1, 31)), url="dates")
+    # Avec une colonne de dates : ventes.where(jour=p.between(periode))
+
+    @p.command
+    def enregistrer(champs):
+        return champs["note"]
+
+    with p.form("Enregistrer", on_submit=enregistrer):
+        p.textarea("Commentaire", key="note", max_chars=500)
+    p.text(enregistrer.result)
+    fichier = p.upload("Justificatif", max_bytes=2 * 1024**2)
+    p.callout("Ne transmettez pas de secret dans l’adresse.", tone="warning")
+
+• p.date retourne une date ou, avec une paire de dates ou range=True,
+  un couple ordonné. Les paramètres url= des contrôles et de p.state
+  servent à partager des valeurs non sensibles. Les dates suivent le
+  format ISO et les choix multiples répètent le paramètre. Les boutons
+  précédent et suivant du navigateur repassent par la validation.
+• p.form garde les modifications locales jusqu’au clic. Indiquez une clé
+  ou une étiquette distincte pour chaque champ simple. Le serveur valide
+  le groupe puis appelle la commande avec un dictionnaire typé. Ni
+  imbrication, ni options réactives, ni fichier ou url= dans un formulaire.
+  p.upload renvoie un signal contenant None puis un UploadedFile avec
+  name, type, size et read() (octets). Validez le format avant de le lire.
+• Après rechargement du code ou reprise du worker, Palier restaure les
+  contrôles compatibles (y compris dans une @p.view), l’onglet actif
+  et les p.state modifiés de type simple. Sans key=, le chemin de vue,
+  le type, le libellé et le rang entre homonymes identifient un champ.
+  Un état au niveau du script utilise son nom de variable ; préférez
+  p.state(valeur, key="...") dans un helper. Donnez des clés stables
+  aux champs répétés. Les champs incompatibles ou trop gros reprennent
+  leur défaut avec un avertissement. La sauvegarde en mémoire est bornée
+  à 64 Kio par session. Les commandes, fichiers, événements de table
+  et formulaires non soumis ne sont pas rejoués. Les dépendances installées
+  dans un environnement virtuel du projet ne sont pas déchargées, même
+  quand son dossier ne s’appelle pas .venv.
+• p.bar, p.line, p.area et p.scatter acceptent color="serie". Pour des
+  bulles, ajoutez size="volume" à p.scatter. p.metric accepte par exemple
+  sparkline=[3, 5, 4], chart_type="area". Utilisez p.page(theme=p.Theme(...))
+  pour une charte Python. p.plotly(fig) requiert l’option palier[plotly].
+  La hauteur de la figure prévaut sur le paramètre de repli height=.
+• p.component("carte.mjs", props=signal) renvoie un signal des événements.
+  Le fichier local exporte mount(node, props, send) et peut retourner
+  {update(props) {...}, destroy() {...}}. Utilisez send(valeurJSON) pour
+  transmettre un événement. Ce module partage les droits de la page.
+
+Vérifier le parcours
+--------------------
+Avec le binaire Rust compilé en release et les dépendances de développement :
+
+    python -m pytest -q tests/test_reactive*.py tests/test_server_e2e.py -k reactive
+
+Pour inclure les pilotes optionnels dans les tests depuis le dépôt :
+
+    uv pip install --python .venv/bin/python -e ".[dev,duckdb,postgres,bigquery,plotly]"
+    .venv/bin/python -m pytest -q -rs tests/test_reactive_sql.py tests/test_postgres_result.py tests/test_warehouse_results.py
+
+Le test DuckDB crée une vue synthétique de 50 millions de lignes à partir
+de range(), sans enregistrer ces lignes sur disque. Avec max_rows=5, les
+barres reçoivent trois groupes, les quatre mesures partagent une projection
+et le clic ne relance que cette projection. C’est un test de transfert et de
+planification, pas une mesure de latence sur un entrepôt distant. La suite
+test_postgres_result démarre un PostgreSQL local temporaire avec pgserver
+ou les binaires indiqués par PALIER_TEST_PG_BIN. Elle est obligatoire sur
+la CI Linux. Les tests BigQuery simulent le service sans identifiant cloud.
+
+Avec Playwright, Chromium et WebKit installés :
+
+    python -m tools.native.browser --cases reactive remount exploration billing reservations offline --repeats 5 --report /tmp/palier.json
+
+Le parcours billing relit le Parquet avec PyArrow et vérifie les quatre
+indicateurs, la série journalière, deux sessions, l’export vide, les exports
+triés et chaque cellule du XLSX de 500 000 lignes. Le chronomètre part du
+clic et s’arrête après deux images consécutives avec les quatre valeurs, le
+bon nombre de lignes et la première cellule effectivement chargée. Les
+mesures portent sur une session locale déjà montée, inspecteur activé ;
+elles ne sont pas un objectif garanti sur une autre machine ou un réseau.
+
+Tester le noyau sans serveur
+----------------------------
+Les exemples suivants utilisent directement le même graphe que le worker :
+
+    python -m doctest docs/fr/REACTIVITY.txt
+
+Une publication par résultat modifié
+-------------------------------------
+>>> import palier as p
+>>> from palier.reactive import Deferred, Runtime, watch
+>>> session = Runtime()
+>>> montants = []
+>>> with session.mount() as page:
+...     quantite = p.state(2)
+...     prix_centimes = p.state(500)
+...     @p.derived
+...     def montant():
+...         return quantite() * prix_centimes()
+...     watch(montant, montants.append)
+>>> with session.batch():
+...     quantite.set(3)
+...     prix_centimes.set(600)
+>>> montants
+[1000, 1800]
+>>> session.inspect()["last"]["evaluated"] == [montant.id]
+True
+
+• x est une référence. x() lit et enregistre une dépendance directe dans
+  un calcul. x.peek() lit le dernier instantané validé hors calcul. Un test
+  « if x » sur une référence est une erreur : écrire « if x() ».
+• Une fonction dérivée est synchrone et sans effet de bord. Le moteur suit
+  les lectures réellement effectuées, y compris dans les fonctions appelées.
+  Il ne tente pas de déduire les mutations Python ni les changements de fichiers.
+  Publier une nouvelle valeur avec set ; ne pas modifier un objet publié en place.
+• Un batch est synchrone. Les écritures ne deviennent visibles qu'à la sortie
+  du batch externe. Une exception dans le bloc abandonne ses écritures. Une
+  erreur de calcul ou de publication après validation n'annule pas les entrées.
+• L'invalidation parcourt les dépendants. Seuls les résultats demandés sont
+  recalculés, après validation des versions de leurs entrées. À résultat égal,
+  les lecteurs en aval peuvent être conservés. Comparaison exacte par type
+  pour None, bool, int, float (bits), str et bytes. Les autres objets sont
+  traités comme modifiés, sans appeler leur égalité ni parcourir les données.
+• watch lie une feuille au périmètre en cours. Les calculs observés se
+  stabilisent avant livraison des changements dans l'ordre des abonnements.
+  Un observateur ne peut pas écrire dans le graphe pendant cette livraison.
+
+Réponses asynchrones simulées
+------------------------------
+>>> livraisons = []
+>>> with session.mount(parent=page) as detail:
+...     remise = Deferred[int]()
+...     @p.derived
+...     def net():
+...         return montant() - remise()
+...     watch(net, livraisons.append)
+>>> janvier = remise.start()
+>>> fevrier = remise.start()
+>>> livraisons
+[]
+>>> fevrier.resolve(50)
+True
+>>> janvier.resolve(120)
+False
+>>> livraisons
+[1750]
+>>> mars = remise.start()
+>>> detail.dispose()
+>>> mars.resolve(100)
+False
+>>> session.inspect()["subscriptions"]
+1
+>>> session.close()
+>>> session.inspect()["nodes"]
+[]
+
+• Deferred est un point d'entrée pour un futur adaptateur, pas un pilote SQL.
+  start(cancel=...) remplace la demande précédente. Son ticket n'accepte qu'une
+  réponse (resolve ou reject), sur le thread de la session. Le remplacement
+  et le démontage révoquent le ticket avant de prévenir le pilote.
+• Une lecture en attente suspend la formule : aucun résultat partiel n'est
+  envoyé. Les dépendances déjà lues la réveillent. Une erreur de la source
+  reste une erreur applicative, pas une attente.
+• Le bloc mount délimite la déclaration, pas la durée de vie. Un montage
+  échoué libère ses ressources. Sinon dispose démonte la branche et close
+  toute la session. Déclarer un état partagé dans l'ancêtre commun. Les
+  abonnements du sous-arbre sont retirés avant les callbacks de nettoyage.
+
+Exporter l’écran monté
+----------------------
+    palier export html examples/reactive/exploration.py --strict \
+        --param region=South --param product=Stool --param tab=Commandes -o commandes.html
+
+L’export lance
+une nouvelle session anonyme ; il ne copie pas une session de navigateur.
+Chaque --param vise le key= d’un contrôle, jamais une commande. Mettre les
+parents avant leurs enfants : un changement peut créer le contrôle suivant.
+Répéter le même nom pour un choix multiple. Pour un onglet lazy=True,
+indiquer le libellé ; seul le panneau monté figure dans le fichier.
+
+Le montage et les changements de filtre peuvent exécuter des lectures SQL.
+Le délai d’attente cumulé des requêtes est réglable avec --timeout (15 s
+par défaut). Un flux fournit son premier instantané. Une erreur ou une
+attente non résolue interrompt l’export. --strict refuse la troncature des
+tables à --max-table-rows (5 000 par défaut). Le HTML inclut les données
+exportées : vérifier leur périmètre avant diffusion. Tri et recherche sont
+locaux ; ni les boutons de commande ni les téléchargements serveur ne
+s’exécutent hors ligne. Les figures Plotly incluent leur moteur JavaScript
+dans le document. Le mode --strict refuse aussi les avertissements de
+réduction des courbes au-delà de 4 000 positions.
+
+Diagnostic
+----------
+Lancer palier run --inspect examples/reactive/exploration.py. Dans
+l’inspecteur, choisir une sortie puis cliquer sur un nœud pour isoler ses
+sources. Les pointillés indiquent les conditions d’affichage ou les
+contraintes d’un menu sur son état. Si les options lisent cet état,
+la flèche de retour reste visible sans modifier l’ordre des calculs. Les temps
+de calcul et d’attente sont distincts. Le graphe suit les changements de
+branche ; au-delà de 240 nœuds, restreindre le dessin à une sortie. La
+liste et le fichier JSON restent disponibles.
+
+session.inspect() produit un instantané JSON sans valeurs, libellés, code
+ni messages d'erreur. Le graphe reflète les dernières lectures par nœud.
+« last » distingue invalidation, évaluation, changement de valeur, calcul
+évité (skipped) et publication. last_ns inclut les lectures imbriquées.
+La révision est celle des entrées du graphe, pas une révision d'écran.
+
+graph_shallow_bytes estime les structures du graphe, sans les données ni
+la mémoire du processus. discarded_results compte les réponses écartées
+tant que leur source existe. Avec --inspect, work cumule les
+compteurs ; last_work isole la dernière publication :
+
+• plans compte les collect soumis à Polars et les plans SQL. scans compte
+  les plans locaux sur les fichiers
+  ouverts par p.data (pas les lectures physiques du disque). aggregates
+  et aggregate_plans distinguent mesures calculées et projections soumises.
+• parquet_hits compte les réutilisations de lignes déjà en mémoire et
+  parquet_joins les lectures rejointes en cours. Seule la session qui
+  soumet le plan Polars comptabilise le scan. Ces compteurs ne mesurent
+  ni la mémoire résidente totale ni le volume Arrow transmis au serveur.
+• async_starts, query_hits, query_joins et query_cancels distinguent
+  démarrages, résultats du cache, participations à un appel en cours et
+  abandons de lecture. sql_queries compte les exécutions SQL lancées ;
+  bytes_processed et bytes_billed reprennent les compteurs des chargements
+  BigQuery reçus. Le bilan de session execution.bigquery inclut aussi les
+  jobs distincts des recherches et tris, les réutilisations et les slot-heures.
+  Il signale les mesures absentes et ne remplace pas un relevé de facturation.
+• worker_bytes mesure les trames de vue Python → Rust, en-têtes inclus,
+  hors contrôle. table_bytes compte les données Arrow et slice_bytes les
+  positions des lignes. table_slices inclut aussi le retour à la base.
+• Le serveur complète browser_bytes avec les octets JSON des changements
+  de vue publiés, hors contrôle et requêtes HTTP. Le test navigateur mesure
+  séparément les messages WebSocket reçus (websocket_bytes, contrôle inclus)
+  et le contenu décodé des pages HTTP (page_bytes).
+• resident_table_bytes estime les tables Rust accessibles ou retenues
+  par la session. Cette estimation n’est ni la mémoire privée du processus
+  ni le coût marginal d’une nouvelle session partageant les mêmes tables.

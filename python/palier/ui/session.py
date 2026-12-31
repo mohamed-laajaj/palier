@@ -1,0 +1,447 @@
+"""Compile once per source revision. Mount once on each runner's own thread."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Event, get_ident
+from time import monotonic
+from types import CodeType
+from typing import Any
+
+from ..config import Project, load_project
+from ..reactive import State
+from ..user import UserContext
+from .jobs import Broker, WorkerLoop
+from .screen import Props, Screen, error_props
+
+Changes = dict[State[Any], Any] | Callable[[], None]
+
+
+@dataclass(frozen=True)
+class Program:
+    path: Path
+    project: Project
+    code: CodeType | None
+    error: Props | None = None
+    broker: Broker = field(default_factory=Broker, compare=False, repr=False)
+
+    @classmethod
+    def load(cls, path: Path, project: Project | None = None, *, worker: WorkerLoop | None = None) -> Program:
+        project = project or load_project(path)
+        try:
+            code = compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
+        except (OSError, UnicodeError, SyntaxError) as exc:
+            return cls(path, project, None, error_props(exc), Broker(worker))
+        return cls(path, project, code, broker=Broker(worker))
+
+
+class ReactiveSession:
+    def __init__(
+        self,
+        program: Program,
+        emit: Callable[[Props], int | None],
+        *,
+        user: UserContext | None = None,
+        on_watch_file: Callable[[Path], None] | None = None,
+        inspect: bool = False,
+        wake: Callable[[], None] | None = None,
+        exporting: bool = False,
+        restore: Props | None = None,
+        query: Props | None = None,
+    ) -> None:
+        self.program = program
+        self.user = user or UserContext()
+        self._wake = wake or (lambda: None)
+        self._headless = wake is None
+        self._watch = on_watch_file or (lambda _: None)
+        self._emit = emit
+        self._inspect = inspect
+        self._exporting = exporting
+        self._previous_work: dict[str, int] = {}
+        self._last_work: dict[str, int] = {}
+        self._mounted = False
+        self._cancel = Event()
+        self.last_cancelled = False
+        self.screen: Screen | None = None
+        self._restore = restore if isinstance(restore, dict) else {}
+        self._query = query or {}
+        self._sent_query: Props = {}
+        self._retired: set[str] = set()
+        self._intents: dict[str, None] = {}
+        self._archives: list[str] = []
+
+    def _new_screen(self) -> Screen:
+        screen = Screen(
+            self.program.project,
+            self._inspect,
+            self._watch,
+            user=self.user,
+            broker=self.program.broker,
+            wake=self._wake,
+            exporting=self._exporting,
+        )
+        screen.chat_emit = self._emit
+        return screen
+
+    def _mount(self) -> Screen:
+        program = self.program
+        screen = self._new_screen()
+        screen.urls.initial = self._query.copy()
+        screen.recovery.pending = self._restore.copy()
+        try:
+            with screen.mount():
+                if program.code is None:
+                    screen.element("error", program.error or {})
+                else:
+                    namespace = {"__name__": "__main__", "__file__": str(program.path)}
+                    exec(program.code, namespace)  # noqa: S102 - the local app is the entry point
+                    screen.recovery.names(namespace)
+            if program.code is not None:
+                self._restore = {}
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - report user errors to this session
+            # Drop partial output, controls and subscriptions together. A bad
+            # script must not kill the worker or prevent a later source reload.
+            screen.close()
+            screen = self._new_screen()
+            screen.element("error", error_props(exc))
+        return screen
+
+    def begin_run(self) -> None:
+        """Reset before announcing busy, never after a client can cancel it."""
+        self._cancel.clear()
+
+    def run(self) -> None:
+        if self.screen is None:
+            self.screen = self._mount()
+            self._previous_work.clear()
+        elif self.screen.jobs.paused:
+            self.screen.jobs.resume()
+        elif self.ready:
+            if self.pump_chat():
+                self.mount_blocks()
+            if self.screen.jobs.ready:
+                self._drain_jobs(self.screen)
+        self._flush()
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.screen and (self.screen.jobs.ready or
+                                     (self.screen.chat and self.screen.chat.ready.is_set())))
+
+    def pump_chat(self) -> bool:
+        """Publish the ordered conversation tail without entering a view pass."""
+        hub = self.screen.chat if self.screen else None
+        return bool(hub and hub.ready.is_set() and hub.pump())
+
+    def mount_blocks(self) -> None:
+        if self.screen and self.screen.chat:
+            self.screen.chat.commit()
+            self._flush()
+
+    @property
+    def pending(self) -> bool:
+        return bool(self.screen and self.screen.jobs.readers)
+
+    @property
+    def paused(self) -> bool:
+        return bool(self.screen and self.screen.jobs.paused)
+
+    def replayable(self, values: Props) -> bool:
+        if not values or self.screen is None:
+            return False
+        controls = self.screen.controls
+        return all(
+            key == "__palier_popstate__"
+            or (key in controls and controls[key].replayable and not self.screen.is_suspended(key))
+            for key in values
+        )
+
+    def drain(self) -> None:
+        if self.screen:
+            self._drain_jobs(self.screen)
+            self._flush()
+
+    @staticmethod
+    def _drain_jobs(screen: Screen) -> None:
+        try:
+            screen.jobs.drain()
+        except Exception:
+            if not screen.runtime.failure:
+                if screen.chat:
+                    screen.chat.journal.settle(aborted_batch=True)
+                raise
+            # A fatal failure is handled by _flush, including pending cards
+            # and other commands that were not in this particular batch.
+
+    def resume(self, query: Props | None) -> None:
+        screen = self.screen
+        if screen is None or query is None:
+            self.run()
+            return
+        with screen.runtime.batch():
+            # A matching URL must not recreate selections and rerun a
+            # chargeable SQL query solely because the tab reconnected.
+            if any(query.get(k, []) != self._sent_query.get(k, []) for k in screen.urls.fields):
+                for state, value in screen.urls.decode(query, reset=True).items():
+                    state.set(value)
+            for ident, refresh in tuple(screen.renew.items()):
+                handle = screen.results.get(screen._tables.get(ident, ""))
+                if handle is not None and handle.expired:
+                    refresh()
+            if screen.jobs.paused:
+                screen.jobs.resume()
+        # A provisional snapshot deliberately omits the previous URL. Publish
+        # canonical values even when the link needed no changes.
+        self._flush(sync_url=True)
+
+    def pause(self) -> None:
+        if self.screen and self.pending:
+            self.screen.jobs.pause()
+            self.last_cancelled = True
+
+    def settle(self, timeout: float = 5) -> None:
+        """Pump a headless session without a server; finite queries and streams only."""
+        end = monotonic() + timeout
+        while self.screen:
+            chat = self.screen.chat
+            if chat and (chat.ready.is_set() or chat.jobs.active):
+                chat.ready.wait(max(0, end - monotonic()))
+            elif not self.screen.jobs.wait(end - monotonic()):
+                break
+            if monotonic() > end:
+                raise TimeoutError("Asynchronous work is still pending.")
+            self.run()
+
+    def prepare(self, values: Props, *, intent: str | None = None) -> Changes:
+        """Validate the entire browser event before opening a view transaction."""
+        if not values or self.screen is None:
+            raise ValueError("Empty event or missing screen.")
+        changes: dict[State[Any], Any] = {}
+        if len(values) == 1:
+            key, raw = next(iter(values.items()))
+            if (self.screen.chat and (chat := self.screen.chat.chats.get(key)) is not None
+                    and chat.view is not None):
+                if self.screen.is_suspended(key):
+                    raise ValueError("Unknown or disabled input.")
+                if not intent or intent in self._intents:
+                    raise ValueError("Malformed or duplicate chat intent.")
+                start = chat.prepare(raw, intent)
+                self._intents[intent] = None
+                if len(self._intents) > 4096:
+                    del self._intents[next(iter(self._intents))]
+                return start
+            if key in self.screen.submits:
+                if self.screen.is_suspended(key):
+                    raise ValueError("Unknown or disabled input.")
+                if not intent or intent in self._intents or not isinstance(raw, dict):
+                    raise ValueError("Malformed or duplicate submission.")
+                screen = self.screen
+                group, command = screen.submits[key]
+                fields = screen.forms[group]
+                if command.pending.peek() or not raw.keys() <= fields.keys():
+                    raise ValueError("Form unavailable.")
+                typed = {}
+                for ident, field_name in fields.items():
+                    ctrl = screen.controls[ident]
+                    if ctrl.disabled and ident in raw:
+                        raise ValueError("Disabled form field.")
+                    v = ctrl.decode(raw[ident]) if ident in raw else ctrl.state.peek()
+                    for check in screen.active_bindings(ctrl.state):
+                        check(v)
+                    if ctrl.state in changes and changes[ctrl.state] != v:
+                        raise ValueError("Conflicting fields.")
+                    changes[ctrl.state] = typed[field_name] = v
+
+                def submit() -> None:
+                    with screen.runtime.batch():
+                        for state, value in changes.items():
+                            state.set(value)
+                    command._dispatch((typed,), intent)
+
+                self._intents[intent] = None
+                if len(self._intents) > 4096:
+                    del self._intents[next(iter(self._intents))]
+                return submit
+            if key in self.screen.commands:
+                if self.screen.is_suspended(key):
+                    raise ValueError("Unknown or disabled input.")
+                if raw is not True or not intent or intent in self._intents:
+                    raise ValueError("Malformed or duplicate command.")
+                dispatch = self.screen.commands[key](intent)
+                self._intents[intent] = None
+                if len(self._intents) > 4096:
+                    del self._intents[next(iter(self._intents))]
+                return dispatch
+        navigation = {}
+        if "__palier_popstate__" in values:
+            raw = values["__palier_popstate__"]
+            if not isinstance(raw, dict) or not self.replayable(values):
+                raise ValueError("Invalid history event.")
+            navigation = self.screen.urls.decode(raw, reset=True)
+        for key, raw in values.items():
+            if key == "__palier_popstate__":
+                continue
+            control = self.screen.controls.get(key)
+            if (
+                control is None
+                or control.disabled
+                or self.screen.is_suspended(key)
+                or any(key in fields for fields in self.screen.forms.values())
+            ):
+                raise ValueError("Unknown or disabled input.")
+            value = control.decode(raw)
+            if control.state in changes:
+                previous = changes[control.state]
+                if type(previous) is not type(value) or previous != value:
+                    raise ValueError("Conflicting inputs for a single state.")
+            changes[control.state] = value
+        # A second control bound to this state can have a narrower domain.
+        for state, value in changes.items():
+            for encode in self.screen.active_bindings(state):
+                encode(value)
+        # A filter edited just after Back may have been coalesced with it.
+        return {**navigation, **changes}
+
+    def update(self, changes: Changes) -> None:
+        if self.screen is None:
+            raise RuntimeError("The session is not mounted.")
+        screen = self.screen
+        try:
+            if callable(changes):
+                changes()
+            else:
+                with screen.runtime.batch():
+                    if screen.jobs.paused:
+                        screen.jobs.resume()
+                    for state, value in {**screen.changed_files(), **changes}.items():
+                        state.set(value)
+        except Exception:
+            if not screen.runtime.failure:
+                raise
+            # A disposed branch cannot display its own command error.
+        self._flush()
+
+    def _flush(self, *, sync_url: bool = False) -> None:
+        screen = self.screen
+        self.last_cancelled = self._cancel.is_set()
+        self._mounted = False
+        self._last_work = {}
+        if screen is None:
+            return
+        if self.last_cancelled:
+            if screen.chat:
+                screen.chat.journal.settle(failed=bool(screen.runtime.failure))
+            return  # resume publishes the dirty leaves without re-executing the app
+        # A file may change before the watcher notices, or even during a
+        # scan. Reconcile the entire graph before emitting the first leaf.
+        if not screen.runtime.failure and (changed := screen.changed_files()):
+            if screen._published:
+                with screen.runtime.batch():
+                    for version, stamp in changed.items():
+                        version.set(stamp)
+                changed = screen.changed_files()
+            if changed:
+                screen.runtime.failure = "Source file changed during read. Reload the application."
+        if screen.chat:
+            screen.chat.journal.settle(failed=bool(screen.runtime.failure))
+        if screen.runtime.failure:
+            # Disposal hooks cannot be reversed. Never serve a partial screen.
+            # Keep the independent transcript readable if an action's outcome
+            # is uncertain. No controls or commands survive on the error page.
+            archives = []
+            if screen.chat:
+                for chat in screen.chat.chats.values():
+                    if chat.view and any(entry.actions for entry in chat.entries):
+                        chat.archived = True
+                        self._archives.append(chat.id)
+                        archives.append({"conversation": chat.id, "title": chat.view.title,
+                                         "read_only": True, "disabled": True})
+            self._retired.update(screen.ids)
+            self._retired.update(screen._removed)
+            reason, work = screen.runtime.failure, screen.runtime.work
+            locale = screen.locale
+            if screen.french:
+                reason = {
+                    "A view could not be committed. Open a new session.":
+                        "Impossible d’afficher la vue. Ouvrez une nouvelle session.",
+                    "Source file changed during read. Reload the application.":
+                        "Le fichier source a changé pendant la lecture. Rechargez l’application.",
+                }.get(reason, reason)
+            screen.close()
+            screen = self.screen = self._new_screen()
+            screen.locale = locale
+            screen.page = {"title": "Palier", "layout": "centered", "locale": locale}
+            screen.runtime.work = work
+            screen.element("error", {"body": reason})
+            for archive in archives:
+                screen.element("chat", archive)
+        for ident in sorted(self._retired - screen.ids):
+            screen.runtime.work.worker_bytes += self._emit({"op": "del", "id": ident}) or 0
+        self._retired.clear()
+        query = screen.urls.params()
+        if query != self._sent_query or (sync_url and screen.urls.fields):
+            self._emit({"op": "query", "params": {**{k: [] for k in self._sent_query}, **query}})
+            self._sent_query = query
+            self._query = query
+        if not self._restore and (screen.recovery.warning or (screen.recovery.pending and not self.pending)):
+            screen.recovery.warning = False
+            if not self.pending:
+                screen.recovery.pending.clear()
+            message = ("Certains champs n’ont pas pu être restaurés. Vérifiez leurs valeurs."
+                       if screen.french else "Some fields could not be restored. Check their values.")
+            self._emit({"op": "toast", "body": message, "icon": "⚠"})
+        for op in screen.changes():
+            screen.runtime.work.worker_bytes += self._emit(op) or 0
+        if self._inspect:
+            accounting = vars(screen.runtime.work).copy()
+            self._mounted = not self._previous_work
+            self._last_work = {k: v - self._previous_work.get(k, 0) for k, v in accounting.items()}
+            self._previous_work = accounting
+
+    def checkpoint(self) -> Props:
+        """Never persist commands, unsubmitted forms, table events or uploads."""
+        if self._restore:  # an intermediate source error must not erase the last good state
+            return self._restore.copy()
+        return self.screen.recovery.save() if self.screen else {}
+
+    def reload(self, program: Program) -> None:
+        if self.screen is not None:
+            self._restore = self.checkpoint()
+            self._retired.update(self.screen.ids)
+            self._retired.update(self.screen._removed)
+            self.close()
+        self.program = program
+        self.run()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        if self._headless and self.screen and get_ident() == self.screen.runtime._thread:
+            self.pause()
+
+    def close(self) -> None:
+        if self.screen is not None:
+            self.screen.close()
+            self.screen = None
+        for ident in self._archives:
+            self._emit({"op": "chat", "params": {"op": "chat_clear", "conversation": ident}})
+        self._archives.clear()
+
+    @property
+    def graph_size(self) -> int:
+        return self.screen.runtime.counts()[2] if self.screen is not None else 0
+
+    def stats(self) -> Props:
+        ran, visited, total = self.screen.runtime.counts() if self.screen else (0, 0, 0)
+        stats: Props = {"ran": ran, "visited": visited, "total": total}
+        if self._inspect and self.screen is not None:
+            stats["execution"] = {
+                **self.screen.runtime.inspect(),
+                "last_work": self._last_work.copy(),
+                "mounted": self._mounted,
+            }
+            usage = self.screen.jobs.bigquery.snapshot()
+            if usage["jobs"]:
+                stats["execution"]["bigquery"] = usage
+        return stats

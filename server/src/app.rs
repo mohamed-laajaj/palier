@@ -1,0 +1,1573 @@
+//! Ties browsers, sessions, global content-addressed caches, and the Python worker pool together.
+
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, BufReader};
+use tokio::process::ChildStdin;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, broadcast, watch};
+
+use crate::frames::{self, FromWorker, ToWorker, UserInfo};
+use crate::ratelimit::KeyedLimiter;
+use crate::session::{Asset, OpenContext, Session};
+use crate::tables::Table;
+
+pub type ShutdownWatch = watch::Receiver<bool>;
+
+/// How long a disconnected user can come back and find their screen intact (default).
+pub const KEEP: Duration = Duration::from_secs(600);
+/// Uploads larger than 256 KiB spool to a `0600` temp file instead of copying over the pipe.
+pub const DISK_UPLOAD_THRESHOLD: usize = 256 * 1024;
+const MAX_SESSION_UPLOAD_BYTES: usize = 200 << 20; // 200 MiB active quota per session
+const MAX_GLOBAL_UPLOAD_BYTES: usize = 512 << 20; // 512 MiB global upload cap across all sessions
+const MAX_RATE_LIMIT_KEYS: usize = 4096;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0x10000;
+#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+const O_NOFOLLOW: i32 = 0x20000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNet {
+    pub addr: IpAddr,
+    pub prefix: u8,
+}
+
+impl IpNet {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if let Some((ip_part, pfx_part)) = trimmed.split_once('/') {
+            let addr: IpAddr = ip_part
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid IP address in CIDR {trimmed:?}"))?;
+            let max_bits = match addr {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            let prefix: u8 = pfx_part
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid prefix length in CIDR {trimmed:?}"))?;
+            if prefix > max_bits {
+                return Err(format!("prefix length {prefix} out of range for {trimmed:?}"));
+            }
+            Ok(Self { addr, prefix })
+        } else {
+            let addr: IpAddr = trimmed
+                .parse()
+                .map_err(|_| format!("invalid trusted proxy IP {trimmed:?}"))?;
+            let prefix = match addr {
+                IpAddr::V4(_) => 32,
+                IpAddr::V6(_) => 128,
+            };
+            Ok(Self { addr, prefix })
+        }
+    }
+
+    pub fn contains(&self, candidate: IpAddr) -> bool {
+        match (self.addr, candidate) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                if self.prefix == 0 {
+                    return true;
+                }
+                let mask = u32::MAX << (32 - self.prefix);
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                if self.prefix == 0 {
+                    return true;
+                }
+                let mask = u128::MAX << (128 - self.prefix);
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthMode {
+    #[default]
+    None,
+    Headers,
+    Jwt,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub local_only: bool,
+    pub max_sessions: usize,
+    pub max_connections: usize,
+    pub session_ttl: Duration,
+    pub export_idle: Duration,
+    pub ws_ping_interval: Duration,
+    pub cancel_on_disconnect: bool,
+    pub run_timeout: Option<Duration>,
+    pub auth_mode: AuthMode,
+    pub jwt_secret: Option<String>,
+    pub jwks: Option<Value>,
+    pub jwt_issuer: Option<String>,
+    pub jwt_audience: Option<String>,
+    pub base_path: String,
+    pub frame_ancestors: Option<String>,
+    pub metrics_token: Option<String>,
+    pub trusted_proxies: Vec<IpNet>,
+    pub proxy_secret: Option<String>,
+    pub rate_limit_rps: f64,
+    pub shutdown_grace: Duration,
+}
+
+impl ServerConfig {
+    pub fn trusts_proxy_headers(&self, peer: Option<IpAddr>) -> bool {
+        if !self.trusted_proxies.is_empty() {
+            return peer.is_some_and(|ip| self.trusted_proxies.iter().any(|net| net.contains(ip)));
+        }
+        if self.local_only {
+            return peer.map_or(true, |ip| ip.is_loopback());
+        }
+        self.proxy_secret.is_some()
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            local_only: true,
+            max_sessions: 500,
+            max_connections: 2048,
+            session_ttl: KEEP,
+            export_idle: Duration::from_secs(30),
+            ws_ping_interval: Duration::from_secs(20),
+            cancel_on_disconnect: true,
+            run_timeout: None,
+            auth_mode: AuthMode::None,
+            jwt_secret: None,
+            jwks: None,
+            jwt_issuer: None,
+            jwt_audience: None,
+            base_path: String::new(),
+            frame_ancestors: None,
+            metrics_token: None,
+            trusted_proxies: Vec::new(),
+            proxy_secret: None,
+            rate_limit_rps: 0.0,
+            shutdown_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+pub enum UploadPayload {
+    Memory(Vec<u8>),
+    File { path: PathBuf, size: usize },
+}
+
+pub enum UploadResult {
+    Ok(String),
+    NotFound,
+    QuotaExceeded,
+}
+
+pub struct App {
+    pub local_only: bool,
+    pub config: ServerConfig,
+    sessions: Mutex<HashMap<String, Session>>,
+    pub remote: crate::remote::Replies,
+    /// Global content-addressed stores: sessions sharing identical tables/assets share 1 Arc in RAM.
+    table_cas: Mutex<HashMap<String, Weak<Table>>>,
+    asset_cas: Mutex<HashMap<String, Weak<Asset>>>,
+    /// Multi-worker pool (breaks Python GIL when --workers > 1).
+    workers: Vec<AsyncMutex<Option<ChildStdin>>>,
+    /// A slot is routable only after its Python worker has initialized.
+    worker_ready: watch::Sender<Vec<bool>>,
+    worker_exits: AtomicU64,
+    worker_loads: Vec<AtomicUsize>,
+    session_worker: Mutex<HashMap<String, usize>>,
+    next_worker: AtomicUsize,
+    global_upload_bytes: AtomicUsize,
+    total_runs: AtomicUsize,
+    cancel_requests: AtomicUsize,
+    cancelled_runs: AtomicUsize,
+    forced_cancellations: AtomicUsize,
+    restored_sessions: AtomicUsize,
+    rate_limiter: KeyedLimiter,
+    rate_limited_requests: AtomicU64,
+    connection_permits: Arc<Semaphore>,
+    upload_dir: PathBuf,
+    draining: AtomicBool,
+    drain_tx: watch::Sender<bool>,
+}
+
+type Joined = (String, bool, Arc<str>, broadcast::Receiver<Arc<str>>);
+
+impl App {
+    pub fn starting(count: usize, config: ServerConfig) -> Self {
+        Self::pool((0..count).map(|_| None).collect(), config)
+    }
+
+    #[cfg(test)]
+    pub fn with_config(workers: Vec<ChildStdin>, config: ServerConfig) -> Self {
+        Self::pool(workers.into_iter().map(Some).collect(), config)
+    }
+
+    fn pool(workers: Vec<Option<ChildStdin>>, mut config: ServerConfig) -> Self {
+        assert!(!workers.is_empty(), "at least one Python worker is required");
+        if config.max_sessions == 0 {
+            config.max_sessions = 1;
+        }
+        let worker_loads = (0..workers.len()).map(|_| AtomicUsize::new(0)).collect();
+        let local_only = config.local_only;
+        let burst = if config.rate_limit_rps.is_finite() && config.rate_limit_rps > 0.0 {
+            ((config.rate_limit_rps * 2.0).ceil() as u64).max(10)
+        } else {
+            10
+        };
+        let rate_limiter = KeyedLimiter::new(config.rate_limit_rps, burst, MAX_RATE_LIMIT_KEYS);
+        let max_conns = config.max_connections.max(1);
+        let upload_dir = create_secure_upload_dir().expect("create hardened upload_dir");
+        let (drain_tx, _drain_rx) = watch::channel(false);
+        let worker_ready = watch::channel(workers.iter().map(Option::is_some).collect()).0;
+        Self {
+            local_only,
+            config,
+            sessions: Mutex::new(HashMap::new()),
+            remote: crate::remote::Replies::new(),
+            table_cas: Mutex::new(HashMap::new()),
+            asset_cas: Mutex::new(HashMap::new()),
+            workers: workers.into_iter().map(AsyncMutex::new).collect(),
+            worker_ready,
+            worker_exits: AtomicU64::new(0),
+            worker_loads,
+            session_worker: Mutex::new(HashMap::new()),
+            next_worker: AtomicUsize::new(0),
+            global_upload_bytes: AtomicUsize::new(0),
+            total_runs: AtomicUsize::new(0),
+            cancel_requests: AtomicUsize::new(0),
+            cancelled_runs: AtomicUsize::new(0),
+            forced_cancellations: AtomicUsize::new(0),
+            restored_sessions: AtomicUsize::new(0),
+            rate_limiter,
+            rate_limited_requests: AtomicU64::new(0),
+            connection_permits: Arc::new(Semaphore::new(max_conns)),
+            upload_dir,
+            draining: AtomicBool::new(false),
+            drain_tx,
+        }
+    }
+
+    pub fn try_acquire_connection(&self) -> Option<OwnedSemaphorePermit> {
+        self.connection_permits.clone().try_acquire_owned().ok()
+    }
+
+    /// Enter graceful drain mode: `/ready` flips to 503, new WebSockets are refused,
+    /// and all active WebSocket connections are notified via `shutdown_watch()`.
+    pub fn begin_drain(&self) {
+        if !self.draining.swap(true, Ordering::SeqCst) {
+            let _ = self.drain_tx.send(true);
+        }
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown_watch(&self) -> ShutdownWatch {
+        self.drain_tx.subscribe()
+    }
+
+    pub fn ready_workers(&self) -> usize {
+        self.worker_ready.borrow().iter().filter(|&&b| b).count()
+    }
+
+    pub async fn install_worker(&self, idx: usize, input: ChildStdin) {
+        let mut slot = self.workers[idx].lock().await;
+        if !self.is_draining() {
+            *slot = Some(input);
+            self.worker_ready.send_modify(|ready| ready[idx] = true);
+        }
+    }
+
+    /// Reopen only sessions with a committed checkpoint. Never resend an
+    /// action or callback: the crashed run may already have produced effects.
+    pub fn worker_lost(&self, idx: usize) {
+        let mut sessions = self.sessions();
+        let mut map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+        self.worker_ready.send_modify(|ready| ready[idx] = false);
+        self.worker_exits.fetch_add(1, Ordering::Relaxed);
+        let mut pending = 0;
+        map.retain(|sid, worker| {
+            if *worker != idx {
+                return true;
+            }
+            self.remote.close_session(sid);
+            if let Some(session) = sessions.get_mut(sid) {
+                self.release_global_upload(session.clear_uploads());
+                if session.prepare_recovery() {
+                    pending += 1;
+                    return true;
+                }
+            }
+            sessions.remove(sid);
+            false
+        });
+        self.worker_loads[idx].store(pending, Ordering::Relaxed);
+    }
+
+    pub async fn restore_attached(&self, idx: usize) -> io::Result<()> {
+        let pending: Vec<_> = {
+            let sessions = self.sessions();
+            let map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+            sessions.iter()
+                .filter(|(sid, s)| s.is_attached() && s.waiting_for_worker() && map.get(*sid) == Some(&idx))
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
+        for sid in pending {
+            self.restore_session(idx, &sid).await?;
+        }
+        Ok(())
+    }
+
+    async fn restore_session(&self, idx: usize, sid: &str) -> io::Result<()> {
+        // Serialize the transition with Close and new events. An evicted or
+        // detached tab must not cause another interpreter to run its script.
+        let mut slot = self.workers[idx].lock().await;
+        let Some(input) = slot.as_mut() else { return Ok(()) };
+        let request = {
+            let mut sessions = self.sessions();
+            if self.is_draining() || !self.worker_ready.borrow()[idx] {
+                return Ok(());
+            }
+            sessions.get_mut(sid).and_then(Session::start_restore)
+        };
+        if let Some((origin, state)) = request {
+            frames::write(input, &ToWorker::Restore {
+                sid,
+                // The checkpoint carries replayable URL filters. Never replay
+                // the original URL (e.g. transient OAuth callback parameters).
+                query: &HashMap::new(),
+                user: origin.user.as_ref(),
+                trace_id: origin.trace_id,
+                restore: &state,
+            }).await?;
+        }
+        Ok(())
+    }
+
+    /// Ask every worker to close all currently tracked sessions cleanly before shutdown.
+    pub async fn close_all_sessions(&self) {
+        let active: Vec<(String, usize)> = {
+            let sessions = self.sessions();
+            let map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+            sessions
+                .keys()
+                .map(|sid| (sid.clone(), map.get(sid).copied().unwrap_or(0)))
+                .collect()
+        };
+        for (sid, idx) in &active {
+            let _ = self.tell(*idx, &ToWorker::Close { sid }).await;
+        }
+        for input in &self.workers {
+            input.lock().await.take();
+        }
+    }
+
+    pub fn upload_dir(&self) -> &Path {
+        &self.upload_dir
+    }
+
+    pub fn new_upload_id(&self) -> io::Result<String> {
+        new_id()
+    }
+
+    pub fn check_rate_limit(&self, key: &str) -> Result<(), u64> {
+        match self.rate_limiter.check(key) {
+            Ok(()) => Ok(()),
+            Err(retry_after) => {
+                self.rate_limited_requests.fetch_add(1, Ordering::Relaxed);
+                Err(retry_after)
+            }
+        }
+    }
+
+    pub fn with_session<R>(&self, sid: &str, f: impl FnOnce(&Session) -> R) -> Option<R> {
+        self.sessions().get(sid).map(f)
+    }
+
+    #[cfg(test)]
+    pub fn session_exists(&self, sid: &str) -> bool {
+        self.sessions().contains_key(sid)
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, HashMap<String, Session>> {
+        self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn worker_for(&self, sid: &str) -> usize {
+        self.session_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(sid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn pick_least_loaded_worker(&self) -> Option<usize> {
+        let n = self.worker_loads.len();
+        let start = self.next_worker.fetch_add(1, Ordering::Relaxed) % n;
+        let ready = self.worker_ready.borrow();
+        (0..n).map(|offset| (start + offset) % n)
+            .filter(|&idx| ready[idx])
+            .min_by_key(|&idx| self.worker_loads[idx].load(Ordering::Relaxed))
+    }
+
+    fn decrement_worker_load(&self, idx: usize) {
+        if let Some(counter) = self.worker_loads.get(idx) {
+            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+        }
+    }
+
+    fn release_global_upload(&self, bytes: usize) {
+        if bytes > 0 {
+            let _ = self.global_upload_bytes.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(bytes)),
+            );
+        }
+    }
+
+    pub async fn remote_request(&self, sid: &str, request: Value) -> io::Result<()> {
+        self.tell(self.worker_for(sid), &ToWorker::Remote { sid, request }).await
+    }
+
+    async fn tell(&self, idx: usize, message: &ToWorker<'_>) -> io::Result<()> {
+        self.tell_blob(idx, message, &[]).await
+    }
+
+    async fn tell_blob(&self, idx: usize, message: &ToWorker<'_>, blob: &[u8]) -> io::Result<()> {
+        let mut slot = self.workers[idx].lock().await;
+        let Some(input) = slot.as_mut() else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "worker unavailable"));
+        };
+        if blob.is_empty() {
+            frames::write(input, message).await
+        } else {
+            frames::write_with_blob(input, message, blob).await
+        }
+    }
+
+    /// Look up or decode a table in the global content-addressed store.
+    pub fn intern_table(&self, name: &str, blob: Vec<u8>) -> Result<Arc<Table>, arrow_schema::ArrowError> {
+        if let Some(existing) = self.table_cas.lock().unwrap_or_else(|p| p.into_inner()).get(name).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        // Decode outside the lock so other sessions are never blocked.
+        let decoded = Arc::new(Table::from_ipc(blob)?);
+        let mut cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = cas.get(name).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        cas.insert(name.to_owned(), Arc::downgrade(&decoded));
+        Ok(decoded)
+    }
+
+    /// Look up or insert an asset in the global content-addressed store.
+    pub fn intern_asset(&self, name: &str, asset: Asset) -> Arc<Asset> {
+        let mut cas = self.asset_cas.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = cas.get(name).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let arc = Arc::new(asset);
+        cas.insert(name.to_owned(), Arc::downgrade(&arc));
+        arc
+    }
+
+    /// Resume the wanted session if it is still there, or start a new one.
+    ///
+    /// Enforces `config.max_sessions` by LRU-evicting the oldest detached session first;
+    /// if all sessions are actively attached, returns `io::ErrorKind::WouldBlock`.
+    pub async fn join(
+        &self,
+        wanted: Option<String>,
+        query: HashMap<String, Vec<String>>,
+        user: Option<UserInfo>,
+        trace_id: Option<String>,
+    ) -> io::Result<Joined> {
+        // A browser may connect as soon as the listening socket opens, before
+        // Python finishes imports. Wait without holding the sessions lock.
+        if self.ready_workers() == 0 {
+            let mut ready = self.worker_ready.subscribe();
+            let wait = ready.wait_for(|slots| slots.iter().any(|&active| active));
+            let _ = tokio::time::timeout(Duration::from_secs(5), wait).await;
+        }
+        if self.is_draining() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "draining"));
+        }
+        let new_sid = new_id()?;
+        let incoming_owner = if self.config.auth_mode != AuthMode::None {
+            user.as_ref()
+                .filter(|u| u.authenticated && !u.id.is_empty())
+                .map(|u| u.id.clone())
+        } else {
+            None
+        };
+        if let Some(wanted_sid) = wanted {
+            let attached = {
+                let mut sessions = self.sessions();
+                if let Some(session) = sessions.get_mut(&wanted_sid) {
+                    if self.config.auth_mode != AuthMode::None
+                        && session.owner_user_id.is_some()
+                        && incoming_owner != session.owner_user_id
+                    {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "session belongs to another user"));
+                    }
+                    // A role/identity change needs a fresh Python session, never the
+                    // previous viewer's snapshot, cached resources or checkpoint.
+                    if self.config.auth_mode != AuthMode::None && session.opened.user != user {
+                        None
+                    } else {
+                        if session.waiting_for_worker() {
+                            session.opened = OpenContext { user: user.clone(), trace_id: trace_id.clone() };
+                        }
+                        let sync = session.needs_sync(!query.is_empty());
+                        let Some(pair) = session.try_attach(sync) else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "maximum WebSocket connections reached for session",
+                            ));
+                        };
+                        Some((pair, session.waiting_for_worker(), sync))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(((snapshot, updates), waiting, sync)) = attached {
+                if waiting && let Err(error) = self.restore_session(self.worker_for(&wanted_sid), &wanted_sid).await {
+                    drop(updates);
+                    self.leave(&wanted_sid);
+                    return Err(error);
+                }
+                if !waiting && (sync || self.config.cancel_on_disconnect)
+                    && let Err(error) = self.resume(&wanted_sid, sync.then_some(&query)).await {
+                    drop(updates);
+                    self.leave(&wanted_sid);
+                    return Err(error);
+                }
+                return Ok((wanted_sid, true, snapshot, updates));
+            }
+        }
+        let mut evicted: Vec<(String, usize)> = Vec::new();
+        let (sid, worker_idx, snapshot, updates) = {
+            let mut sessions = self.sessions();
+            let mut map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+            while sessions.len() >= self.config.max_sessions {
+                let oldest_detached: Option<(String, Instant)> = sessions
+                    .iter()
+                    .filter_map(|(sid, s)| s.detached_since().map(|t| (sid.clone(), t)))
+                    .min_by_key(|(_, t)| *t);
+                let Some((victim_sid, _)) = oldest_detached else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "maximum active sessions reached",
+                    ));
+                };
+                if let Some(removed_sess) = sessions.remove(&victim_sid) {
+                    self.release_global_upload(removed_sess.upload_bytes());
+                }
+                let victim_worker = map.remove(&victim_sid).unwrap_or(0);
+                self.decrement_worker_load(victim_worker);
+                evicted.push((victim_sid, victim_worker));
+            }
+
+            let worker_idx = self.pick_least_loaded_worker().ok_or_else(||
+                io::Error::new(io::ErrorKind::WouldBlock, "no Python worker is ready")
+            )?;
+            let mut session = Session::with_owner(incoming_owner);
+            session.opened = OpenContext { user: user.clone(), trace_id: trace_id.clone() };
+            let (snapshot, updates) = session.attach();
+            sessions.insert(new_sid.clone(), session);
+            map.insert(new_sid.clone(), worker_idx);
+            self.worker_loads[worker_idx].fetch_add(1, Ordering::Relaxed);
+            (new_sid, worker_idx, snapshot, updates)
+        };
+
+        for (evicted_sid, evicted_worker) in &evicted {
+            self.remote.close_session(evicted_sid);
+            if let Err(error) = self.tell(*evicted_worker, &ToWorker::Close { sid: evicted_sid }).await {
+                eprintln!("palier: could not close evicted session: {error}");
+            }
+        }
+
+        if let Err(error) = self
+            .tell(
+                worker_idx,
+                &ToWorker::Open { sid: &sid, query: &query, user: user.as_ref(), trace_id },
+            )
+            .await
+        {
+            let mut sessions = self.sessions();
+            if let Some(removed) = sessions.remove(&sid) {
+                self.release_global_upload(removed.upload_bytes());
+                let idx = self.session_worker.lock().unwrap_or_else(|p| p.into_inner())
+                    .remove(&sid).unwrap_or(worker_idx);
+                self.decrement_worker_load(idx);
+            }
+            return Err(error);
+        }
+
+        Ok((sid, false, snapshot, updates))
+    }
+
+    pub fn leave(&self, sid: &str) {
+        if let Some(session) = self.sessions().get_mut(sid) {
+            session.detach();
+        }
+    }
+
+    /// FinOps cancellation: ask the worker to abort any in-flight run for `sid`.
+    pub async fn cancel(&self, sid: &str) {
+        self.cancel_requests.fetch_add(1, Ordering::Relaxed);
+        let worker_idx = self.worker_for(sid);
+        if let Err(error) = self.tell(worker_idx, &ToWorker::Cancel { sid }).await {
+            eprintln!("palier: could not cancel session run: {error}");
+        }
+    }
+
+    /// The browser came back to `sid`: a run cancelled while it was away has to be finished.
+    async fn resume(&self, sid: &str, values: Option<&HashMap<String, Vec<String>>>) -> io::Result<()> {
+        if self.with_session(sid, Session::recovering) != Some(false) {
+            return Ok(());
+        }
+        self.tell(self.worker_for(sid), &ToWorker::Resume { sid, values }).await
+    }
+
+    /// Cancel an active run if `sid` currently has no attached browsers.
+    pub async fn cancel_if_detached(&self, sid: &str) {
+        let detached = {
+            let sessions = self.sessions();
+            sessions.get(sid).is_some_and(|s| !s.is_attached() && s.has_cancellable_work())
+        };
+        if detached {
+            self.cancel(sid).await;
+        }
+    }
+
+    /// Detach the browser and cancel in-flight work if configured and no viewers remain.
+    #[allow(dead_code)]
+    pub async fn leave_and_maybe_cancel(&self, sid: &str) {
+        let should_cancel = {
+            let mut sessions = self.sessions();
+            if let Some(session) = sessions.get_mut(sid) {
+                session.detach();
+                self.config.cancel_on_disconnect && !session.is_attached() && session.has_cancellable_work()
+            } else {
+                false
+            }
+        };
+        if should_cancel {
+            self.cancel(sid).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn snapshot(&self, sid: &str) -> Option<Arc<str>> {
+        self.sessions().get(sid).map(Session::snapshot)
+    }
+
+    pub fn table(&self, sid: &str, name: &str) -> Option<Arc<Table>> {
+        self.sessions().get(sid)?.table(name)
+    }
+
+    pub fn asset(&self, sid: &str, name: &str) -> Option<Arc<Asset>> {
+        self.sessions().get(sid)?.asset(name)
+    }
+
+    pub fn metrics(&self) -> Value {
+        let (active_sessions, detached_sessions, total_sessions, recovering_sessions, checkpoint_bytes) = {
+            let sessions = self.sessions();
+            let total = sessions.len();
+            let active = sessions.values().filter(|s| s.is_attached()).count();
+            let recovering = sessions.values().filter(|s| s.recovering()).count();
+            let bytes: usize = sessions.values().map(Session::checkpoint_bytes).sum();
+            (active, total - active, total, recovering, bytes)
+        };
+        let (table_cas_entries, table_cas_bytes) = {
+            let cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
+            let mut entries = 0usize;
+            let mut bytes = 0usize;
+            for weak in cas.values() {
+                if let Some(table) = weak.upgrade() {
+                    entries += 1;
+                    bytes = bytes.saturating_add(table.approx_bytes());
+                }
+            }
+            (entries, bytes)
+        };
+        let asset_cas_entries = {
+            let cas = self.asset_cas.lock().unwrap_or_else(|p| p.into_inner());
+            cas.values().filter(|w| w.strong_count() > 0).count()
+        };
+        let worker_loads: Vec<usize> = self
+            .worker_loads
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+
+        let rate_limited = self.rate_limited_requests.load(Ordering::Relaxed);
+        json!({
+            "active_sessions": active_sessions,
+            "active_remote_exports": self.remote.active_exports(),
+            "detached_sessions": detached_sessions,
+            "total_sessions": total_sessions,
+            "max_sessions": self.config.max_sessions,
+            "workers": self.workers.len(),
+            "ready_workers": self.ready_workers(),
+            "worker_exits": self.worker_exits.load(Ordering::Relaxed),
+            "worker_loads": worker_loads,
+            "table_cas_entries": table_cas_entries,
+            "table_cas_bytes": table_cas_bytes,
+            "asset_cas_entries": asset_cas_entries,
+            "upload_bytes": self.global_upload_bytes.load(Ordering::Relaxed),
+            "total_runs": self.total_runs.load(Ordering::Relaxed),
+            "cancel_requests": self.cancel_requests.load(Ordering::Relaxed),
+            "cancelled_runs": self.cancelled_runs.load(Ordering::Relaxed),
+            "forced_cancellations": self.forced_cancellations.load(Ordering::Relaxed),
+            "restored_sessions": self.restored_sessions.load(Ordering::Relaxed),
+            "recovering_sessions": recovering_sessions,
+            "checkpoint_bytes": checkpoint_bytes,
+            "rate_limited_requests": rate_limited,
+            "palier_rate_limited_requests_total": rate_limited,
+        })
+    }
+
+    pub fn metrics_prometheus(&self) -> String {
+        let m = self.metrics();
+        let get_u64 = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0);
+        format!(
+            "# HELP palier_active_sessions Currently attached WebSocket sessions.\n\
+             # TYPE palier_active_sessions gauge\n\
+             palier_active_sessions {}\n\
+             # HELP palier_active_remote_exports Remote downloads holding an export permit.\n\
+             # TYPE palier_active_remote_exports gauge\n\
+             palier_active_remote_exports {}\n\
+             # HELP palier_detached_sessions Detached sessions retained within TTL.\n\
+             # TYPE palier_detached_sessions gauge\n\
+             palier_detached_sessions {}\n\
+             # HELP palier_total_sessions Total sessions in memory.\n\
+             # TYPE palier_total_sessions gauge\n\
+             palier_total_sessions {}\n\
+             # HELP palier_table_cas_entries Active content-addressed tables in RAM.\n\
+             # TYPE palier_table_cas_entries gauge\n\
+             palier_table_cas_entries {}\n\
+             # HELP palier_table_cas_bytes Approximate RAM used by cached Arrow tables.\n\
+             # TYPE palier_table_cas_bytes gauge\n\
+             palier_table_cas_bytes {}\n\
+             # HELP palier_upload_bytes Active upload bytes accounted across all sessions.\n\
+             # TYPE palier_upload_bytes gauge\n\
+             palier_upload_bytes {}\n\
+             # HELP palier_ready_workers Initialized Python workers accepting sessions.\n\
+             # TYPE palier_ready_workers gauge\n\
+             palier_ready_workers {}\n\
+             # HELP palier_worker_exits_total Unexpected Python worker exits.\n\
+             # TYPE palier_worker_exits_total counter\n\
+             palier_worker_exits_total {}\n\
+             # HELP palier_cancel_requests_total Cancellation requests sent to Python.\n\
+             # TYPE palier_cancel_requests_total counter\n\
+             palier_cancel_requests_total {}\n\
+             # HELP palier_total_runs_total Total finished script runs including cancellations.\n\
+             # TYPE palier_total_runs_total counter\n\
+             palier_total_runs_total {}\n\
+             # HELP palier_cancelled_runs_total Total cancelled script runs.\n\
+             # TYPE palier_cancelled_runs_total counter\n\
+             palier_cancelled_runs_total {}\n\
+             # HELP palier_forced_cancellations_total Isolated interpreter runs forcibly stopped after cancellation grace.\n\
+             # TYPE palier_forced_cancellations_total counter\n\
+             palier_forced_cancellations_total {}\n\
+             # HELP palier_restored_sessions_total Sessions successfully restored from checkpoints.\n\
+             # TYPE palier_restored_sessions_total counter\n\
+             palier_restored_sessions_total {}\n\
+             # HELP palier_recovering_sessions Sessions waiting for interpreter recovery.\n\
+             # TYPE palier_recovering_sessions gauge\n\
+             palier_recovering_sessions {}\n\
+             # HELP palier_checkpoint_bytes Bytes kept in session recovery checkpoints.\n\
+             # TYPE palier_checkpoint_bytes gauge\n\
+             palier_checkpoint_bytes {}\n\
+             # HELP palier_rate_limited_requests_total Total HTTP requests rejected by rate limiting.\n\
+             # TYPE palier_rate_limited_requests_total counter\n\
+             palier_rate_limited_requests_total {}\n",
+            get_u64("active_sessions"),
+            get_u64("active_remote_exports"),
+            get_u64("detached_sessions"),
+            get_u64("total_sessions"),
+            get_u64("table_cas_entries"),
+            get_u64("table_cas_bytes"),
+            get_u64("upload_bytes"),
+            get_u64("ready_workers"),
+            get_u64("worker_exits"),
+            get_u64("cancel_requests"),
+            get_u64("total_runs"),
+            get_u64("cancelled_runs"),
+            get_u64("forced_cancellations"),
+            get_u64("restored_sessions"),
+            get_u64("recovering_sessions"),
+            get_u64("checkpoint_bytes"),
+            get_u64("palier_rate_limited_requests_total"),
+        )
+    }
+
+    pub async fn upload_streamed(
+        &self,
+        sid: &str,
+        id: String,
+        name: String,
+        mime: String,
+        payload: UploadPayload,
+    ) -> io::Result<UploadResult> {
+        let size = match &payload {
+            UploadPayload::Memory(data) => data.len(),
+            UploadPayload::File { size, .. } => *size,
+        };
+        {
+            let mut sessions = self.sessions();
+            let Some(session) = sessions.get_mut(sid).filter(|s| !s.recovering()) else {
+                if let UploadPayload::File { path, .. } = payload {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Ok(UploadResult::NotFound);
+            };
+            let current_global = self.global_upload_bytes.load(Ordering::Relaxed);
+            if current_global.saturating_add(size) > MAX_GLOBAL_UPLOAD_BYTES
+                || !session.try_reserve_upload(size, MAX_SESSION_UPLOAD_BYTES)
+            {
+                if let UploadPayload::File { path, .. } = payload {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Ok(UploadResult::QuotaExceeded);
+            }
+            self.global_upload_bytes.fetch_add(size, Ordering::Relaxed);
+            if let UploadPayload::File { ref path, .. } = payload {
+                session.add_upload_file(id.clone(), path.clone());
+            }
+        }
+        let worker_idx = self.worker_for(sid);
+        match payload {
+            UploadPayload::File { path, .. } => {
+                let path_str = path.to_string_lossy().into_owned();
+                if let Err(error) = self
+                    .tell(
+                        worker_idx,
+                        &ToWorker::Upload {
+                            sid,
+                            id: &id,
+                            name: &name,
+                            mime: &mime,
+                            path: Some(&path_str),
+                        },
+                    )
+                    .await
+                {
+                    if let Some(session) = self.sessions().get_mut(sid) {
+                        let _ = session.remove_upload_file(&id);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    self.refund_upload(sid, size);
+                    return Err(error);
+                }
+                Ok(UploadResult::Ok(id))
+            }
+            UploadPayload::Memory(data) => {
+                if let Err(error) = self
+                    .tell_blob(
+                        worker_idx,
+                        &ToWorker::Upload { sid, id: &id, name: &name, mime: &mime, path: None },
+                        &data,
+                    )
+                    .await
+                {
+                    self.refund_upload(sid, size);
+                    return Err(error);
+                }
+                Ok(UploadResult::Ok(id))
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn upload(
+        &self,
+        sid: &str,
+        name: String,
+        mime: String,
+        data: Vec<u8>,
+    ) -> io::Result<UploadResult> {
+        let size = data.len();
+        let id = new_id()?;
+        if size > DISK_UPLOAD_THRESHOLD {
+            // Fast pre-check so we avoid spooling to disk if the session is gone or over quota.
+            {
+                let sessions = self.sessions();
+                let Some(session) = sessions.get(sid) else {
+                    return Ok(UploadResult::NotFound);
+                };
+                if self.global_upload_bytes.load(Ordering::Relaxed).saturating_add(size)
+                    > MAX_GLOBAL_UPLOAD_BYTES
+                    || session.upload_bytes().saturating_add(size) > MAX_SESSION_UPLOAD_BYTES
+                {
+                    return Ok(UploadResult::QuotaExceeded);
+                }
+            }
+            let dir = self.upload_dir.clone();
+            let file_id = id.clone();
+            let path = tokio::task::spawn_blocking(move || spool_upload_atomic(&dir, &file_id, &data))
+                .await
+                .map_err(io::Error::other)??;
+            return self
+                .upload_streamed(sid, id, name, mime, UploadPayload::File { path, size })
+                .await;
+        }
+        self.upload_streamed(sid, id, name, mime, UploadPayload::Memory(data)).await
+    }
+
+    fn refund_upload(&self, sid: &str, bytes: usize) {
+        let mut sessions = self.sessions();
+        if let Some(session) = sessions.get_mut(sid) {
+            let freed = session.release_upload(bytes);
+            self.release_global_upload(freed);
+        }
+        // Removed sessions have already released all of their reservations.
+    }
+
+    pub async fn stop_chat(&self, sid: &str, conversation: &str, run: &str) {
+        let control = ToWorker::ChatStop { sid, conversation, run };
+        if let Err(error) = self.tell(self.worker_for(sid), &control).await {
+            eprintln!("palier: the Python worker is not answering: {error}");
+        }
+    }
+
+    pub async fn send_events(&self, sid: &str, values: Value, trace_id: Option<String>) {
+        if self.with_session(sid, |session| {
+            if session.recovering() {
+                session.toast("Reconnecting. This change was not submitted; try again when ready.".into(), None);
+                return false;
+            }
+            true
+        }) != Some(true) {
+            return;
+        }
+        let worker_idx = self.worker_for(sid);
+        if let Err(error) = self
+            .tell(worker_idx, &ToWorker::Events { sid, values, trace_id })
+            .await
+        {
+            eprintln!("palier: the Python worker is not answering: {error}");
+        }
+    }
+
+    /// Apply everything one worker says, until it stops.
+    pub async fn follow_worker<R: AsyncRead + Unpin>(&self, idx: usize, output: R) -> io::Result<()> {
+        let mut output = BufReader::new(output);
+        while let Some((message, blob)) = frames::read(&mut output).await? {
+            match message {
+                FromWorker::Invalidate => {
+                    // Finish the broadcast before forwarding the next run-complete
+                    // frame. The receiving workers clear locally, without echoing.
+                    for peer in 0..self.workers.len() {
+                        let ready = self.worker_ready.borrow()[peer];
+                        if peer != idx && ready
+                            && let Err(err) = self.tell(peer, &ToWorker::Invalidate { sid: "*" }).await
+                        {
+                            eprintln!("palier: cache invalidation for worker {peer} failed: {err}");
+                        }
+                    }
+                }
+                FromWorker::Chat { sid, event } => {
+                    if let Some(chat) = self.with_session(&sid, |s| s.chat.clone()) {
+                        chat.publish(event);
+                    }
+                }
+                FromWorker::Remote { sid, id, params } => {
+                    self.remote.complete(&sid, &id, params, blob);
+                }
+                FromWorker::Ready => return Err(io::Error::other("duplicate worker greeting")),
+                message => {
+                    let check_detached = match &message {
+                        FromWorker::Run { sid, rest }
+                            if self.config.cancel_on_disconnect
+                                && rest.get("busy").and_then(Value::as_bool) == Some(true) =>
+                        {
+                            Some(sid.clone())
+                        }
+                        _ => None,
+                    };
+                    self.apply(message, blob);
+                    if let Some(sid) = check_detached {
+                        self.cancel_if_detached(&sid).await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(&self, message: FromWorker, blob: Vec<u8>) {
+        // Decoding a table can be slow: intern/decode before taking the sessions lock.
+        if let FromWorker::Table { sid, name } = message {
+            match self.intern_table(&name, blob) {
+                Ok(table) => {
+                    if let Some(session) = self.sessions().get_mut(&sid) {
+                        session.add_table(name, table);
+                    }
+                }
+                Err(error) => eprintln!("palier: unreadable table: {error}"),
+            }
+            return;
+        }
+        if let FromWorker::TableSlice { sid, name, previous, base } = message {
+            let source = self.sessions().get(&sid).and_then(|s| s.slice_source(&previous, &base));
+            let Some(source) = source else { return };
+            // Arrow take is intentionally outside the sessions lock. Going
+            // back to the full batch is just an Arc clone, even for 500k rows.
+            let table = if name == base {
+                if !blob.is_empty() { return; }
+                source
+            } else {
+                match source.project(base, &blob) {
+                    Ok(table) => table,
+                    Err(error) => {
+                        eprintln!("palier: unreadable table slice: {error}");
+                        return;
+                    }
+                }
+            };
+            if let Some(session) = self.sessions().get_mut(&sid) {
+                session.add_table(name, table);
+            }
+            return;
+        }
+        if let FromWorker::Asset { sid, name, mime, filename } = message {
+            let asset = self.intern_asset(&name, Asset { mime, filename, data: blob });
+            if let Some(session) = self.sessions().get_mut(&sid) {
+                session.add_asset(name, asset);
+            }
+            return;
+        }
+        let mut sessions = self.sessions();
+        match message {
+            FromWorker::Chat { .. } => unreachable!("chat is handled outside the session map lock"),
+            FromWorker::Set { sid, id, parent, order, kind, widget, props } => {
+                if let Some(session) = sessions.get_mut(&sid) {
+                    session.set(id, parent, order, kind, widget, props);
+                }
+            }
+            FromWorker::Del { sid, id } => {
+                if let Some(session) = sessions.get_mut(&sid) { session.delete(&id) }
+            }
+            FromWorker::Page { sid, rest } => {
+                if let Some(session) = sessions.get_mut(&sid) { session.set_page(rest) }
+            }
+            FromWorker::Checkpoint { sid, state } => {
+                if let Some(session) = sessions.get_mut(&sid) {
+                    session.checkpoint(state);
+                }
+            }
+            FromWorker::Reset { sid } => {
+                if let Some(session) = sessions.get_mut(&sid) {
+                    self.release_global_upload(session.clear_uploads());
+                    session.reset_screen();
+                }
+            }
+            FromWorker::Run { sid, rest } => {
+                if rest.get("busy").and_then(Value::as_bool) == Some(false) {
+                    self.total_runs.fetch_add(1, Ordering::Relaxed);
+                    if rest.get("cancelled").and_then(Value::as_bool) == Some(true) {
+                        self.cancelled_runs.fetch_add(1, Ordering::Relaxed);
+                        if rest.get("forced").and_then(Value::as_bool) == Some(true) {
+                            self.forced_cancellations.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if rest.get("restored").and_then(Value::as_bool) == Some(true) {
+                        self.restored_sessions.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if let Some(session) = sessions.get_mut(&sid) { session.set_run(rest) }
+            }
+            FromWorker::Query { sid, params } => {
+                if let Some(session) = sessions.get_mut(&sid) { session.set_query(params) }
+            }
+            FromWorker::Toast { sid, body, icon } => {
+                if let Some(session) = sessions.get(&sid) { session.toast(body, icon) }
+            }
+            FromWorker::UploadFreed { sid, bytes, file_id, file_ids } => {
+                let mut paths_to_remove = Vec::new();
+                if let Some(session) = sessions.get_mut(&sid) {
+                    let freed = session.release_upload(bytes);
+                    self.release_global_upload(freed);
+                    if let Some(fid) = file_id {
+                        if let Some(path) = session.remove_upload_file(&fid) {
+                            paths_to_remove.push(path);
+                        }
+                    }
+                    for fid in file_ids {
+                        if let Some(path) = session.remove_upload_file(&fid) {
+                            paths_to_remove.push(path);
+                        }
+                    }
+                }
+                drop(sessions);
+                for path in paths_to_remove {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            FromWorker::Table { .. } | FromWorker::TableSlice { .. } | FromWorker::Asset { .. } => unreachable!(),
+            FromWorker::Remote { .. } | FromWorker::Ready | FromWorker::Invalidate => unreachable!("worker control frame"),
+        }
+    }
+
+    /// Forget sessions nobody came back to, cancel timed-out runs, and prune dead Weak CAS pointers.
+    pub async fn sweep(&self) {
+        let ttl = self.config.session_ttl;
+        let run_timeout = self.config.run_timeout;
+        let (gone, timed_out): (Vec<(String, usize)>, Vec<String>) = {
+            let mut sessions = self.sessions();
+            let mut map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| session.is_abandoned(ttl))
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            let mut removed = Vec::with_capacity(ids.len());
+            for sid in ids {
+                self.remote.close_session(&sid);
+                if let Some(removed_sess) = sessions.remove(&sid) {
+                    self.release_global_upload(removed_sess.upload_bytes());
+                }
+                let idx = map.remove(&sid).unwrap_or(0);
+                self.decrement_worker_load(idx);
+                removed.push((sid, idx));
+            }
+            let mut timed_out = Vec::new();
+            if let Some(limit) = run_timeout {
+                for (sid, session) in sessions.iter_mut() {
+                    if session.run_started_at().is_some_and(|started| started.elapsed() > limit) {
+                        session.clear_run_started_at();
+                        timed_out.push(sid.clone());
+                    }
+                }
+            }
+            (removed, timed_out)
+        };
+        for (sid, idx) in &gone {
+            if let Err(error) = self.tell(*idx, &ToWorker::Close { sid }).await {
+                eprintln!("palier: could not close a session: {error}");
+            }
+        }
+        for sid in &timed_out {
+            self.cancel(sid).await;
+        }
+        self.table_cas.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, w| w.strong_count() > 0);
+        self.asset_cas.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, w| w.strong_count() > 0);
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.upload_dir);
+    }
+}
+
+/// Create a private, non-predictable `0700` upload directory using a 128-bit cryptographic nonce.
+/// Never uses `create_dir_all` and atomically rejects pre-existing directories or symlinks.
+fn create_secure_upload_dir() -> io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let nonce = new_id()?;
+        let dir = base.join(format!("palier-uploads-{pid}-{nonce}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let meta = std::fs::symlink_metadata(&dir)?;
+                    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "upload_dir is not a real directory",
+                        ));
+                    }
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+                return Ok(dir);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique upload directory",
+    ))
+}
+
+/// Open a new spooled upload temp file with hardened permissions (`0600`, `create_new`, `O_NOFOLLOW`)
+/// and post-open `fstat` verification (`is_file`, `nlink == 1`, `uid == dir.uid`, `fchmod 0600`).
+pub(crate) fn open_secure_temp_file(dir: &Path, path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let dir_uid = {
+        use std::os::unix::fs::MetadataExt;
+        let dir_meta = std::fs::symlink_metadata(dir)?;
+        if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "upload directory is missing or a symlink",
+            ));
+        }
+        dir_meta.uid()
+    };
+    #[cfg(not(unix))]
+    let _ = dir;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != dir_uid {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "spooled file failed ownership/link verification",
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Atomically spool a large upload to a `0600` temp file under `dir`.
+fn spool_upload_atomic(dir: &Path, id: &str, data: &[u8]) -> io::Result<PathBuf> {
+    let tmp_path = dir.join(format!("{id}.tmp"));
+    let final_path = dir.join(format!("{id}.upload"));
+    let write_res = (|| -> io::Result<()> {
+        let mut file = open_secure_temp_file(dir, &tmp_path)?;
+        file.write_all(data)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(final_path)
+}
+
+/// The id is what lets a browser resume a session, so it must not be guessable.
+pub(crate) fn new_id() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, Float64Array, RecordBatch};
+    use arrow_ipc::writer::StreamWriter;
+    use std::process::Stdio;
+    use tokio::process::{Child, Command};
+
+    fn spawn_sink_workers(n: usize) -> (Vec<Child>, Vec<ChildStdin>) {
+        let mut children = Vec::with_capacity(n);
+        let mut stdins = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut child = Command::new("sh")
+                .args(["-c", "cat >/dev/null"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sink worker");
+            stdins.push(child.stdin.take().unwrap());
+            children.push(child);
+        }
+        (children, stdins)
+    }
+
+    #[test]
+    fn global_cas_shares_one_table_arc_across_sessions() {
+        let mut table_cas: HashMap<String, Weak<Table>> = HashMap::new();
+        let batch = RecordBatch::try_from_iter([
+            ("v", Arc::new(Float64Array::from(vec![3.0, 1.0, 2.0])) as ArrayRef),
+        ]).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+
+        let t1 = Arc::new(Table::from_ipc(bytes.clone()).unwrap());
+        table_cas.insert("ref1".into(), Arc::downgrade(&t1));
+        let t2 = table_cas.get("ref1").and_then(Weak::upgrade).unwrap();
+        assert!(Arc::ptr_eq(&t1, &t2));
+        drop(t1);
+        drop(t2);
+        assert!(table_cas.get("ref1").and_then(Weak::upgrade).is_none());
+    }
+
+    #[tokio::test]
+    async fn losing_one_worker_detaches_only_its_sessions_and_preserves_its_peer() {
+        let (_children, stdins) = spawn_sink_workers(2);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (sid_a, _, _, mut rx_a) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let (sid_b, _, _, _rx_b) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let failed = app.worker_for(&sid_a);
+        let survivor = app.worker_for(&sid_b);
+        assert_ne!(failed, survivor);
+        app.worker_lost(failed);
+        assert!(rx_a.recv().await.is_err());
+        assert!(!app.session_exists(&sid_a));
+        assert!(app.session_exists(&sid_b));
+        assert_eq!(app.ready_workers(), 1);
+        for _ in 0..3 {
+            let (sid, _, _, _rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+            assert_eq!(app.worker_for(&sid), survivor);
+        }
+        assert_eq!(app.metrics()["worker_loads"][failed], 0);
+        assert_eq!(app.metrics()["worker_loads"][survivor], 4);
+    }
+
+    #[tokio::test]
+    async fn only_confirmed_cancellations_increment_the_counter() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        drop(rx);
+        app.leave(&sid);
+        app.cancel_if_detached(&sid).await;
+        assert_eq!(app.metrics()["cancel_requests"], 0);
+        app.apply(FromWorker::Run {
+            sid: sid.clone(), rest: json!({"busy":true}).as_object().unwrap().clone()
+        }, vec![]);
+        app.cancel_if_detached(&sid).await;
+        assert_eq!(app.metrics()["cancel_requests"], 1);
+        assert_eq!(app.metrics()["cancelled_runs"], 0);
+        app.apply(FromWorker::Run {
+            sid, rest: json!({"busy":false,"cancelled":true}).as_object().unwrap().clone()
+        }, vec![]);
+        assert_eq!(app.metrics()["cancelled_runs"], 1);
+        assert!(app.metrics_prometheus().contains("palier_cancelled_runs_total 1"));
+    }
+
+    #[tokio::test]
+    async fn bounded_sessions_evict_detached_and_refuse_when_all_attached() {
+        let (_children, stdins) = spawn_sink_workers(2);
+        let app = App::with_config(
+            stdins,
+            ServerConfig { max_sessions: 2, ..Default::default() },
+        );
+
+        let (sid1, resumed1, _, rx1) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        assert!(!resumed1);
+        let (sid2, _, _, _rx2) = app.join(None, HashMap::new(), None, None).await.unwrap();
+
+        // Both attached -> third session fails with WouldBlock (HTTP 503).
+        let err = app.join(None, HashMap::new(), None, None).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Detach sid1 -> third session evicts sid1 and succeeds.
+        drop(rx1);
+        app.leave(&sid1);
+        let (sid3, _, _, _rx3) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        assert!(app.snapshot(&sid1).is_none());
+        assert!(app.snapshot(&sid2).is_some());
+        assert!(app.snapshot(&sid3).is_some());
+
+        let m = app.metrics();
+        assert_eq!(m["active_sessions"], 2);
+        assert_eq!(m["detached_sessions"], 0);
+        assert_eq!(m["max_sessions"], 2);
+        assert_eq!(m["workers"], 2);
+        assert_eq!(m["worker_loads"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum::<u64>(), 2);
+    }
+
+    #[tokio::test]
+    async fn large_upload_spools_to_disk_and_cleans_up_on_sweep() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(
+            stdins,
+            ServerConfig { session_ttl: Duration::ZERO, ..Default::default() },
+        );
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let big = vec![b'A'; DISK_UPLOAD_THRESHOLD + 64];
+        let res = app.upload(&sid, "big.csv".into(), "text/csv".into(), big).await.unwrap();
+        let id = match res {
+            UploadResult::Ok(id) => id,
+            _ => panic!("expected upload ok"),
+        };
+        let spooled_path = app.upload_dir.join(format!("{id}.upload"));
+        assert!(spooled_path.exists());
+
+        drop(rx);
+        app.leave(&sid);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.sweep().await;
+        assert!(!spooled_path.exists());
+    }
+
+    #[tokio::test]
+    async fn upload_dir_has_nonce_0700_permissions_and_cleans_up_on_drop() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let dir_path = {
+            let app = App::with_config(stdins, ServerConfig::default());
+            let dir = app.upload_dir().to_path_buf();
+            assert!(dir.exists());
+            let fname = dir.file_name().unwrap().to_str().unwrap();
+            let prefix = format!("palier-uploads-{}-", std::process::id());
+            assert!(fname.starts_with(&prefix), "unexpected dir name: {fname}");
+            let nonce = &fname[prefix.len()..];
+            assert_eq!(nonce.len(), 32);
+            assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+            dir
+        };
+        assert!(!dir_path.exists(), "upload_dir must be removed on App drop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_secure_temp_file_enforces_0600_and_refuses_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let dir = app.upload_dir();
+
+        let good_path = dir.join("safe.tmp");
+        let file = open_secure_temp_file(dir, &good_path).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(file);
+
+        // Pre-existing symlink at target path must fail atomically.
+        let link_path = dir.join("evil.tmp");
+        symlink("/etc/hosts", &link_path).unwrap();
+        assert!(open_secure_temp_file(dir, &link_path).is_err());
+    }
+
+    #[tokio::test]
+    async fn upload_freed_with_file_id_immediately_deletes_spooled_file() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (sid, _, _, _rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let size = DISK_UPLOAD_THRESHOLD + 128;
+        let big = vec![b'Z'; size];
+        let id = match app.upload(&sid, "data.csv".into(), "text/csv".into(), big).await.unwrap() {
+            UploadResult::Ok(id) => id,
+            _ => panic!("expected upload ok"),
+        };
+        let spooled_path = app.upload_dir().join(format!("{id}.upload"));
+        assert!(spooled_path.exists());
+        assert_eq!(app.metrics()["upload_bytes"], size as u64);
+
+        app.apply(
+            FromWorker::UploadFreed {
+                sid: sid.clone(),
+                bytes: size,
+                file_id: Some(id),
+                file_ids: Vec::new(),
+            },
+            Vec::new(),
+        );
+        assert!(!spooled_path.exists(), "file must be deleted immediately on UploadFreed");
+        assert_eq!(app.metrics()["upload_bytes"], 0);
+    }
+
+    #[tokio::test]
+    async fn join_records_owner_and_blocks_cross_user_resume() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(
+            stdins,
+            ServerConfig { auth_mode: AuthMode::Headers, ..Default::default() },
+        );
+        let alice = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.com".into(),
+            name: "Alice".into(),
+            roles: vec![],
+        };
+        let bob = UserInfo {
+            authenticated: true,
+            id: "bob".into(),
+            email: "bob@example.com".into(),
+            name: "Bob".into(),
+            roles: vec![],
+        };
+        let (sid, _, _, _rx) = app.join(None, HashMap::new(), Some(alice.clone()), None).await.unwrap();
+        assert_eq!(
+            app.with_session(&sid, |s| s.owner_user_id.clone()).flatten().as_deref(),
+            Some("alice")
+        );
+
+        // Bob cannot resume Alice's session
+        let err = app.join(Some(sid.clone()), HashMap::new(), Some(bob), None).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Same user ID, different role: the previous screen is not applicable.
+        let changed = UserInfo { roles: vec!["reader".into()], ..alice.clone() };
+        let (fresh_sid, resumed, _, _rx3) =
+            app.join(Some(sid.clone()), HashMap::new(), Some(changed), None).await.unwrap();
+        assert_ne!(fresh_sid, sid);
+        assert!(!resumed);
+
+        // Alice can resume her own session
+        let (resumed_sid, resumed, _, _rx2) =
+            app.join(Some(sid.clone()), HashMap::new(), Some(alice), None).await.unwrap();
+        assert_eq!(resumed_sid, sid);
+        assert!(resumed);
+    }
+}

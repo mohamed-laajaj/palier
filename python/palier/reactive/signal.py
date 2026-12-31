@@ -1,0 +1,323 @@
+"""Typed callable references. Only reads during a calculation create edges."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextvars import ContextVar
+from copy import copy
+from datetime import date, datetime
+from decimal import Decimal
+from inspect import (
+    isasyncgen,
+    isasyncgenfunction,
+    isawaitable,
+    iscoroutine,
+    iscoroutinefunction,
+)
+from struct import pack
+from time import perf_counter_ns
+from typing import Any, Generic, TypeVar, cast
+
+from .owner import Owner, ReactiveError, current_owner, evaluating
+
+T = TypeVar("T")
+_EMPTY = object()
+_PENDING = object()
+structural_reads: ContextVar[tuple[Owner, dict[Signal[Any], int]] | None] = ContextVar(
+    "palier_structure", default=None
+)
+# Only the synchronous command dispatcher may read without subscribing.
+command_runtime: ContextVar[Any] = ContextVar("palier_command_runtime", default=None)
+StructuralUpdate = Callable[[], Callable[[], None] | None]
+
+
+class _Pending(BaseException):
+    """Suspend a formula without falling into an application's except Exception."""
+
+
+def _same(before: object, after: object, depth: int = 0, budget: list[int] | None = None) -> bool:
+    # Never ask an array, a frame or user code to compute a truth value. An
+    # explicit write of an opaque payload is a new revision, even on aliasing.
+    kind = type(before)
+    if kind is not type(after):
+        return False
+    if kind is bool or kind is int or kind is str or kind is bytes or before is None:
+        return before == after
+    if kind is date:
+        return before == after
+    if kind is datetime:
+        # Do not call a user-defined tzinfo. Equal instants can display differently.
+        a, b = cast(datetime, before), cast(datetime, after)
+        return a.tzinfo is b.tzinfo and a.fold == b.fold and a.replace(tzinfo=None) == b.replace(tzinfo=None)
+    if kind is Decimal:
+        return cast(Decimal, before).as_tuple() == cast(Decimal, after).as_tuple()
+    if kind is tuple:
+        left, right = cast(tuple[Any, ...], before), cast(tuple[Any, ...], after)
+        if budget is None:
+            budget = [256]
+        if depth >= 8 or len(left) != len(right) or len(left) > budget[0]:
+            return False
+        budget[0] -= len(left)
+        return all(_same(x, y, depth + 1, budget) for x, y in zip(left, right, strict=True))
+    if kind is float:
+        return pack("d", before) == pack("d", after)
+    return before is after and before is _PENDING
+
+
+class Signal(Generic[T]):
+    kind = "state"
+
+    def __init__(self, value: object) -> None:
+        self.owner = current_owner()
+        runtime = self.owner.runtime
+        self.id = next(runtime._ids)
+        self.version = 0
+        self._value = value
+        self._stale = False
+        self._error: Exception | None = None
+        self._users: set[Derived[Any]] = set()
+        self._sinks: dict[int, tuple[Owner, Callable[[], None], bool]] = {}
+        self._structures: dict[int, tuple[Owner, StructuralUpdate]] = {}
+        runtime._nodes[self.id] = self
+        self.owner._bindings.callback(self._release)
+
+    def _release(self) -> None:
+        del self.owner.runtime._nodes[self.id]
+        self.owner.runtime._tick.forget(self.id)
+        self._value, self._error = _EMPTY, None
+        self._sinks.clear()
+        self._structures.clear()
+        self._users.clear()
+
+    def __bool__(self) -> bool:
+        raise ReactiveError("A signal is a reference. Use signal() inside @derived.")
+
+    def __call__(self) -> T:
+        reader = evaluating.get()
+        if reader is not None and reader in reader.owner.runtime._path:
+            owner, inputs = reader.owner, reader._inputs
+        elif reader is None and (structural := structural_reads.get()) is not None:
+            branch, inputs = structural
+            owner = current_owner()
+            ancestor: Owner | None = self.owner
+            while ancestor is not None:
+                if ancestor is branch:
+                    raise ReactiveError(
+                        "A @view cannot read its own local signal to decide its structure. "
+                        "Move the signal above @view, use a nested @view, or pass the reference to a leaf."
+                    )
+                ancestor = ancestor.parent
+        elif reader is None and command_runtime.get() is self.owner.runtime:
+            return self.peek()
+        else:
+            raise ReactiveError("Use signal() inside @derived or @view, or signal.peek() for a snapshot.")
+        owner._check_source(self.owner)
+        self._pull()
+        inputs[self] = self.version
+        if self._value is _PENDING:
+            raise _Pending
+        return self._result()
+
+    def peek(self) -> T:
+        """Read the committed snapshot. Never silently omit a dependency."""
+        self.owner._check_live()
+        self.owner._check_access()
+        self.owner.runtime._check_thread()
+        if evaluating.get() is not None:
+            raise ReactiveError("Use signal() instead of peek() inside @derived.")
+        self._pull()
+        if self._value is _PENDING:
+            raise ReactiveError("This value is pending.")
+        return self._result()
+
+    def _result(self) -> T:
+        if self._error is not None:
+            # Raising the cached instance attaches the reader's traceback to
+            # it, pinning even disposed children and their captured payloads.
+            try:
+                failure = copy(self._error)
+            except Exception:  # noqa: BLE001 - custom exceptions need not be copyable
+                failure = self._error
+            if failure is self._error:
+                raise ReactiveError(f"Calculation {self.id} failed.") from self._error
+            raise failure
+        return cast(T, self._value)
+
+    def _pull(self) -> None:
+        """Sources are already current; a derived node validates its dependencies."""
+
+    def _diagnostics(self) -> dict[str, Any]:
+        """Only fixed-vocabulary metadata, never a value or exception."""
+        return {}
+
+    def _replace(self, value: object, error: Exception | None = None) -> bool:
+        if error is None and self._error is None and _same(self._value, value):
+            return False
+        self._value = value
+        self._error = error.with_traceback(None) if error is not None else None
+        self.version += 1
+        return True
+
+    @property
+    def status(self) -> str:
+        if self._error is not None:
+            return "failed"
+        if self._value is _PENDING:
+            return "pending"
+        return "cold" if self._value is _EMPTY else "ready"
+
+
+class State(Signal[T]):
+    def __init__(self, value: T) -> None:
+        super().__init__(value)
+        self._guards: list[tuple[Owner, Callable[[T], T]]] = []
+
+    def _guard(self, check: Callable[[T], T]) -> None:
+        owner = current_owner()
+        owner._check_source(self.owner)
+        entry = (owner, check)
+        self._guards.append(entry)
+        owner._bindings.callback(self._guards.remove, entry)
+
+    def set(self, value: T) -> None:
+        self.owner._check_live()
+        self.owner._check_access()
+        if command_runtime.get() is self.owner.runtime:
+            for owner, check in self._guards:
+                if not owner.suspended:
+                    value = check(value)
+        self.owner.runtime._write(self, value)
+
+
+class Derived(Signal[T]):
+    """Push marks a possible change. Pull proves it before running Python."""
+
+    kind = "derived"
+
+    def __init__(self, compute: Callable[[], T]) -> None:
+        if iscoroutinefunction(compute) or isasyncgenfunction(compute):
+            raise ReactiveError("@derived is synchronous; read an async source instead.")
+        super().__init__(_EMPTY)
+        self._compute: Callable[[], T] | None = compute
+        self._inputs: dict[Signal[Any], int] = {}
+        self._dirty = True
+        self.executions = 0
+        self.last_ns = 0
+
+    def _release(self) -> None:
+        for source in self._inputs:
+            source._users.discard(self)
+        self._inputs.clear()
+        self._compute = None
+        super()._release()
+
+    def _pull(self) -> None:
+        if not self._dirty:
+            return
+        if (turn := self.owner.runtime._turn) is not None:
+            turn.remember(self)
+        path = self.owner.runtime._path
+        if self in path:
+            # Do not install the back edge. Subscribe the failed read to the
+            # guards that led here so even the innermost node can recover.
+            chain = list(path)
+            cycle = chain[chain.index(self) :]
+            reader = evaluating.get()
+            if reader is not None:
+                for member in cycle:
+                    for source, version in member._inputs.items():
+                        if source not in path:
+                            reader._inputs.setdefault(source, version)
+            ids = " -> ".join(str(node.id) for node in (*cycle, self))
+            raise ReactiveError(f"Reactive dependency cycle: {ids}.")
+        path[self] = None
+        try:
+            # Validate in read order. If a branch guard changed, don't force
+            # the (possibly expensive or now invalid) abandoned branch.
+            if self.executions and not self._changed_input():
+                self.owner.runtime._tick.skipped.add(self.id)
+            else:
+                self._evaluate()
+            self._dirty = False
+        finally:
+            del path[self]
+
+    def _changed_input(self) -> bool:
+        for source, version in self._inputs.items():
+            if source in self.owner.runtime._path:
+                # Check the live branch, not a back edge from an older tick.
+                return True
+            source._pull()
+            if source.version != version:
+                return True
+        return False
+
+    def _read_stale(self) -> bool:
+        return any(source._stale for source in self._inputs)
+
+    def _evaluate(self) -> None:
+        compute = self._compute
+        if compute is None:
+            raise ReactiveError("Cannot evaluate a disposed calculation.")
+        previous, self._inputs = self._inputs, {}
+        token = evaluating.set(self)
+        start = perf_counter_ns()
+        try:
+            value = compute()
+            if isawaitable(value) or isasyncgen(value):
+                if iscoroutine(value):
+                    value.close()
+                raise ReactiveError("@derived must return a value, not an awaitable or async stream.")
+        except _Pending:
+            changed = self._replace(_PENDING)
+        except Exception as exc:  # noqa: BLE001 - cache and propagate application errors to readers
+            changed = self._replace(_EMPTY, exc)
+        else:
+            changed = self._replace(value)
+        finally:
+            self.last_ns = perf_counter_ns() - start
+            evaluating.reset(token)
+            # Even a pending or failed formula has inputs that can wake it up.
+            for source in previous.keys() - self._inputs.keys():
+                source._users.discard(self)
+            for source in self._inputs.keys() - previous.keys():
+                source._users.add(self)
+        # A revalidation can return the very same scalar. Publish the end
+        # of its stale state even when ordinary value equality cuts off.
+        stale = self.status == "ready" and self._read_stale()
+        if self._stale != stale:
+            self._stale = stale
+            if not changed:
+                self.version += 1
+                changed = True
+        self.executions += 1
+        tick = self.owner.runtime._tick
+        tick.evaluated.add(self.id)
+        if changed:
+            tick.changed.add(self.id)
+
+
+def watch(source: Signal[T], publish: Callable[[T], Any]) -> None:
+    """Bind one leaf to the current scope; suppress pending and unchanged values."""
+    observe(source, lambda: publish(source._result()))
+
+
+def observe(source: Signal[Any], notify: Callable[[], None], *, pending: bool = False) -> None:
+    """Schedule a renderer after stabilization, even if the new value is an error.
+
+    Unlike a value consumer, a renderer can replace a failed leaf with an error
+    and keep its binding, so a later valid input repairs that same leaf.
+    """
+    owner = current_owner()
+    owner._check_source(source.owner)
+    runtime = owner.runtime
+    key = next(runtime._ids)
+
+    def detach() -> None:
+        source._sinks.pop(key, None)
+        owner._deferred_sinks.pop(key, None)
+        runtime._sink_stamps.pop(key, None)
+
+    runtime._observe((key, source, owner, notify, pending))
+    source._sinks[key] = (owner, notify, pending)
+    owner._bindings.callback(detach)

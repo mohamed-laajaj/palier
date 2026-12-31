@@ -1,0 +1,634 @@
+"""Worker protocol: one thread per session, or one supervised process in isolated mode."""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import struct
+import sys
+import threading
+import time
+import traceback
+import uuid
+from pathlib import Path
+from typing import Any, BinaryIO
+
+from .dataset.parquet import source_revision as _file_revision
+from .errors import PalierError
+from .knobs import env_bool, env_int, env_str
+from .ui.jobs import WorkerLoop
+from .ui.screen import error_props
+from .ui.session import Program, ReactiveSession
+from .user import UserContext
+from .wire import _clean_utf8, _plain
+
+_PALIER_PKG_DIR = Path(__file__).parent.resolve()
+HEADER = struct.Struct(">II")
+MAX_FRAME = 1 << 30  # matches server/src/frames.rs MAX_FRAME (1 GiB)
+WATCH_EVERY = 0.4  # seconds
+
+
+class Pipe:
+    """Writes frames to the server. Shared by all session threads."""
+
+    def __init__(self, out: BinaryIO):
+        self._out, self._lock = out, threading.Lock()
+
+    def send(self, message: dict, blob: bytes = b"") -> int:
+        if len(blob) > MAX_FRAME:
+            raise PalierError(
+                f"Output payload ({len(blob) // (1024 * 1024)} MiB) exceeds the 1 GiB server frame limit."
+            )
+        try:
+            data = json.dumps(message, default=_plain, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            data = json.dumps(_clean_utf8(message), default=_plain, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        if len(data) > MAX_FRAME:
+            raise PalierError(
+                f"Serialized UI frame ({len(data) // (1024 * 1024)} MiB) exceeds the 1 GiB server frame limit."
+            )
+        with self._lock:
+            self._out.write(HEADER.pack(len(data), len(blob)) + data)
+            self._out.write(blob)
+            self._out.flush()
+        return HEADER.size + len(data) + len(blob)
+
+
+class Runner(threading.Thread):
+    """Owns one session. Messages wait in a queue while the script runs."""
+
+    def __init__(
+        self,
+        sid: str,
+        program: Program,
+        pipe: Pipe,
+        user: UserContext | None = None,
+        on_watch_file=None,
+        telemetry_log: str = "",
+        trace_id: str | None = None,
+        on_exit=None,
+        restore=None,
+        query=None,
+    ):
+        super().__init__(daemon=True, name=f"session-{sid[:6]}")
+        self.sid, self.pipe = sid, pipe
+        self._on_exit = on_exit
+        self._closed = threading.Event()
+        self._telemetry_log = telemetry_log
+        self.trace_id: str | None = trace_id
+        self.inbox: queue.Queue = queue.Queue(maxsize=512)
+        self.session = ReactiveSession(
+            program, self._emit, user=user, on_watch_file=on_watch_file,
+            wake=self._wake, inspect=env_bool("PALIER_INSPECT"), restore=restore, query=query,
+        )
+        self.generation = uuid.uuid4().hex
+        self.revision = 0
+        self._restoring = restore is not None
+        self._background = False
+        self._input_floor = 0
+        self._event_id: str | None = None
+        from .ui.remote import RemoteReads
+        self.reads = RemoteReads(self._emit)
+
+    def _wake(self) -> None:
+        self.enqueue("ready", None)
+
+    def _emit(self, op: dict) -> int:
+        blob = op.get("blob") or b""
+        return self.pipe.send({**{k: v for k, v in op.items() if k != "blob"}, "sid": self.sid}, blob)
+
+    def enqueue(self, kind: str, payload: Any) -> bool:
+        """Bound queued work. Never merge intents with different revisions."""
+        with self.inbox.mutex:
+            q = self.inbox.queue
+            cap = self.inbox.maxsize
+            if cap <= 0 or len(q) < cap:
+                q.append((kind, payload))
+                self.inbox.unfinished_tasks += 1
+                self.inbox.not_empty.notify()
+                return True
+            if kind == "resume" and payload is None and any(k in ("resume", "events") for k, _ in q):
+                return True
+            # Shed a redundant 'resume' slot to make room while keeping all discrete actions intact.
+            for idx, (k, _v) in enumerate(q):
+                if k == "resume" and _v is None:
+                    del q[idx]
+                    q.append((kind, payload))
+                    self.inbox.not_empty.notify()
+                    return True
+            return False
+
+    def _decode_events(self, payload: Any) -> dict:
+        if isinstance(payload, tuple):
+            payload, trace_id = payload
+            if trace_id:
+                self.trace_id = trace_id
+        return payload
+
+    def _native(self) -> dict:
+        stamp = {"v": 1, "generation": self.generation, "revision": self.revision, "event": self._event_id}
+        if self._background:
+            stamp["background"] = True
+        if self.session.pending:
+            stamp["pending"] = True
+        return stamp
+
+    def _events(self, values: dict) -> None:
+        stamp = values.pop("__palier_event__", None) if isinstance(values, dict) else None
+        if not isinstance(stamp, dict):
+            self._reject("stale_view")
+            return
+        if type(stamp.get("v")) is not int or stamp.get("v") != 1:
+            self._reject("protocol_version")
+            return
+        ident, base = stamp.get("id"), stamp.get("base")
+        # Only replayable controls may cross a background publication or
+        # complete an interrupted pass. Commands still need a committed view.
+        if not (
+            isinstance(ident, str) and 1 <= len(ident) <= 96
+            and (not self.session.last_cancelled or self.session.replayable(values))
+            and stamp.get("generation") == self.generation
+            and type(base) is int
+            and (base == self.revision or
+                 (self._input_floor <= base < self.revision and self.session.replayable(values)))
+        ):
+            self._reject("stale_view")
+            return
+        self._event_id = ident
+        try:
+            try:
+                changes = self.session.prepare(values, intent=ident)
+            except ValueError:
+                self._reject("invalid_input")
+                return
+            self._timed(self.session.update, changes)
+        finally:
+            self._event_id = None
+
+    def _reject(self, reason: str) -> None:
+        self._emit({"op": "run", "busy": False, "native": self._native(), "rejected": reason})
+
+    def mark_closed(self) -> None:
+        """Immediately stop processing any queued events after eviction/close."""
+        self._closed.set()
+        self.session.cancel()
+        try:
+            self.inbox.put_nowait(("close", None))
+        except queue.Full:
+            # Evict queued events so the shutdown sentinel is never blocked.
+            while True:
+                try:
+                    self.inbox.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                self.inbox.put_nowait(("close", None))
+            except queue.Full:
+                pass  # ok: runner will observe self._closed on next wakeup
+
+    def run(self) -> None:
+        try:
+            if not self._closed.is_set():
+                self._timed(self.session.run)
+            while not self._closed.is_set():
+                if self.inbox.empty() and self.session.ready:
+                    # The bounded inbox may have been full at wake-up.
+                    kind, value = "ready", None
+                else:
+                    kind, value = self.inbox.get()
+                if self._closed.is_set() or kind == "close":
+                    break
+                if kind == "events":
+                    self._events(self._decode_events(value))
+                elif kind == "upload" and isinstance(value, tuple):
+                    self._upload(*value)
+                elif kind == "ready" and self.session.ready:
+                    self._background = True
+                    try:
+                        if self.session.pump_chat():
+                            self._timed(self.session.mount_blocks, chat_mount=True)
+                        if self.session.screen and self.session.screen.jobs.ready:
+                            self._timed(self.session.drain)
+                    finally:
+                        self._background = False
+                elif kind == "pause":
+                    self.session.pause()
+                elif kind == "resume" and (value is not None or self.session.last_cancelled or self.session.paused):
+                    self._timed(self.session.resume, value)
+                elif kind == "reload":
+                    self._timed(self.session.reload, value)
+        finally:
+            try:
+                self.session.program.broker.worker.submit(self.reads.close)
+                self.session.close()
+            finally:
+                if self._on_exit is not None:
+                    self._on_exit(self.sid, self)
+
+    def _upload(self, message: dict, blob: bytes) -> None:
+        from .ui.extras import UploadedFile
+
+        ident = message["id"]
+        token = ident.partition("-")[0]
+        screen = self.session.screen
+        try:
+            if "path" in message:
+                blob = Path(message["path"]).read_bytes()
+            if screen and (stage := screen.uploads.get(token)):
+                stage(ident, UploadedFile(message["name"], message["mime"], blob))
+        except OSError:
+            pass  # The session was evicted and its spool file has been removed.
+        finally:
+            self._emit({"op": "upload_freed", "bytes": len(blob), "file_id": ident})
+
+    def _timed(self, action, *args, chat_mount: bool = False) -> None:
+        self.session.begin_run()
+        stamp = self._native()
+        if chat_mount:
+            stamp["chat_mount"] = True
+        self._emit({"op": "run", "busy": True, "native": stamp})
+        start = time.perf_counter()
+        try:
+            action(*args)
+        except Exception:  # noqa: BLE001 - contain app failures in this session
+            self.session.last_cancelled = True
+            traceback.print_exc()
+        finally:
+            base = self.revision
+            if not self.session.last_cancelled:
+                self.revision += 1
+                if not self._background:
+                    self._input_floor = self.revision
+            done = {
+                "op": "run",
+                "busy": False,
+                "cancelled": self.session.last_cancelled,
+                "ms": round((time.perf_counter() - start) * 1000, 1),
+                "native": {**self._native(), "base": base},
+                **self.session.stats(),
+            }
+            if self._restoring:
+                done["restored"] = not self.session.last_cancelled
+                self._restoring = False
+            if not self.session.last_cancelled and env_bool("PALIER_WORKER_CHECKPOINT"):
+                saved = self.session.checkpoint()
+                self._emit({"op": "checkpoint", "state": saved if len(json.dumps(saved)) <= 65536 else None})
+            self._emit(done)
+            if self._telemetry_log:
+                self._log_telemetry(done)
+
+    def _log_telemetry(self, done: dict[str, Any]) -> None:
+        """Append local FinOps JSONL line (mode 0600, O_NOFOLLOW, 10 MiB rotation)."""
+        try:
+            log_path = Path(self._telemetry_log)
+            try:
+                st_info = os.lstat(log_path)
+                if os.path.islink(log_path):
+                    return  # refuse symlink target
+                if st_info.st_size >= 10 * 1024 * 1024:
+                    os.replace(log_path, log_path.with_name(log_path.name + ".1"))
+            except FileNotFoundError:
+                pass  # ok: first telemetry write creates the file
+            entry = {
+                "ts": round(time.time(), 3),
+                "sid": self.sid[:8],
+                "user": self.session.user.id or None,
+                "ms": done["ms"],
+                "ran": done["ran"],
+                "visited": done["visited"],
+                "total": done["total"],
+                "cancelled": self.session.last_cancelled,
+            }
+            if self.trace_id:
+                entry["trace_id"] = self.trace_id
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self._telemetry_log, flags, 0o600)
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                os.write(fd, (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass  # deliberate: telemetry logging is best-effort and never breaks runs
+
+
+def _project_path(path: Path, project_root: Path) -> bool:
+    """Apply the same exclusions to module files and package search paths."""
+    try:
+        rp = path.resolve()
+        rr = project_root.resolve()
+        if not rp.is_relative_to(rr) or rp.is_relative_to(_PALIER_PKG_DIR):
+            return False
+        excluded = {".venv", "venv", "site-packages", "dist-packages", "__pycache__", ".git"}
+        if excluded.intersection(rp.relative_to(rr).parts):
+            return False
+        # A project may contain several virtual environments of arbitrary names.
+        folder = rp if rp.is_dir() else rp.parent
+        while folder != rr and folder != folder.parent:
+            if (folder / "pyvenv.cfg").is_file():
+                return False
+            folder = folder.parent
+        return True
+    except (OSError, RuntimeError):
+        return False
+
+
+def is_local_project_file(path: Path, project_root: Path) -> bool:
+    return path.suffix == ".py" and path.is_file() and _project_path(path, project_root)
+
+
+class Worker:
+    def __init__(self, path: Path, pipe: Pipe):
+        self.path, self.pipe = path, pipe
+        self.watching = "PALIER_WATCH" not in os.environ or env_bool("PALIER_WATCH")
+        self.telemetry_log = env_str("PALIER_TELEMETRY_LOG")
+        self._extra_watched: dict[Path, tuple[int, ...] | None] = {}
+        self.runners: dict[str, Runner] = {}
+        self._restarting = threading.Lock()
+        self._async_worker = WorkerLoop()
+        self.program = Program.load(path, worker=self._async_worker)
+
+    def watch_file(self, path: Path) -> None:
+        if not self.watching:
+            return
+        try:
+            # Keep the application path, not the current target of a symlink.
+            candidate = path.absolute()
+            self._extra_watched.setdefault(candidate, _file_revision(candidate))
+        except OSError:
+            pass  # ok: best-effort file watcher registration
+
+    def _restart(self) -> None:
+        """A new revision owns a fresh query broker and a new tree per session."""
+        with self._restarting:
+            self._evict_local_modules()
+            try:
+                self.program = Program.load(self.path, worker=self._async_worker)
+            except (ValueError, OSError) as exc:
+                # A bad edit must stop serving the old data, not the watcher.
+                self.program = Program(self.path, self.program.project, None, error_props(exc))
+            self.pipe.send({"op": "invalidate", "sid": "*"})
+            for runner in list(self.runners.values()):
+                runner.inbox.put(("reload", self.program))
+
+    def _on_runner_exit(self, sid: str, runner: Runner) -> None:
+        if self.runners.get(sid) is runner:
+            self.runners.pop(sid, None)
+
+    def handle(self, message: dict, blob: bytes = b"") -> None:
+        sid, kind = message["sid"], message["type"]
+        if kind == "invalidate":
+            # A sibling worker already notified Rust. Do not echo the broadcast.
+            return
+        if kind == "remote":
+            request = message["request"]
+            runner = self.runners.get(sid)
+            if runner is not None:
+                screen = runner.session.screen
+                handle = screen.results.get(request["ref"]) if screen else None
+                if runner.session.program.broker.worker.submit(runner.reads.serve, request, handle):
+                    return
+            # Session teardown can race an already authorized HTTP request.
+            # Resolve the credit immediately instead of waiting for a timeout.
+            if request["op"] != "export_cancel":
+                self.pipe.send({"sid": sid, "op": "remote", "id": request["id"],
+                                "params": {"error": "expired", "done": True}})
+            return
+        if kind == "open":
+            previous = self.runners.pop(sid, None)
+            if previous is not None:
+                previous.mark_closed()
+            user_ctx = UserContext.from_dict(message.get("user")) if message.get("user") else UserContext()
+            self.runners[sid] = Runner(
+                sid,
+                self.program,
+                self.pipe,
+                user=user_ctx,
+                on_watch_file=self.watch_file,
+                telemetry_log=self.telemetry_log,
+                trace_id=message.get("trace_id"),
+                on_exit=self._on_runner_exit,
+                query=message.get("query"),
+                restore=message.get("restore") if env_bool("PALIER_WORKER_CHECKPOINT") else None,
+            )
+            self.runners[sid].start()
+        elif sid in self.runners:
+            runner = self.runners[sid]
+            if kind == "close":
+                del self.runners[sid]
+                runner.mark_closed()
+                return
+            if kind == "chat_stop":
+                screen = runner.session.screen
+                if screen and screen.chat:
+                    screen.chat.stop(message["conversation"], message["run"])
+                return
+            if kind == "cancel":
+                runner.session.cancel()
+                runner.enqueue("pause", None)
+                return
+            if kind == "upload":
+                if not runner.enqueue(kind, (message, blob)):
+                    size = Path(message["path"]).stat().st_size if "path" in message else len(blob)
+                    runner._emit({"op": "upload_freed", "bytes": size, "file_id": message["id"]})
+                return
+            if kind not in ("events", "resume"):
+                return
+            values = message.get("values") or {}
+            payload = (values, message.get("trace_id")) if kind == "events" else message.get("values")
+            if not runner.enqueue(kind, payload):
+                runner.pipe.send({
+                    "op": "toast",
+                    "sid": sid,
+                    "body": "Session event queue is full; action was not queued. Please retry.",
+                    "icon": "⚠️",
+                })
+                runner.pipe.send({"op": "run", "sid": sid, "busy": False, "rejected": "queue_full"})
+
+    def _watched_snapshot(self) -> dict[Path, int | tuple[int, ...] | None]:
+        """Track the project config, script, themes and local imports."""
+        # Cache negative lookups too: almost all modules live in the venv.
+        # Do not keep module objects alive, or accumulate unloaded names.
+        if not hasattr(self, "_watch_root"):
+            self._watch_root = self.path.parent.resolve()
+            self._module_paths: dict[str, tuple[str, Path | None]] = {}
+        root = self._watch_root
+        config = root / "palier.toml"
+        files: dict[Path, int | tuple[int, ...] | None] = {}
+        try:
+            files[self.path] = self.path.stat().st_mtime_ns
+        except OSError:
+            pass
+        for candidate in list(self._extra_watched):
+            # Same replacement detection as named sources, including a file
+            # created after the first unsuccessful mount.
+            files[candidate] = _file_revision(candidate)
+        # Atomic replacements can preserve size and mtime (e.g. a checkout).
+        # The project file is tiny; compare its actual contents, including
+        # creation/deletion, rather than relying solely on stat timestamps.
+        try:
+            if os.environ.get("PALIER_STUDIO_ORIGIN"):
+                # The Studio frame previews the saved CSS itself. A theme
+                # change must not re-run the script or discard its selection.
+                # Still reload on data changes and invalid configurations.
+                from .config import load_project
+                try:
+                    project = load_project(self.path)
+                    files[config] = hash((project.sources, project.warehouses))
+                except ValueError:
+                    files[config] = hash(config.read_bytes())
+            else:
+                files[config] = hash(config.read_bytes())
+        except OSError:
+            files[config] = -1
+        modules = sys.modules.copy()
+        for name in self._module_paths.keys() - modules.keys():
+            del self._module_paths[name]
+        for name, module in modules.items():
+            filename = getattr(module, "__file__", None)
+            if not isinstance(filename, str) or not filename:
+                self._module_paths.pop(name, None)
+                continue
+            if not os.path.isabs(filename):
+                filename = os.path.abspath(filename)
+            cached = self._module_paths.get(name)
+            if cached is None or cached[0] != filename:
+                candidate = Path(filename)
+                path = candidate if is_local_project_file(candidate, root) else None
+                self._module_paths[name] = filename, path
+            else:
+                path = cached[1]
+            if path is not None:
+                files[path] = _file_revision(path)
+        return files
+
+    def _evict_local_modules(self) -> None:
+        """Remove local project modules/packages from `sys.modules` so reload imports fresh code."""
+        root = self.path.parent.resolve()
+        to_drop: list[str] = []
+        for name, mod in list(sys.modules.items()):
+            if name in ("__main__", "palier") or name.startswith("palier."):
+                continue
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file:
+                if is_local_project_file(Path(mod_file), root):
+                    to_drop.append(name)
+                continue
+            # Only namespace packages lack __file__. Never evict a shared
+            # namespace if one of its portions is installed outside the app.
+            mod_paths = getattr(mod, "__path__", None)
+            if mod_paths and all(_project_path(Path(mp), root) for mp in mod_paths):
+                to_drop.append(name)
+        for name in to_drop:
+            sys.modules.pop(name, None)
+
+    def watch(self) -> None:
+        """Reload every session when the script, config, or any imported local module changes on disk."""
+        def revisions():
+            project = self.program.project
+            return tuple(_file_revision(Path(project.root) / file) for _, file in project.sources)
+
+        seen = self._watched_snapshot()
+        seen.update(self._extra_watched)
+        inputs = revisions()
+        while True:
+            time.sleep(WATCH_EVERY)
+            try:
+                now = self._watched_snapshot()
+                if not now or self.path not in now:
+                    continue  # editors replace files atomically: wait for it to return
+                # A session can open and its file be replaced between two
+                # polls. Compare first sightings with the pre-read revision.
+                for path, revision in list(self._extra_watched.items()):
+                    if path in now:
+                        seen.setdefault(path, revision)
+                # Detect modified mtimes OR removed watched files (newly imported files just join `seen`).
+                changed = any(
+                    (p not in now) or (now[p] != mtime)
+                    for p, mtime in seen.items()
+                )
+                latest = revisions()
+                seen = now
+                if changed or inputs != latest:
+                    self._restart()
+                    inputs = revisions()
+            except OSError:
+                continue  # editors replace files: it will be back
+
+
+def _read_exact(source: BinaryIO, n: int) -> bytes:
+    """Read exactly `n` bytes from `source`, looping over short reads until EOF."""
+    if n == 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = source.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_frame(source: BinaryIO) -> tuple[dict, bytes] | None:
+    """Read one symmetric IPC frame (`>II` + strict UTF-8 JSON object + blob)."""
+    header = _read_exact(source, HEADER.size)
+    if not header:
+        return None
+    if len(header) < HEADER.size:
+        raise EOFError("truncated frame header")
+    length, blob_length = HEADER.unpack(header)
+    if length > MAX_FRAME or blob_length > MAX_FRAME:
+        raise ValueError("frame too large")
+    data = _read_exact(source, length)
+    if len(data) < length:
+        raise EOFError("truncated frame payload")
+    blob = _read_exact(source, blob_length) if blob_length else b""
+    if len(blob) < blob_length:
+        raise EOFError("truncated frame blob")
+    text = data.decode("utf-8")
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("frame JSON must be an object")  # noqa: TRY004 - malformed wire data
+    return parsed, blob
+
+
+def _isolate_sessions() -> bool:
+    if os.environ.get("PALIER_ISOLATE_SESSIONS", "").strip():
+        return env_bool("PALIER_ISOLATE_SESSIONS")
+    return env_int("PALIER_RUN_TIMEOUT_S") > 0
+
+
+def main() -> None:
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    path = Path(sys.argv[1]).resolve()
+    # Frames own the real stdout. Whatever the app prints goes to the console.
+    pipe = Pipe(os.fdopen(os.dup(1), "wb"))
+    os.dup2(2, 1)
+    sys.path.insert(0, str(path.parent))
+    if _isolate_sessions():
+        from .isolation import Supervisor
+
+        supervisor = Supervisor(path, pipe)
+        handle = supervisor.handle
+    else:
+        supervisor = None
+        worker = Worker(path, pipe)
+        handle = worker.handle
+        if worker.watching:
+            threading.Thread(target=worker.watch, daemon=True, name="watch").start()
+    if env_bool("PALIER_WORKER_HELLO"):
+        pipe.send({"op": "ready", "sid": "*"})
+    try:
+        while (frame := read_frame(sys.stdin.buffer)) is not None:
+            handle(*frame)
+    finally:
+        if supervisor is not None:
+            supervisor.close()
+
+
+if __name__ == "__main__":
+    main()

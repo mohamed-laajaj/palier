@@ -1,0 +1,82 @@
+# Palier
+
+[English](../../README.md) · [Historique](CHANGELOG.md) · [Migration](MIGRATION.md)
+
+Créez une application de données en Python. Palier monte un graphe réactif par session. Quand une valeur change, seuls les résultats qui en dépendent sont actualisés. Le serveur Rust fournit les vues, les tableaux et les téléchargements.
+
+Enregistrez ce fichier sous `app.py` :
+
+```python
+import palier as p
+
+p.page(title="Devis", locale="fr")
+p.title("Simulateur de devis")
+quantity = p.slider("Quantité", 1, 100, 4, key="n")
+price = p.number("Prix unitaire (€)", 25, min=0)
+total = p.derived(lambda: quantity() * price())
+p.metric("Montant", total, format="EUR")
+```
+
+Lancez `palier run app.py`. Passez la quantité à 7 : le montant atteint **175,00 €** sans recréer le titre ni les contrôles. Sur la boucle locale, `palier run --inspect app.py` montre les dépendances recalculées.
+
+## Installation
+
+Utilisez un environnement virtuel Python 3.11 ou plus récent. Pour compiler depuis les sources de la version 1.0.0, installez Rust puis lancez :
+
+```sh
+git clone --branch v1.0.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
+cd palier
+python -m pip install ".[data,duckdb,plotly]"
+```
+
+Si vous avez déjà la roue adaptée à votre plateforme, installez-la avec `python -m pip install ./palier-1.0.0-*.whl`. Elle inclut le serveur et ne nécessite pas Rust.
+
+Arrow est fourni avec le paquet de base. Ajoutez `data` pour Polars, `duckdb` pour le SQL local, `postgres` ou `bigquery` pour l’entrepôt correspondant, `bigquery-storage` pour Storage Read et `plotly` pour les figures Plotly. `remote` reste un alias des dépendances DuckDB.
+
+## Langue et présentation
+
+Par défaut, Palier s’ouvre en anglais, même avec un navigateur français. Pour lancer les exemples en français, créez un fichier `palier.toml` à côté des scripts :
+
+```toml
+[ui]
+locale = "fr-FR"
+theme = "contrast"
+```
+
+La page est prioritaire. Utilisez `p.locale()` pour vos libellés. Les valeurs des données, les clés, les requêtes SQL et les réponses des modèles ne sont pas traduites. Les thèmes sont `default`, `contrast`, `editorial` ou un fichier CSS. [Palier Studio](STUDIO.md) permet d’essayer puis d’enregistrer un thème.
+
+## Utilisation
+
+- Lisez les signaux dans `@p.derived` pour un calcul ou `@p.view` pour la structure. Utilisez `p.query` et `p.stream` pour lire, `p.command` pour écrire. [Guide du moteur](REACTIVITY.txt).
+- `p.navigation` et `p.tabs(..., lazy=True)` démontent les panneaux quittés, sauf avec `keep_alive=True`. Dans ce cas, les panneaux visités sont conservés et suspendus.
+- `p.table(..., row_key="id")` donne une sélection stable. `p.download(..., data=table.filtered)` reprend la recherche et le tri du tableau. [Grandes tables SQL](REMOTE_TABLES.md).
+- `p.chat` délègue les réponses à votre fonction. Les démos utilisent des calculs et des flux simulés, sans fournisseur requis. [Guide du chat](CHAT.md).
+
+```sh
+palier init mon_app --template quote
+palier run mon_app/app.py
+palier theme mon_app/app.py
+palier theme -o editeur.html
+palier export html mon_app/app.py --param n=7 --strict -o devis.html
+palier docs --llm
+palier docs --json
+```
+
+L’export HTML crée une session anonyme et embarque les données affichées, les graphiques natifs, les polices et les figures Plotly utilisées. Il ne lance pas les commandes et ne reprend pas une conversation ouverte. Vérifiez le contenu avant diffusion. [Limites de confiance](THREAT_MODEL.md).
+
+## Exemples disponibles dans les sources
+
+Dans le dépôt, lancez `palier run examples/reactive/<fichier>`. La roue n’installe pas ces scripts. Toutes les données sont fictives.
+
+| Exemples | Parcours | Option |
+|---|---|---|
+| `app.py`, `reservations.py` | Devis et réservation concurrente dans SQLite | Base |
+| `sales.py`, `retail.py`, `exploration.py` | CSV, filtres en cascade et onglets | `data` |
+| `sales_channels.py`, `charts.py` | [Huit graphiques natifs](CHARTS.md) et vues liées | `data` |
+| `billing_dashboard.py`, `account_portfolio.py` | 500 000 factures, détail et fichiers | `data` |
+| `billing_comparison.py`, `revenue_investigation.py` | Isoler le changement de rattachement d’Island à Central en août | `data` |
+| `orders_sql.py` | Trois millions de commandes générées | `duckdb` |
+| `chat.py`, `chat_actions.py`, `chat_history.py` | Devis, confirmations et historique local | Base |
+| `chat_analytics.py`, `chat_integrations.py`, `chat_sales.py` | Tableaux, flux simulés et calcul SQL | `data` ; `duckdb` pour les ventes |
+
+Pour contribuer, installez `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` puis lancez `bash scripts/devloop.sh --full`. Pour construire les distributions : `uv run --no-project tools/native/build_wheel.py`. Les tests de navigateur nécessitent Playwright, Chromium et WebKit.

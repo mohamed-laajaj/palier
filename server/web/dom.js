@@ -1,0 +1,241 @@
+// Small DOM helpers. Text always goes through text nodes, never through HTML.
+
+export const french = () => (document.documentElement?.dataset?.locale || "en").split("-")[0] === "fr";
+
+// A transient reading cursor, scoped to a single chart identity. No wire event,
+// no selection, and no association just because two columns have the same name.
+const previews = new Map();
+export function categoryPreview(id, paint) {
+  const group = previews.get(id) ?? { views: new Set(), owner: null, value: null };
+  previews.set(id, group);
+  group.views.add(paint);
+  function show(value) {
+    if (value == null && group.owner !== paint) return;
+    group.owner = value == null ? null : paint;
+    if (group.value === value) return;
+    group.value = value;
+    for (const draw of group.views) draw(value);
+  }
+  return {
+    show, repaint: () => paint(group.value),
+    close() {
+      group.views.delete(paint);
+      show(null);
+      if (!group.views.size) previews.delete(id);
+    },
+  };
+}
+
+export function h(tag, attrs = {}, ...children) {
+  const svg = SVG_TAGS.has(tag);
+  const node = svg ? document.createElementNS("http://www.w3.org/2000/svg", tag) : document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value === null || value === undefined || value === false) continue;
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else if (name === "style") {
+      for (const [k, v] of Object.entries(value)) {
+        if (k.startsWith("--")) node.style.setProperty(k, v);
+        else node.style[k] = v;
+      }
+    }
+    else if (name === "value" || name === "checked" || name === "disabled") node[name] = value;
+    else node.setAttribute(name, value === true ? "" : value);
+  }
+  node.append(...children.flat().filter((c) => c !== null && c !== undefined));
+  return node;
+}
+
+const SVG_TAGS = new Set(["svg", "g", "path", "line", "rect", "circle", "text", "defs", "linearGradient", "stop"]);
+
+const SHORTCODES = {
+  earth_americas: "🌎", earth_africa: "🌍", earth_asia: "🌏", globe_with_meridians: "🌐",
+  chart_with_upwards_trend: "📈", chart_with_downwards_trend: "📉", bar_chart: "📊",
+  sparkles: "✨", rocket: "🚀", fire: "🔥", warning: "⚠️", bulb: "💡", memo: "📝",
+  mag: "🔍", white_check_mark: "✅", x: "❌", info: "ℹ️", star: "⭐", sunny: "☀️",
+  cloud: "☁️", rain_cloud: "🌧️", umbrella: "☔", snowflake: "❄️", thermometer: "🌡️",
+};
+
+const MD_COLORS = {
+  red: "#d93025", orange: "#f16e00", yellow: "#b8860b", green: "#188038",
+  blue: "#1a73e8", violet: "#8a2c62", gray: "#6b7280", grey: "#6b7280",
+  primary: "var(--accent, #f16e00)",
+};
+const MD_BG_COLORS = {
+  red: "rgba(217,48,37,0.14)", orange: "rgba(241,110,0,0.14)", yellow: "rgba(184,134,11,0.16)",
+  green: "rgba(24,128,56,0.14)", blue: "rgba(26,115,232,0.14)", violet: "rgba(138,44,98,0.14)",
+  gray: "rgba(107,114,128,0.16)", grey: "rgba(107,114,128,0.16)", primary: "rgba(241,110,0,0.14)",
+};
+
+const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\w])__[^_\s][^_]*?__(?![\w]))|(~~[^~]+~~)|(\*[^*\s][^*]*?\*)|((?<![\w])_[^_\s][^_]*?_(?![\w]))|(!\[[^\]]*\]\([^)\s]+\))|(\[[^\]]+\]\([^)\s]+\))|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])|(\$(?!\s)[^$\n]+?(?<!\s)\$)|(:[a-z0-9_+-]+:)/g;
+
+function safeLink(url) {
+  try {
+    return ["http:", "https:", "mailto:"].includes(new URL(url, location.href).protocol);
+  } catch {
+    return false;
+  }
+}
+
+export function inline(text, images = true, depth = 0) {
+  if (depth >= 12) return [text];
+  const nested = value => inline(value, images, depth + 1);
+  const out = [];
+  let last = 0;
+  for (const match of text.matchAll(INLINE)) {
+    out.push(text.slice(last, match.index));
+    const [token] = match;
+    if (match[1]) out.push(h("code", {}, token.slice(1, -1)));
+    else if (match[2] || match[3]) out.push(h("strong", {}, ...nested(token.slice(2, -2))));
+    else if (match[4]) out.push(h("del", {}, ...nested(token.slice(2, -2))));
+    else if (match[5] || match[6]) out.push(h("em", {}, ...nested(token.slice(1, -1))));
+    else if (match[7]) {
+      const [, alt, url] = token.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      out.push(images && safeLink(url) ? h("img", { src: url, alt, class: "md-img", loading: "lazy" }) : alt);
+    } else if (match[8]) {
+      const [, label, url] = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      if (!images && !/^https?:\/\//i.test(url)) out.push(label);
+      else if (url.startsWith("#")) out.push(h("a", { href: url }, label));
+      else out.push(safeLink(url) ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, label) : label);
+    } else if (match[9]) {
+      const m = token.match(/^:([a-z]+)(-background)?\[([^\]]+)\]$/);
+      if (m) {
+        const [, cname, isBg, body] = m;
+        if (cname === "rainbow") {
+          out.push(h("span", { class: isBg ? "md-badge md-rainbow-bg" : "md-rainbow" }, ...nested(body)));
+        } else {
+          const style = isBg
+            ? { background: MD_BG_COLORS[cname], color: MD_COLORS[cname], padding: "0 4px", borderRadius: "4px" }
+            : { color: MD_COLORS[cname] };
+          out.push(h("span", { class: isBg ? "md-badge" : "md-color", style }, ...nested(body)));
+        }
+      } else {
+        out.push(token);
+      }
+    } else if (match[10]) {
+      out.push(h("span", { class: "md-math" }, token.slice(1, -1)));
+    } else if (match[11]) {
+      const glyph = SHORTCODES[token.slice(1, -1)];
+      out.push(glyph ?? token);
+    }
+    last = match.index + token.length;
+  }
+  out.push(text.slice(last));
+  return out.filter((part) => part !== "");
+}
+
+export function splitTableRow(line) {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+export function isTableSep(line) {
+  const cells = splitTableRow(line);
+  return cells.length >= 1 && cells.every((c) => /^:?-{1,}:?$/.test(c));
+}
+
+export function colAlign(cell) {
+  if (cell.startsWith(":") && cell.endsWith(":")) return "center";
+  if (cell.endsWith(":")) return "right";
+  return null;
+}
+
+/** The useful part of Markdown: headings, tables, lists, quotes, code, colors, inline marks. */
+export function markdown(source) {
+  const out = [];
+  const lines = source.split("\n");
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    const item = /^\s*([-*]|\d+\.)\s+/;
+    if (!line.trim()) {
+      i++;
+    } else if (line.startsWith("```")) {
+      const end = lines.findIndex((l, j) => j > i && l.startsWith("```"));
+      const stop = end < 0 ? lines.length : end;
+      out.push(h("pre", {}, h("code", {}, lines.slice(i + 1, stop).join("\n"))));
+      i = stop + 1;
+    } else if (heading) {
+      out.push(h(`h${Math.min(6, heading[1].length)}`, {}, ...inline(heading[2])));
+      i++;
+    } else if (/^(-{3,}|\*{3,})$/.test(line.trim())) {
+      out.push(h("hr"));
+      i++;
+    } else if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const aligns = splitTableRow(lines[i + 1]).map(colAlign);
+      const thead = h("thead", {}, h("tr", {}, ...headers.map((c, idx) =>
+        h("th", aligns[idx] ? { style: { textAlign: aligns[idx] } } : {}, ...inline(c)))));
+      const tbody = h("tbody");
+      i += 2;
+      for (; i < lines.length && lines[i].trim() && lines[i].includes("|"); i++) {
+        const cells = splitTableRow(lines[i]);
+        tbody.append(h("tr", {}, ...headers.map((_, idx) =>
+          h("td", aligns[idx] ? { style: { textAlign: aligns[idx] } } : {}, ...inline(cells[idx] ?? "")))));
+      }
+      out.push(h("table", { class: "md-table" }, thead, tbody));
+    } else if (item.test(line)) {
+      const ordMatch = line.match(/^\s*(\d+)\.\s+/);
+      const startNum = ordMatch ? Number(ordMatch[1]) : null;
+      const list = h(ordMatch ? "ol" : "ul", startNum && startNum !== 1 ? { start: String(startNum) } : {});
+      for (; i < lines.length && item.test(lines[i]); i++) {
+        const text = lines[i].replace(item, "");
+        const task = text.match(/^\[([ xX])\]\s+(.*)$/);
+        if (task) {
+          list.append(h("li", { class: "md-task" },
+            h("input", { type: "checkbox", checked: task[1].toLowerCase() === "x", disabled: true }),
+            " ",
+            ...inline(task[2])));
+        } else {
+          list.append(h("li", {}, ...inline(text)));
+        }
+      }
+      out.push(list);
+    } else {
+      const quote = line.startsWith(">");
+      const block = [];
+      for (
+        ;
+        i < lines.length && lines[i].trim() && lines[i].startsWith(">") === quote && !item.test(lines[i])
+        && !lines[i].startsWith("```")
+        && !/^(#{1,6})\s+/.test(lines[i])
+        && !/^(-{3,}|\*{3,})$/.test(lines[i].trim())
+        && !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]));
+        i++
+      ) {
+        block.push(lines[i].replace(/^>\s?/, ""));
+      }
+      out.push(h(quote ? "blockquote" : "p", {}, ...inline(block.join("\n"))));
+    }
+  }
+  return out;
+}
+
+export const numberLocale = () => document.documentElement.dataset.numbers || (french() ? "fr-FR" : "en-US");
+
+// Keep every digit (including decimal trailing zeroes and integral values above
+// 2**53). Authored strings, dates, IDs and explicit Python formats are opaque.
+export function metricNumber({value, number_kind}, locale = numberLocale()) {
+  if (!locale || !number_kind) return value;
+  const euros = number_kind === "EUR";
+  const raw = euros ? value.replace(/[\u202f ]/g, "").replace("€", "").replace(",", ".") : value;
+  if (!/^-?\d+(\.\d+)?$/.test(raw)) return value;
+  const [whole, fraction] = raw.split(".");
+  const fr = locale === "fr-FR";
+  return whole.replace(/\B(?=(\d{3})+(?!\d))/g, fr ? "\u202f" : ",") +
+    (fraction ? (fr ? "," : ".") + fraction : "") + (euros ? " €" : "");
+}
+
+export const number = (value, digits = 2) =>
+  new Intl.NumberFormat(numberLocale(),
+    { maximumFractionDigits: digits }).format(value).replace(/\u202f/g, "\u00a0");
+
+/** The color a CSS variable stands for right now, for libraries that cannot read variables. */
+export function color(variable) {
+  const probe = h("i", { hidden: true, style: { color: `var(${variable})` } });
+  document.body.append(probe);
+  const value = getComputedStyle(probe).color;
+  probe.remove();
+  return value;
+}

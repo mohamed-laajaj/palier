@@ -1,0 +1,998 @@
+// Keeps the page equal to the list of elements the server describes.
+import { attachRovingFocus } from "./a11y.js";
+import { Conversations } from "./chat.js";
+import { Views, filterFeedback, inspectExecution } from "./native.js";
+import { plotAdapter } from "./plot_adapter.js";
+import { chart, sparkline } from "./chart.js";
+import { french, h, inline, markdown, metricNumber } from "./dom.js";
+import { sidebarMode } from "./layout.js";
+import { table } from "./table.js";
+import { widgets } from "./widgets.js";
+
+const roots = { main: document.getElementById("main"), sidebar: document.getElementById("sidebar") };
+const elements = new Map(); // id -> { data, view: { node, body?, update?, arrange? } }
+let socket = null;
+let sid = null;
+try { sid = sessionStorage.getItem("palier-session:" + location.pathname); } catch { /* storage disabled */ }
+let retry = 0;
+let needsStateReplay = false;
+const unsent = {};
+const WIDGET_CACHE_KEY = `palier-widget-state:${location.pathname}`;
+const REPLAYABLE = new Set(["selectbox", "multiselect", "slider", "number_input", "toggle", "text_input", "date_input", "text_area", "date_range"]);
+
+function canReplay(entry) {
+  const data = entry?.data;
+  return data?.widget && REPLAYABLE.has(data.kind) && data.props.replayable !== false && !data.props.disabled;
+}
+
+function savedWidgetState() {
+  try { return JSON.parse(sessionStorage.getItem(WIDGET_CACHE_KEY) || "{}"); } catch { return {}; }
+}
+
+function canRestore(entry) {
+  // URL fields are restored by the server from the current link.
+  return canReplay(entry) && !entry.data.props.url_bound;
+}
+
+function rememberWidgetValue(id, value) {
+  if (!canRestore(elements.get(id))) return;
+  try {
+    const cur = savedWidgetState();
+    cur[id] = value;
+    sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(cur));
+  } catch { /* ignore storage quota */ }
+}
+
+// -- elements ----------------------------------------------------------------
+const box = (node, body = node, more = {}) => ({ node, body, ...more });
+
+/** Shows a value that is simply drawn again when it changes. */
+const plain = (create) => (props) => {
+  return {
+    node: create(props),
+    update(next) {
+      const { node } = this;
+      const fresh = create(next);
+      if (node.tagName !== fresh.tagName) {
+        fresh.dataset.id = node.dataset.id;
+        node.replaceWith(fresh);
+        this.node = fresh;
+        return;
+      }
+      // The renderer owns data-id; create() owns every other attribute, including
+      // href, aria-disabled, role, title and styles that can also disappear.
+      for (const { name } of [...node.attributes]) {
+        if (name !== "data-id" && !fresh.hasAttribute(name)) node.removeAttribute(name);
+      }
+      for (const { name, value } of fresh.attributes) {
+        if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+      }
+      node.replaceChildren(...fresh.childNodes);
+    },
+  };
+};
+
+function deltaView(props, prefix = "") {
+  const text = props.delta?.trim();
+  if (!text) return null;
+  if (!/^[-+−]?\s*\d/.test(text) || /^[-+−]?\s*0+(?:[.,]0+)?(?:\s*[%€$£])?$/.test(text)) {
+    return h("div", { class: `${prefix}delta neutral` }, text);
+  }
+  const falling = /^[-−]/.test(text);
+  const good = props.delta_color === "off" ? "neutral" : falling === (props.delta_color === "inverse") ? "good" : "bad";
+  return h("div", { class: `${prefix}delta ${good}` }, `${falling ? "↓" : "↑"} ${text.replace(/^[-+−]\s*/, "")}`);
+}
+
+function metric(props, ctx) {
+  const interactive = typeof props.active === "boolean";
+  // Keep the choice and its filter removals as sibling controls.
+  const scoped = interactive && props.filter_sources?.length;
+  const node = h(interactive && !scoped ? "button" : "div", { class: "metric pal-kpi" });
+  const label = scoped ? h("button", {class:"metric-activate"}) : h("span");
+  const scopeHost = h("span", { class: "metric-label" }, label);
+  const value = h("span", { class: "metric-value" });
+  const button = scoped ? label : node;
+  node.append(scopeHost, value);
+  if (interactive) {
+    button.type = "button";
+    button.onclick = () => { if (!props.active) ctx.send(true); };
+  }
+  const formatNumbers = () => {
+    value.textContent = metricNumber(props);
+    if (scoped) button.setAttribute("aria-label", label.textContent + " · " + value.textContent);
+  };
+  const update = next => {
+    props = next;
+    node.classList.toggle("bordered", Boolean(props.border));
+    if (interactive) button.setAttribute("aria-pressed", String(props.active));
+    if (scoped) node.classList.toggle("active", props.active);
+    label.replaceChildren(...inline(props.label));
+    formatNumbers();
+    while (value.nextSibling) value.nextSibling.remove();
+    node.append(...[deltaView(props), sparkline(props)].filter(Boolean));
+  };
+  update(props);
+  return { node, update, scopeHost, formatNumbers };
+}
+
+function gridBox(props) {
+  if (props.composition === "more") {
+    const label = h("span");
+    const summary = h("span", { class: "pal-criteria" });
+    const body = h("div", { class: "pal-secondary" });
+    const node = h("details", { class: "pal-more" }, h("summary", {}, label, summary), body);
+    // Keep the native disclosure, its focus and the mounted fields on a criteria change.
+    const update = (next) => {
+      label.textContent = next.label;
+      summary.textContent = next.summary ?? "";
+    };
+    update(props);
+    return box(node, body, { update });
+  }
+  if (["filters", "analysis", "metrics"].includes(props.composition)) {
+    const grid = props.composition === "metrics" ? "pal-grid " : "";
+    const body = h("div", { class: grid + "pal-" + props.composition });
+    return box(h("div", { class: "pal-compose" }, body), body);
+  }
+  const node = h("div", { class: "pal-grid" });
+  const update = (next) => {
+    node.style.setProperty("--pal-grid-cols", String(next.cols || 3));
+    node.classList.toggle("auto-grid", Boolean(next.min_width));
+    if (next.min_width) node.style.setProperty("--pal-grid-min", next.min_width);
+    else node.style.removeProperty("--pal-grid-min");
+    node.style.setProperty("--pal-grid-gap", GAP_SIZES[next.gap] || "var(--gap)");
+    if (next.align) node.style.alignItems = next.align;
+  };
+  update(props);
+  return box(node, node, { update });
+}
+
+function cardBox(props) {
+  const head = h("div", { class: "pal-card-head", hidden: true });
+  const body = h("div", { class: "pal-card-body stack" });
+  const node = h("section", { class: "pal-card" }, head, body);
+  const update = (next) => {
+    const hasHead = Boolean(next.title || next.subtitle || next.badge);
+    head.hidden = !hasHead;
+    head.replaceChildren();
+    if (hasHead) {
+      const left = h("div", { class: "pal-card-titles" },
+        next.title ? h("h3", { class: "pal-card-title" }, ...inline(next.title)) : null,
+        next.subtitle ? h("div", { class: "pal-card-subtitle" }, ...inline(next.subtitle)) : null);
+      head.append(left);
+      if (next.badge) head.append(h("span", { class: "pal-badge pal-card-badge" }, next.badge));
+    }
+    if (next.accent) node.style.setProperty("--pal-card-accent", next.accent);
+    else node.style.removeProperty("--pal-card-accent");
+    if (next.padding) node.style.padding = next.padding;
+    else node.style.removeProperty("padding");
+  };
+  update(props);
+  return box(node, body, { update });
+}
+
+const conversations = new Conversations(frame => {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
+});
+const views = new Views(id => id === "__palier_popstate__" || canReplay(elements.get(id)));
+const feedback = filterFeedback(elements, send);
+
+function errorBox(props) {
+  const where = props.line ? h("div", { class: "muted" }, `line ${props.line}`) : null;
+  return h("div", { class: "alert pal-alert error", role: "alert" }, h("strong", {}, props.body), where, props.trace ? h("pre", {}, props.trace) : null);
+}
+
+// Do not announce a dozen individual spinners when a single query feeds a
+// dashboard. The shell reports sustained work; each leaf keeps its own shape.
+const activity = h("span", { id: "activity", role: "status", hidden: true });
+document.getElementById("run").before(activity);
+const waitingForData = new Set(), refreshing = new Set(), applying = new Set();
+let activityDelay = 0;
+function showActivity() {
+  const fr = french();
+  const message = applying.size ? (fr ? "Envoi en cours…" : "Submitting…")
+    : refreshing.size || (settled && !waitingForData.size) ? (fr ? "Actualisation…" : "Updating…")
+    : fr ? "Chargement…" : "Loading…";
+  activity.hidden = false;
+  if (activity.textContent !== message) activity.textContent = message;
+}
+
+function trackActivity(busy) {
+  if ((!busy && !applying.size && !refreshing.size && !waitingForData.size) || document.body.classList.contains("offline")) {
+    clearTimeout(activityDelay);
+    activityDelay = 0;
+    activity.hidden = true;
+  } else if (!activity.hidden) showActivity();
+  else if (!activityDelay) activityDelay = setTimeout(showActivity, 180);
+}
+
+function placeholder(p) {
+  const isMetric = p.target === "metric";
+  const name = p.label ? h("span", { class: isMetric ? "metric-label" : "loading-label" }, p.label) : null;
+  return h("div", {
+    class: isMetric ? "spinner metric pal-kpi pal-loading" : "spinner pal-loading",
+    "data-target": p.target,
+    "aria-busy": "true",
+  }, name, h("span", { class: isMetric ? "loading-shape loading-number" : "loading-shape", "aria-hidden": "true" }),
+  h("span", { class: "hidden-label" }, p.body));
+}
+
+let tabSerial = 0;
+let appTitle = document.title, route = null;
+const pageUrl = name => "#page=" + encodeURIComponent(name);
+
+// Keep anchors, Back/Forward and shared links native. The URL names a page,
+// never a filter, a row or a command. Only a committed view changes the panel.
+function navigation(props, ctx) {
+  const nav = h("nav", { class: "page-nav", "aria-label": french() ? "Pages de l’application" : "Application pages" });
+  const body = h("div");
+  const node = h("div", { class: "pal-pages" }, nav, body);
+  let active = props.active_index, target = null;
+  const label = index => props.page_labels?.[index] ?? props.labels[index];
+  const sync = () => {
+    body.setAttribute("aria-busy", String(target !== null && target !== active));
+    [...nav.children].forEach((link, index) => {
+      if (index === active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+      link.classList.toggle("page-wait", target === index && index !== active);
+    });
+    [...body.children].forEach((panel, index) => {
+      panel.hidden = index !== active;
+      if (panel.hidden) panel.classList.remove("pal-arrival");
+      panel.setAttribute("role", "region");
+      panel.setAttribute("aria-label", label(index));
+      panel.tabIndex = -1;
+    });
+    document.title = label(active) + " · " + appTitle;
+  };
+  function links() {
+    nav.replaceChildren(...props.labels.map((name, i) => h("a", { href: pageUrl(name) }, label(i))));
+  }
+  // A slow filter or a second Back may change the intended destination.
+  // Re-read the address after the transaction, never queue a stale index.
+  function follow() {
+    if (!node.isConnected || nativeUnavailable() || views.sent || views.pending) return;
+    const hash = location.hash;
+    if (hash && !hash.startsWith("#page=")) return;
+    let dest = props.default_index;
+    if (hash) {
+      try { dest = props.labels.indexOf(decodeURIComponent(hash.slice(6))); }
+      catch { dest = -1; }
+      if (dest < 0) {
+        history.replaceState(history.state, "", pageUrl(props.labels[active]));
+        showToast(french() ? "Page introuvable. La page actuelle reste ouverte." : "Page not found. Kept the current page.");
+        return;
+      }
+    }
+    if (dest !== active && ctx.send(dest) !== false) {
+      target = dest;
+      sync();
+    }
+  }
+  function settle(info) {
+    if (info?.busy || !node.isConnected) return;
+    if (info?.cancelled || info?.rejected) {
+      if (target !== null && location.hash === pageUrl(props.labels[target])) {
+        history.replaceState(history.state, "", pageUrl(props.labels[active]));
+      }
+      target = null;
+      sync();
+      return;
+    }
+    if (target === active) {
+      target = null;
+      const panel = body.children[active];
+      if (panel) {
+        panel.focus({ preventScroll: true });
+        if (nav.getBoundingClientRect().top < 0) nav.scrollIntoView({ block: "start" });
+      }
+    }
+    queueMicrotask(follow);
+  }
+  route = settle;
+  window.addEventListener("hashchange", follow);
+  links();
+  sync();
+  return box(node, body, {
+    arrange: sync,
+    update(next) {
+      const changed = active !== next.active_index;
+      const rename = JSON.stringify(props.labels) !== JSON.stringify(next.labels) ||
+        JSON.stringify(props.page_labels) !== JSON.stringify(next.page_labels);
+      props = next;
+      active = next.active_index;
+      if (rename) links();
+      sync();
+      if (changed) markArrival(body.children[active]);
+    },
+    destroy() {
+      window.removeEventListener("hashchange", follow);
+      if (route === settle) { route = null; document.title = appTitle; }
+    },
+  });
+}
+
+// Inputs and numbers update immediately. Only the newly opened surface enters.
+// Keyboard navigation stays synchronous, including the first key after a click.
+document.addEventListener("pointerdown", () => { document.documentElement.dataset.pointer = ""; }, true);
+document.addEventListener("keydown", () => { delete document.documentElement.dataset.pointer; }, true);
+function markArrival(panel) {
+  if (!panel || !document.documentElement.hasAttribute("data-pointer") ||
+      !matchMedia("(prefers-reduced-motion: no-preference)").matches) return;
+  panel.classList.add("pal-arrival");
+}
+
+function tabs(props, ctx) {
+  if (props.navigation) return navigation(props, ctx);
+  const prefix = `tabs-${++tabSerial}`;
+  const list = h("div", { class: "tablist", role: "tablist" });
+  const body = h("div");
+  let active = props.active_index ?? (Number.isInteger(props.default_index) ? Math.max(0, Math.min(props.default_index, Math.max(0, props.labels.length - 1))) : 0);
+  const syncPanels = () => {
+    [...list.children].forEach((btn, i) => {
+      btn.setAttribute("aria-selected", String(i === active));
+    });
+    [...body.children].forEach((panel, i) => {
+      panel.setAttribute("role", "tabpanel");
+      panel.id = `${prefix}-panel-${i}`;
+      panel.setAttribute("aria-labelledby", `${prefix}-tab-${i}`);
+      panel.hidden = i !== active;
+      if (panel.hidden) panel.classList.remove("pal-arrival");
+    });
+    roving.sync();
+  };
+  const selectTab = (i, restoreFocus = false) => {
+    // Lazy panels are mounted in the same server revision as the active tab.
+    if (Number.isInteger(props.active_index)) {
+      if (i !== active) ctx.send(i);
+      if (restoreFocus) list.children[i]?.focus();
+      return;
+    }
+    if (active === i) return;
+    active = i;
+    syncPanels();
+    markArrival(body.children[active]);
+    if (restoreFocus) list.children[active]?.focus();
+  };
+  const roving = attachRovingFocus(list, '[role="tab"]', {
+    orientation: "horizontal",
+    onMove: (btn) => {
+      const idx = [...list.children].indexOf(btn);
+      if (idx >= 0 && idx !== active) selectTab(idx, true);
+    },
+  });
+  const arrange = () => {
+    const focusedIdx = [...list.children].indexOf(document.activeElement);
+    list.replaceChildren(...props.labels.map((label, i) =>
+      h("button", {
+        type: "button",
+        id: `${prefix}-tab-${i}`,
+        role: "tab",
+        "aria-selected": String(i === active),
+        "aria-controls": `${prefix}-panel-${i}`,
+        onclick: () => selectTab(i, false),
+      }, ...inline(label))));
+    syncPanels();
+    if (focusedIdx >= 0) list.children[Math.min(focusedIdx, list.children.length - 1)]?.focus();
+  };
+  arrange();
+  return box(h("div", { class: "tabs pal-tabs" }, list, body), body, {
+    arrange,
+    update(next) {
+      const previous = active;
+      props = next;
+      active = next.active_index ?? Math.min(active, Math.max(0, next.labels.length - 1));
+      arrange();
+      if (active !== previous) markArrival(body.children[active]);
+    },
+    destroy() { roving.detach(); },
+  });
+}
+
+const GAP_SIZES = { none: "0px", small: "var(--sp-3)", medium: "var(--gap)", large: "var(--sp-7)" };
+function heading(p) {
+  return h(`h${p.level}`, {}, ...inline(p.body));
+}
+
+// Tabs and chat slots are vertical containers. Grids own column alignment.
+function stack() {
+  const node = h("div", { class: "stack" });
+  return box(node, node);
+}
+
+const drafts = new Map();
+const scripts = new Map();
+function extension(props, ctx, plot = false) {
+  const node = h("div", { class: plot ? "pal-extension" : "pal-extension pal-web-component" });
+  if (plot) node.style.height = props.height + "px";
+  let api, dead = false;
+  const src = "./asset/" + ctx.sid() + "/" + props.ref;
+  async function load() {
+    if (plot) {
+      if (!scripts.has(props.ref)) scripts.set(props.ref, new Promise((ok, fail) => {
+        const tag = h("script", { src, onload: ok, onerror: fail });
+        document.head.append(tag);
+      }));
+      await scripts.get(props.ref);
+      if (dead) return;
+      api = plotAdapter(node);
+      api.update(props);
+    } else {
+      const plugin = await import(src);
+      if (!dead) api = plugin.mount(node, props.data, ctx.send);
+    }
+  }
+  load().catch(() => { if (!dead) node.textContent = french() ? "Composant indisponible" : "Component unavailable"; });
+  return { node, update(p) { props = p; api?.update?.(plot ? p : p.data); },
+    destroy() { dead = true; api?.destroy?.(); } };
+}
+
+const kinds = {
+  form: () => box(h("form", { class: "stack pal-form", onsubmit: event => event.preventDefault() })),
+  chat: (p, ctx) => conversations.mount(p, ctx), chat_slot: stack,
+  component: extension, plotly: (p, ctx) => extension(p, ctx, true),
+  ...widgets, chart, dataframe: table, tabs, grid: gridBox, card: cardBox, tab: stack,
+  title: plain(heading),
+  page_link: plain(p => h("a", { class: "page-link", href: pageUrl(p.target) },
+    p.label, h("span", { "aria-hidden": "true" }, "→"))),
+  markdown: plain((p) => h("div", { class: "markdown" }, ...markdown(p.body))),
+  text: plain((p) => h("div", { class: "text" }, p.body)),
+  spinner: plain(placeholder),
+  metric,
+  error: plain(errorBox),
+  callout: plain(p => h("div", { class: "alert pal-alert " + p.tone, role: p.tone === "error" ? "alert" : "status" },
+    h("p", {}, ...inline(p.body)))),
+  badge: plain(p => h("span", { class: "pal-badge " + p.tone }, p.body)),
+};
+
+const compare = (a, b) => {
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0);
+    if (d) return d;
+  }
+  return 0;
+};
+
+function place(entry) {
+  const { data, view } = entry;
+  const parent = elements.get(data.parent);
+  const host = data.kind === "chat_slot" ? parent?.view.slot?.(data.props)
+    : roots[data.parent] ?? parent?.view.body;
+  if (!host) return; // its container has not arrived yet, and will claim it
+  view.node.dataset.id = data.id;
+  const next = [...host.children].find((child) => {
+    const other = elements.get(child.dataset.id);
+    return other && other !== entry && compare(other.data.order, data.order) > 0;
+  });
+  if (view.node.parentNode !== host || view.node.nextElementSibling !== (next ?? null)) host.insertBefore(view.node, next ?? null);
+  parent?.view.arrange?.();
+}
+
+/** How many columns a block takes in the p.grid around it. */
+function widen({ data, view }) {
+  if (data.kind === "spinner" || data.props?.loading) waitingForData.add(data.id);
+  else waitingForData.delete(data.id);
+  if (data.props?.pending) applying.add(data.id);
+  else applying.delete(data.id);
+  if (data.props?._stale || view.stale) {
+    view.stale = Boolean(data.props?._stale);
+    view.node.classList.toggle("pal-stale", view.stale);
+    if (view.stale) {
+      refreshing.add(data.id);
+      view.node.setAttribute("aria-busy", "true");
+      view.node.setAttribute("aria-description", french() ? "Actualisation…" : "Updating…");
+    } else {
+      refreshing.delete(data.id);
+      view.node.removeAttribute("aria-busy");
+      view.node.removeAttribute("aria-description");
+    }
+  }
+  if (data.props?.span) view.node.style.setProperty("--pal-span", String(data.props.span));
+  else view.node.style.removeProperty("--pal-span");
+}
+
+// Mount-only properties can change on a keyed widget without its identity changing.
+const CONTROL_ATTRIBUTES = ["label", "help", "type", "min", "max", "step", "max_chars", "placeholder", "height", "form"];
+
+function sameView(prev, data) {
+  if (prev.kind !== data.kind) return false;
+  if (data.kind === "grid") return prev.props.composition === data.props.composition;
+  if (["component", "plotly"].includes(data.kind)) return prev.props.ref === data.props.ref;
+  if (data.kind === "chat") return prev.props.conversation === data.props.conversation
+    && prev.props.read_only === data.props.read_only && !!prev.props.history === !!data.props.history
+    && ["title", "height", "placeholder", "suggestions", "max_bytes"]
+      .every(key => JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
+  if (data.kind === "upload") return prev.props.token === data.props.token;
+  if (data.kind === "tabs") return prev.props.navigation === data.props.navigation;
+  if (data.kind === "metric") return prev.widget === data.widget &&
+    (!data.widget || !!prev.props.filter_sources === !!data.props.filter_sources);
+  if (!data.widget || !Object.hasOwn(widgets, data.kind)) return true;
+  if (data.kind === "slider" && Array.isArray(prev.props.value) !== Array.isArray(data.props.value)) return false;
+  return CONTROL_ATTRIBUTES.every((key) => JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
+}
+
+function set(data) {
+  // A remount may reuse an ID for a different submit action. Unsubmitted
+  // fields belong to the previous form, not to the replacement.
+  if (data.kind === "form") drafts.delete(data.id);
+  const known = elements.get(data.id);
+  feedback.invalidate(known?.data);
+  feedback.invalidate(data);
+  if (known && (known.data.kind !== data.kind || known.data.props?.data_version !== data.props?.data_version ||
+      data.props?.disabled || JSON.stringify(known.data.props?.options) !== JSON.stringify(data.props?.options))) {
+    delete unsent[data.id];
+  }
+  const props = data.props;
+  if (known && sameView(known.data, data)) {
+    const moved = known.data.parent !== data.parent || compare(known.data.order, data.order);
+    const previous = known.data;
+    known.data = data;
+    known.view.update?.(props);
+    feedback.changed(previous, known.view, data);
+    widen(known);
+    if (moved) place(known);
+    return;
+  }
+  const placeholderHeight = data.kind === "spinner" && known?.data.kind === props.target
+    ? known?.view.node.offsetHeight : 0;
+  refreshing.delete(data.id);
+  known?.view.node.remove();
+  known?.view.destroy?.();
+  const create = kinds[data.kind] ?? plain((p) => h("div", { class: "alert warning" }, `Unknown element: ${data.kind}`));
+  const ctx = {
+    tableHref(id, format) {
+      if (views.sent || views.pending || nativeUnavailable()) return null;
+      return elements.get(id)?.view.exportHref?.(format);
+    },
+    id: data.id,
+    // Uploading can outlive a view. An accepted chat intent must still
+    // refer to the revision visible when Send was pressed.
+    captureIntent() {
+      if (nativeUnavailable() || views.sent || views.pending) return null;
+      const stamp = views.current;
+      return value => {
+        if (nativeUnavailable() || views.current !== stamp || views.sent || views.pending) return null;
+        return send(data.id, value) ? views.sent : null;
+      };
+    },
+    preview: active => feedback.preview(data.id, active),
+    send(value) {
+      const current = elements.get(data.id)?.data;
+      if (!current) return false;
+      const {form, submit} = current.props;
+      if (form) {
+        drafts.set(form, {...drafts.get(form), [data.id]: value});
+        return true;
+      }
+      if (!submit) return send(data.id, value);
+      const accepted = send(data.id, drafts.get(submit) || {});
+      if (accepted !== false) drafts.delete(submit);
+      return accepted;
+    },
+    sid: () => sid,
+  };
+  const entry = { data, view: create(props, ctx) };
+  if (placeholderHeight) entry.view.node.style.minHeight = `${placeholderHeight}px`;
+  elements.set(data.id, entry);
+  widen(entry);
+  scheduleArrange();
+  place(entry);
+  if (entry.view.body) {
+    for (const child of elements.values()) if (child.data.parent === data.id) place(child);
+  }
+}
+
+function remove(id) {
+  waitingForData.delete(id);
+  refreshing.delete(id);
+  applying.delete(id);
+  drafts.delete(id);
+  const entry = elements.get(id);
+  feedback.invalidate(entry?.data);
+  // A command may remove its own branch (e.g. clearing the last filter).
+  // Keep the next Tab in the current page rather than restarting at the header.
+  const focused = document.activeElement;
+  if (entry?.view.node.contains(focused) && !document.documentElement.hasAttribute("data-pointer")) {
+    const panel = focused.closest(".pal-pages > div > [role=region]");
+    if (panel) queueMicrotask(() => {
+      if (panel.isConnected && !panel.hidden && document.activeElement === document.body)
+        panel.focus({ preventScroll: true });
+    });
+  }
+  entry?.view.node.remove();
+  entry?.view.destroy?.();
+  elements.delete(id);
+  scheduleArrange();
+  if (entry) elements.get(entry.data.parent)?.view.arrange?.();
+}
+
+// -- arrangement --------------------------------------------------------------
+const shell = document.getElementById("shell");
+const fold = document.getElementById("fold");
+let mode = "bar";
+let settled = false; // the first complete run has been drawn
+let waiting = false;
+
+/** Only when elements come or go, and at most once per frame: value changes never pay for this. */
+function scheduleArrange() {
+  if (waiting) return;
+  waiting = true;
+  requestAnimationFrame(() => { waiting = false; arrange(); });
+}
+
+function arrange() {
+  const children = new Map();
+  for (const { data } of elements.values()) {
+    if (!children.has(data.parent)) children.set(data.parent, []);
+    children.get(data.parent).push(data);
+  }
+  const inside = (id) => [...(children.get(id) ?? [])].sort((a, b) => compare(a.order, b.order));
+
+  const sideKinds = inside("sidebar").map((data) => data.kind);
+  const forcedSidebar = designTheme?.sidebar_mode;
+  mode = forcedSidebar === "side" || forcedSidebar === "bar"
+    ? forcedSidebar
+    : sidebarMode(sideKinds, mode, settled);
+  shell.className = sideKinds.length ? mode : "";
+
+}
+
+function remember(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* storage refused: forget it on reload */ }
+}
+
+function recall(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function foldSidebar(closed) {
+  roots.sidebar.classList.toggle("closed", closed);
+  fold.setAttribute("aria-expanded", String(!closed));
+}
+
+fold.addEventListener("click", () => {
+  const closed = !roots.sidebar.classList.contains("closed");
+  foldSidebar(closed);
+  remember("palier-sidebar", closed ? "closed" : "open");
+});
+foldSidebar(recall("palier-sidebar") === "closed");
+
+let designTheme = null;
+let appliedDesignTokens = [];
+let studioTheme = null;
+
+function studioReply(type) {
+  const studio = studioTheme.studio;
+  parent.postMessage({type, explicit:studio.explicit, dark:isDarkMode()}, studio.origin);
+}
+
+// Only the loopback child launched for this Studio has a configured parent.
+// Neither URL parameters nor messages can opt a normal session into preview.
+addEventListener("message", event => {
+  if (!studioTheme || event.source !== parent || event.origin !== studioTheme.studio.origin) return;
+  const {type, css, mode} = event.data || {};
+  if (type !== "palier:preview" || !["light", "dark"].includes(mode)) return;
+  if (css !== null && (typeof css !== "string" || !css.startsWith("/* Palier-Ligne/1 ") || css.length > 1048576)) return;
+  designTheme = css === null ? studioTheme : {name:"studio", css};
+  changePalette(mode);
+  scheduleArrange();
+});
+
+function applyDesignTheme() {
+  const root = document.documentElement;
+  for (const k of appliedDesignTokens) root.style.removeProperty(k);
+  appliedDesignTokens = [];
+  let styleEl = document.getElementById("palier-design-theme");
+  if (!designTheme) {
+    styleEl?.remove();
+    return;
+  }
+  const dark = isDarkMode();
+  const merged = { ...(designTheme.tokens || {}), ...(dark ? (designTheme.dark_tokens || {}) : {}) };
+  for (const [k, v] of Object.entries(merged)) {
+    if (k.startsWith("--pal-") && typeof v === "string") {
+      root.style.setProperty(k, v);
+      appliedDesignTokens.push(k);
+    }
+  }
+  if (designTheme.css) {
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = "palier-design-theme";
+      document.head.append(styleEl);
+    }
+    const sheet = `@layer palier.theme {\n${designTheme.css}\n}`;
+    if (styleEl.textContent !== sheet) styleEl.textContent = sheet;
+  } else {
+    styleEl?.remove();
+  }
+  const brandEl = document.getElementById("brand");
+  const customBrand = document.getElementById("brand-custom");
+  if (designTheme.brand_title && customBrand && brandEl) {
+    brandEl.hidden = true;
+    customBrand.hidden = false;
+    customBrand.textContent = designTheme.brand_title;
+  } else if (brandEl && customBrand) {
+    brandEl.hidden = false;
+    customBrand.hidden = true;
+  }
+  document.body.classList.toggle("hide-chrome", Boolean(designTheme.hide_chrome));
+  root.dataset.designTheme = designTheme.name || "custom";
+  const numbers = designTheme.css?.match(/--ligne-numbers:\s*(fr-FR|en-US)\s*;/)?.[1] || (french() ? "fr-FR" : "en-US");
+  if (numbers !== root.dataset.numbers) {
+    root.dataset.numbers = numbers;
+    for (const {view} of elements.values()) view.formatNumbers?.();
+  }
+}
+
+// A cross-fade between opposite palettes briefly erases the text. Commit the
+// page and controls together, without animating their hover colours separately.
+function changePalette(mode) {
+  const root = document.documentElement;
+  root.dataset.recoloring = "";
+  try {
+    if (mode) root.dataset.theme = mode;
+    applyDesignTheme();
+    // Resolve the new colours before restoring transitions, even on rapid clicks.
+    void root.offsetWidth;
+  } finally {
+    delete root.dataset.recoloring;
+  }
+  document.dispatchEvent(new Event("palier-theme"));
+}
+
+const systemScheme = matchMedia("(prefers-color-scheme: dark)");
+systemScheme.addEventListener("change", () => {
+  if (!document.documentElement.dataset.theme) changePalette();
+});
+
+function isDarkMode() {
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === "dark") return true;
+  if (explicit === "light") return false;
+  return systemScheme.matches;
+}
+
+document.getElementById("theme").addEventListener("click", () => {
+  const mode = isDarkMode() ? "light" : "dark";
+  changePalette(mode);
+  if (studioTheme) studioReply("palier:mode");
+  else remember("palier-theme", mode);
+});
+
+function labelTools() {
+  const fr = french();
+  for (const [id, label] of [
+    ["fold", fr ? "Afficher ou masquer la barre latérale" : "Show or hide the sidebar"],
+    ["theme", fr ? "Basculer entre les modes clair et sombre" : "Switch between light and dark"],
+  ]) {
+    const button = document.getElementById(id);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  }
+  roots.sidebar.setAttribute("aria-label", fr ? "Commandes" : "Controls");
+}
+labelTools();
+
+// -- messages ----------------------------------------------------------------
+function page(config) {
+  if (!config) return;
+  if (config.title) document.title = appTitle = config.title;
+  document.body.classList.toggle("wide", config.layout === "wide");
+  document.documentElement.dataset.locale = document.documentElement.lang = config.locale || "en";
+  labelTools();
+  if (config.design_theme) {
+    designTheme = config.design_theme;
+    studioTheme = parent !== window && designTheme.studio ? designTheme : null;
+    applyDesignTheme();
+    if (studioTheme) studioReply("palier:ready");
+    scheduleArrange();
+  }
+}
+
+function run(info) {
+  if (!info) return;
+  if (!info.busy) feedback.commit(info);
+  route?.(info);
+  trackActivity(info.busy && !info.rejected);
+  if (info.rejected) {
+    document.body.classList.remove("busy");
+    const invalid = info.rejected === "invalid_input";
+    showToast(french() ? (invalid ? "Saisie refusée. Vérifiez la valeur." : "Vue modifiée. Vérifiez vos filtres.")
+      : (invalid ? "Input rejected. Check the value." : "View changed. Check your filters."), "!");
+    return;
+  }
+  if (!info.busy && !info.cancelled && !info.rejected) inspectExecution(info.execution, elements);
+  document.body.classList.toggle("busy", info.busy);
+  if (info.recovering) document.getElementById("run").textContent = french() ? "Restauration…" : "Restoring session…";
+  if (info.busy) return;
+  if (!settled) arrange(); // before settling: the first arrangement looks at the whole page
+  settled = true;
+  const details = document.getElementById("run");
+  if (info.cancelled || info.restored) {
+    const status = [info.forced ? (french() ? "Exécution interrompue" : "Run terminated")
+        : info.cancelled ? (french() ? "Annulé" : "Cancelled") : "",
+      info.restored ? (french() ? "Session restaurée" : "Session restored") : ""].filter(Boolean).join(" · ");
+    details.title = status;
+    details.textContent = status;
+    return;
+  }
+  if (!info.execution) {
+    // Keep diagnostics in --inspect. Don't announce a new timing on every input.
+    const connected = french() ? "Connecté" : "Connected";
+    if (details.textContent !== connected) details.textContent = connected;
+    details.title = french() ? "Session connectée" : "Session connected";
+    return;
+  }
+  details.title = french() ? "Entrées modifiées et calculs exécutés / nœuds actifs" : "Changed inputs and computed values / live nodes";
+  details.replaceChildren(h("span", {}, `${info.ran} / ${info.total}`,
+    h("span", { class: "unit" }, french() ? " nœuds" : " nodes"), ` · ${info.ms} ms`));
+}
+
+function showToast(body, icon) {
+  const host = document.getElementById("toasts");
+  if (!host) return;
+  const el = h("div", { class: "toast", role: "status" }, icon ? `${icon} ${body}` : body);
+  host.append(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function replayWhenReady(info) {
+  if (info?.busy !== false || info.cancelled || info.rejected) return;
+  const saved = savedWidgetState();
+  if (!needsStateReplay) {
+    // Reconcile only previously edited fields. Never persist all server
+    // defaults, commands, uploads, or unsubmitted form values.
+    if (!Object.keys(saved).length) return;
+    for (const id of Object.keys(saved)) {
+      if (Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) continue;
+      const entry = elements.get(id);
+      if (canRestore(entry)) saved[id] = entry.data.props.value;
+      else if (!info.native?.pending || entry?.data.props.url_bound) delete saved[id];
+    }
+    try { sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(saved)); } catch { /* quota */ }
+    return;
+  }
+  needsStateReplay = false;
+  for (const [id, value] of Object.entries(saved)) {
+    const entry = elements.get(id);
+    if (canRestore(entry) && !Object.hasOwn(unsent, id) &&
+        JSON.stringify(entry.data.props.value) !== JSON.stringify(value)) unsent[id] = value;
+  }
+  flush();
+}
+
+let filtersReady = false, filterSearch = location.search;
+function syncFilters(params, replace = false) {
+  if (!params) return;
+  const url = new URL(location.href);
+  for (const [name, values] of Object.entries(params)) {
+    url.searchParams.delete(name);
+    for (const value of values) url.searchParams.append(name, value);
+  }
+  if (url.href !== location.href) history[replace || !filtersReady ? "replaceState" : "pushState"](history.state, "", url);
+  filterSearch = location.search;
+  filtersReady = true;
+}
+addEventListener("popstate", () => {
+  // Changing just the page fragment must not send a second, competing filter transaction.
+  if (!filtersReady || nativeUnavailable() || filterSearch === location.search) return;
+  filterSearch = location.search;
+  const params = new URLSearchParams(location.search);
+  const fields = Object.fromEntries([...params.keys()].map(k => [k, params.getAll(k)]));
+  send("__palier_popstate__", fields);
+});
+
+const receive = {
+  query: message => syncFilters(message.params),
+  hello(message) {
+    const hadPrior = Boolean(sid);
+    if (sid !== message.sid) conversations.receive({op: "chat_snapshot", chats: {}});
+    conversations.waiting = false;
+    sid = message.sid;
+    try { sessionStorage.setItem("palier-session:" + location.pathname, sid); } catch { /* storage disabled */ }
+    // Resilient pod-restart recovery: if the server lost our previous session (`resumed === false`),
+    // replay cached filter widget values once the fresh screen arrives.
+    needsStateReplay = hadPrior && message.resumed === false;
+    if (needsStateReplay) {
+      // Only filter state is meaningful across a worker restart. Never replay actions.
+      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
+    }
+  },
+  snapshot(message) {
+    feedback.reset();
+    syncFilters(message.query, true);
+    const kept = new Set(message.elements.map((e) => e.id));
+    for (const id of [...elements.keys()]) if (!kept.has(id)) remove(id);
+    page(message.page);
+    message.elements.forEach(set);
+    for (const { view } of elements.values()) view.reconnect?.();
+    run(message.run);
+    replayWhenReady(message.run);
+  },
+  set,
+  del: (message) => remove(message.id),
+  page: (message) => page(message.page),
+  run(message) {
+    run(message.run);
+    // A fresh worker sends an empty snapshot, then individual set and run frames.
+    replayWhenReady(message.run);
+  },
+  toast: (message) => showToast(message.body, message.icon),
+};
+
+function nativeUnavailable() {
+  // An open socket may not yet have received its replacement snapshot.
+  return !views.current || socket?.readyState !== WebSocket.OPEN;
+}
+
+function send(id, value) {
+  // A click is not a value to be replayed after an offline interval.
+  if (nativeUnavailable() && !canReplay(elements.get(id))) {
+    showToast(french() ? "Connexion interrompue. Vérifiez la vue avant de recommencer." : "Connection lost. Check the view before trying again.", "!");
+    return false;
+  }
+  rememberWidgetValue(id, value);
+  unsent[id] = value;
+  return flush();
+}
+
+function flush() {
+  if (socket?.readyState !== WebSocket.OPEN || nativeUnavailable()) return;
+  const batch = Object.keys(unsent).length ? { ...unsent } : null;
+  const accepted = views.send(batch, payload => {
+    socket.send(JSON.stringify(payload));
+    feedback.sent(payload);
+  }) !== false;
+  if (!accepted) {
+    showToast(french() ? "Vue en cours de mise à jour. Action non envoyée." : "View updating. Action not sent.", "!");
+  }
+  for (const id of Object.keys(unsent)) delete unsent[id];
+  return accepted;
+}
+
+function setOffline(offline) {
+  document.getElementById("offline").hidden = !offline;
+  document.body.classList.toggle("offline", offline);
+  if (offline) { trackActivity(false); feedback.reset(); }
+}
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const params = new URLSearchParams(location.search);
+  if (sid) params.set("sid", sid);
+  const qs = params.toString();
+  socket = new WebSocket(`${scheme}://${location.host}${location.pathname}ws${qs ? `?${qs}` : ""}`);
+  socket.onopen = () => {
+    retry = 0;
+    setOffline(false);
+  };
+  socket.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    if (conversations.receive(message)) return;
+    views.receive(message, item => receive[item.op]?.(item), reason => {
+      if (reason === "protocol_version") {
+        socket.onclose = null;
+        views.reset(null);
+        setOffline(true);
+        document.getElementById("offline").textContent = french() ? "Version de Palier incompatible. Rechargez la page." : "Incompatible Palier version. Reload the page.";
+      }
+      socket.close();
+    });
+    if (message.op === "run" && !message.run?.busy && !message.run?.rejected) flush();
+    roots.sidebar.hidden = fold.hidden = !roots.sidebar.childElementCount;
+    if (message.op === "snapshot" && !needsStateReplay) flush();
+  };
+  socket.onclose = () => {
+    conversations.disconnect();
+    if (views.current) {
+      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
+      views.reset(null);
+    }
+    setOffline(true);
+    setTimeout(connect, Math.min(5000, 250 * 2 ** retry++));
+  };
+}
+
+connect();

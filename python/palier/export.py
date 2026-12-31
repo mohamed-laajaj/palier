@@ -1,0 +1,1602 @@
+"""Standalone offline HTML export (`palier export html`) with zero server and zero CDN."""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import html
+import json
+import math
+import re
+import sys
+from decimal import ROUND_HALF_UP, Decimal, localcontext
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+
+from . import __version__
+from .config import load_project
+from .hashing import csp_sha256_b64
+from .ui.snapshot import SnapshotError, capture
+
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+_ITALIC_RE = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
+_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_SAFE_LINK_PREFIXES = ("http://", "https://", "mailto:", "/", "#")
+_GAP_SIZES = {"none": "0px", "small": "var(--sp-3)", "medium": "var(--gap)", "large": "var(--sp-7)"}
+_COMPACT_SIDEBAR_KINDS = frozenset(
+    {
+        "selectbox",
+        "multiselect",
+        "slider",
+        "number_input",
+        "text_input",
+        "date_input",
+        "time_input",
+        "color_picker",
+        "checkbox",
+        "toggle",
+    }
+)
+_QUIET_SIDEBAR_KINDS = frozenset({"title", "caption", "divider"})
+
+_EXPORT_EXTRA_CSS = """
+@layer palier.components {
+  .pal-export-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    font-size: 12px;
+    color: var(--text-muted);
+    background: var(--surface);
+  }
+  .pal-export-table { display: flex; flex-direction: column; }
+  .pal-export-table .pal-table-bar { border-top: 0; border-bottom: 1px solid var(--border); }
+  .pal-export-table table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .pal-export-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding: 0;
+    background: var(--table-head-bg, var(--surface));
+    color: var(--text-muted);
+    font-size: var(--small);
+    font-weight: 500;
+    border-bottom: 1px solid var(--border-strong);
+    text-align: left;
+    white-space: nowrap;
+  }
+  .pal-export-table thead th.number, .pal-export-table tbody td.number {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+  .pal-export-table thead th button {
+    all: unset;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    padding: 10px 14px;
+    box-sizing: border-box;
+    cursor: pointer;
+  }
+  .pal-export-table thead th.number button { justify-content: flex-end; }
+  .pal-export-table thead th button:hover { color: var(--text); }
+  .pal-export-table thead th button[aria-sort=ascending]::after { content: "▲"; font-size: 10px; }
+  .pal-export-table thead th button[aria-sort=descending]::after { content: "▼"; font-size: 10px; }
+  .pal-export-table tbody td {
+    padding: var(--sp-1-5) var(--sp-3-5);
+    border-bottom: 1px solid var(--border);
+    max-width: 340px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pal-export-table tbody tr:hover { background: var(--hover); }
+  .pal-export-table .pal-table-empty {
+    padding: 20px var(--pad);
+    color: var(--text-muted);
+    font-size: var(--small);
+    text-align: center;
+  }
+  .plot { overflow-x: auto; }
+  .plot svg:not([width]) { width: 100%; height: auto; display: block; min-width: min(100%, 340px); }
+  .chart[data-mark=line] .plot .line { vector-effect: non-scaling-stroke; }
+  .chart .legend .swatch.reference {
+    background: none; width: 15px; height: 0; border-top: 2px dashed var(--c); border-radius: 0; vertical-align: middle;
+  }
+  .pal-static-widget {
+    padding: 8px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--r);
+    background: var(--surface);
+    color: var(--text);
+    font-size: var(--small);
+    min-height: var(--h);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .pal-static-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+}
+""".strip()
+
+_EXPORT_JS = r"""
+(() => {
+  "use strict";
+  const root = document.documentElement;
+  const fr = root.lang.split("-")[0] === "fr";
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    if (!root.dataset.theme) document.dispatchEvent(new Event("palier-theme"));
+  });
+  const themeBtn = document.getElementById("theme");
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      const cur = root.dataset.theme;
+      const isDark = cur === "dark" || (!cur && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      root.dataset.theme = isDark ? "light" : "dark";
+      document.dispatchEvent(new Event("palier-theme"));
+      themeBtn.setAttribute("aria-pressed", String(!isDark));
+    });
+  }
+  const foldBtn = document.getElementById("fold");
+  const sidebar = document.getElementById("sidebar");
+  if (foldBtn && sidebar) {
+    foldBtn.addEventListener("click", () => {
+      const closed = sidebar.classList.toggle("closed");
+      foldBtn.setAttribute("aria-expanded", String(!closed));
+    });
+  }
+  for (const group of document.querySelectorAll("[data-pal-tabs]")) {
+    const buttons = Array.from(group.querySelectorAll(":scope > .tablist > [role='tab']"));
+    const panels = Array.from(group.querySelectorAll(":scope > .pal-tab-panels > [role='tabpanel']"));
+    const activate = (idx, focusTab) => {
+      const clamped = Math.max(0, Math.min(buttons.length - 1, idx));
+      buttons.forEach((btn, i) => {
+        const on = i === clamped;
+        btn.setAttribute("aria-selected", String(on));
+        btn.tabIndex = on ? 0 : -1;
+        if (on && focusTab) btn.focus();
+      });
+      panels.forEach((panel, i) => { panel.hidden = i !== clamped; });
+    };
+    buttons.forEach((btn, i) => {
+      btn.addEventListener("click", () => activate(i, false));
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight") { ev.preventDefault(); activate((i + 1) % buttons.length, true); }
+        else if (ev.key === "ArrowLeft") { ev.preventDefault(); activate((i - 1 + buttons.length) % buttons.length, true); }
+        else if (ev.key === "Home") { ev.preventDefault(); activate(0, true); }
+        else if (ev.key === "End") { ev.preventDefault(); activate(buttons.length - 1, true); }
+      });
+    });
+  }
+  for (const wrap of document.querySelectorAll(".pal-export-table")) {
+    const dataEl = wrap.querySelector("script.pal-table-data");
+    const tbody = wrap.querySelector("tbody");
+    const countEl = wrap.querySelector("[data-table-count]");
+    const searchEl = wrap.querySelector(".table-search");
+    const sortButtons = Array.from(wrap.querySelectorAll("thead th button[data-col]"));
+    if (!dataEl || !tbody) continue;
+    let payload;
+    try { payload = JSON.parse(dataEl.textContent || "{}"); } catch (_err) { continue; }
+    const cols = Array.isArray(payload.columns) ? payload.columns : [];
+    const allRows = Array.isArray(payload.rows) ? payload.rows : [];
+    // Sort the raw data, but move the original cells so localised numbers
+    // and missing-value markers survive every search and sort.
+    const displayed = new Map(allRows.map((row, i) => [row, tbody.rows[i]]));
+    const totalRows = typeof payload.total_rows === "number" ? payload.total_rows : allRows.length;
+    const truncated = Boolean(payload.truncated);
+    let query = "";
+    let sortCol = -1;
+    let sortDir = 0;
+    const render = () => {
+      const q = query.trim().toLowerCase();
+      let rows = q ? allRows.filter((r) => r.some((v) => v !== null && v !== undefined && String(v).toLowerCase().includes(q))) : allRows.slice();
+      if (sortCol >= 0 && sortDir !== 0) {
+        const isNum = Boolean(cols[sortCol] && cols[sortCol].numeric);
+        rows.sort((a, b) => {
+          const av = a[sortCol], bv = b[sortCol];
+          if (av === null || av === undefined) return bv === null || bv === undefined ? 0 : 1;
+          if (bv === null || bv === undefined) return -1;
+          if (isNum && /^(?:u?int|decimal)/.test(cols[sortCol].type)
+              && /^[+-]?\d+(?:\.\d+)?$/.test(av) && /^[+-]?\d+(?:\.\d+)?$/.test(bv)) {
+            const [aInt, aFrac = ""] = String(av).split(".");
+            const [bInt, bFrac = ""] = String(bv).split(".");
+            const digits = Math.max(aFrac.length, bFrac.length);
+            const left = BigInt(aInt + aFrac.padEnd(digits, "0"));
+            const right = BigInt(bInt + bFrac.padEnd(digits, "0"));
+            return (left < right ? -1 : left > right ? 1 : 0) * sortDir;
+          }
+          if (isNum) {
+            const number = v => /^[-+]?inf$/i.test(v) ? (String(v)[0] === "-" ? -Infinity : Infinity) : Number(v);
+            const x = number(av), y = number(bv);
+            if (Number.isNaN(x) || Number.isNaN(y)) return Number.isNaN(x) - Number.isNaN(y);
+            return (x < y ? -1 : x > y ? 1 : 0) * sortDir;
+          }
+          return String(av).localeCompare(String(bv), root.lang, { numeric: true }) * sortDir;
+        });
+      }
+      const frag = document.createDocumentFragment();
+      if (!rows.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = Math.max(1, cols.length);
+        td.className = "pal-table-empty";
+        td.textContent = fr ? "Aucune ligne trouvée." : "No matching rows";
+        tr.appendChild(td);
+        frag.appendChild(tr);
+      } else {
+        for (const row of rows) frag.appendChild(displayed.get(row));
+      }
+      tbody.replaceChildren(frag);
+      if (countEl) {
+        const n = value => value.toLocaleString(root.dataset.numbers || root.lang);
+        const noun = fr ? (allRows.length > 1 ? "lignes" : "ligne") : (allRows.length === 1 ? "row" : "rows");
+        const prefix = q ? n(rows.length) + " / " : "";
+        const count = prefix + n(allRows.length) + " " + noun;
+        if (!truncated) countEl.textContent = count;
+        else if (fr) countEl.textContent = count + " sur " + n(totalRows) + " · extrait";
+        else if (q) countEl.textContent = count + " (of " + n(totalRows) + ")";
+        else countEl.textContent = "Showing " + n(allRows.length) + " of " + n(totalRows) + " rows (truncated)";
+      }
+    };
+    if (searchEl) {
+      searchEl.addEventListener("input", () => { query = searchEl.value; render(); });
+    }
+    sortButtons.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const colIdx = Number(btn.dataset.col);
+        if (sortCol === colIdx) sortDir = sortDir === 1 ? -1 : (sortDir === -1 ? 0 : 1);
+        else { sortCol = colIdx; sortDir = 1; }
+        sortButtons.forEach((b) => b.removeAttribute("aria-sort"));
+        if (sortDir === 1) btn.setAttribute("aria-sort", "ascending");
+        else if (sortDir === -1) btn.setAttribute("aria-sort", "descending");
+        render();
+      });
+    });
+  }
+})();
+""".strip()
+
+
+class ExportScriptError(RuntimeError):
+    """Raised when the target script fails with a runtime error during HTML export."""
+
+
+def _escape(value: Any) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    """Serialize JSON safely for embedding inside `<script>` tags (blocks `</script>`, `<!--`, LS/PS)."""
+    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return (
+        raw.replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _safe_style_text(css: str) -> str:
+    return css.replace("</", "<\\/")
+
+
+def _web_file(name: str) -> Path:
+    installed = Path(__file__).resolve().parent / "web" / name
+    if installed.is_file():
+        return installed
+    return Path(__file__).resolve().parents[2] / "server" / "web" / name
+
+
+def _chart_scripts(native: bool, plotly: bool) -> str:
+    """Inline only trusted installed modules. Props live in separate inert JSON blocks."""
+    if not (native or plotly):
+        return ""
+    scripts = ""
+    modules = ["dom.js"]
+    if native:
+        modules.extend(("layout.js", "analysis.js", "chart_tools.js", "chart.js"))
+    if plotly:
+        from .ui.extras import _plotly_asset
+
+        # Do not let a figure choose executable code by URL, asset id or file name.
+        js = _plotly_asset()[1].decode().replace("\r\n", "\n").replace("\r", "\n")
+        js = re.sub(r"</script", r"<\\/script", js, flags=re.IGNORECASE)
+        scripts += f"<script>\n{js}\n</script>\n"
+        modules.append("plot_adapter.js")
+    # These small ES modules use named one-line imports, with no external
+    # dependencies. The snapshot runs their exports in one private module scope.
+    bundle = "\n".join(
+        re.sub(r"^import \{[^\n]*\} from [^\n]+;\n", "", _web_file(name).read_text(encoding="utf-8"), flags=re.MULTILINE)
+        for name in modules
+    )
+    if native:
+        bundle += """
+for (const json of document.querySelectorAll("script[data-native-chart]")) {
+  const snapshot = json.parentNode;
+  const props = JSON.parse(json.textContent);
+  const view = chart({...props, selection_mode:null, snapshot:true}, {});
+  view.node.style.cssText = snapshot.style.cssText;
+  snapshot.replaceWith(view.node);
+}
+"""
+    if plotly:
+        bundle += """
+for (const json of document.querySelectorAll("script[data-plotly-figure]")) {
+  const node = json.parentNode, props = JSON.parse(json.textContent);
+  json.remove();
+  plotAdapter(node).update(props);
+}
+"""
+    return scripts + f'<script type="module">\n{bundle}\n</script>\n'
+
+
+def _load_base_css() -> str:
+    style_path = _web_file("style.css")
+    if not style_path.is_file():
+        return ""
+    raw = style_path.read_text(encoding="utf-8")
+    # Keep the same metrics without network requests or machine-specific fonts.
+    for name in ("geist.woff2", "geist-mono.woff2"):
+        encoded = base64.b64encode(_web_file(f"fonts/{name}").read_bytes()).decode("ascii")
+        raw = raw.replace(f'url("/fonts/{name}")', f'url("data:font/woff2;base64,{encoded}")')
+    license_text = _web_file("fonts/OFL.txt").read_text(encoding="utf-8").replace("*/", "* /")
+    return f"/* {license_text} */\n{raw.strip()}"
+
+
+def _render_theme_css(page_cfg: dict[str, Any]) -> str:
+    blocks: list[str] = []
+    design = page_cfg.get("design_theme")
+    if isinstance(design, dict):
+        tokens = design.get("tokens")
+        dark_tokens = design.get("dark_tokens")
+        extra_css = design.get("css")
+        layer_parts: list[str] = []
+        if isinstance(tokens, dict) and tokens:
+            decls = "; ".join(
+                f"{k}: {v}"
+                for k, v in tokens.items()
+                if isinstance(k, str) and k.startswith("--pal-") and isinstance(v, str)
+            )
+            if decls:
+                layer_parts.append(f":root {{ {decls}; }}")
+        if isinstance(dark_tokens, dict) and dark_tokens:
+            dark_decls = "; ".join(
+                f"{k}: {v}"
+                for k, v in dark_tokens.items()
+                if isinstance(k, str) and k.startswith("--pal-") and isinstance(v, str)
+            )
+            if dark_decls:
+                layer_parts.append(f':root[data-theme="dark"] {{ {dark_decls}; }}')
+                layer_parts.append(
+                    f'@media (prefers-color-scheme: dark) {{ :root:not([data-theme="light"]) {{ {dark_decls}; }} }}'
+                )
+        if isinstance(extra_css, str) and extra_css.strip():
+            layer_parts.append(extra_css.strip())
+        if layer_parts:
+            blocks.append("@layer palier.theme {\n" + "\n".join(layer_parts) + "\n}")
+    return "\n".join(blocks)
+
+
+def _render_inline_md(text: str) -> str:
+    escaped = _escape(text)
+    code_spans: list[str] = []
+
+    def _stash_code(match: re.Match[str]) -> str:
+        idx = len(code_spans)
+        code_spans.append(f"<code>{match.group(1)}</code>")
+        return f"\x00CODE{idx}\x00"
+
+    escaped = _INLINE_CODE_RE.sub(_stash_code, escaped)
+
+    def _replace_link(match: re.Match[str]) -> str:
+        label, href = match.group(1), match.group(2).strip()
+        if href.startswith(_SAFE_LINK_PREFIXES):
+            return f'<a href="{href}" rel="noreferrer">{label}</a>'
+        return label
+
+    escaped = _LINK_RE.sub(_replace_link, escaped)
+    escaped = _BOLD_RE.sub(r"<strong>\1</strong>", escaped)
+    escaped = _ITALIC_RE.sub(r"<em>\1</em>", escaped)
+    for idx, snippet in enumerate(code_spans):
+        escaped = escaped.replace(f"\x00CODE{idx}\x00", snippet)
+    return escaped
+
+
+def _render_markdown(body: str) -> str:
+    lines = str(body or "").splitlines()
+    out: list[str] = []
+    para: list[str] = []
+    list_tag: str | None = None
+
+    def flush_para() -> None:
+        if para:
+            out.append(f"<p>{'<br>'.join(_render_inline_md(line) for line in para)}</p>")
+            para.clear()
+
+    def close_list() -> None:
+        nonlocal list_tag
+        if list_tag is not None:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            flush_para()
+            close_list()
+            continue
+        if stripped.startswith("### "):
+            flush_para()
+            close_list()
+            out.append(f"<h3>{_render_inline_md(stripped[4:])}</h3>")
+        elif stripped.startswith("## "):
+            flush_para()
+            close_list()
+            out.append(f"<h2>{_render_inline_md(stripped[3:])}</h2>")
+        elif stripped.startswith("# "):
+            flush_para()
+            close_list()
+            out.append(f"<h1>{_render_inline_md(stripped[2:])}</h1>")
+        elif stripped.startswith("> "):
+            flush_para()
+            close_list()
+            out.append(f"<blockquote>{_render_inline_md(stripped[2:])}</blockquote>")
+        elif stripped.startswith(("- ", "* ")):
+            flush_para()
+            if list_tag != "ul":
+                close_list()
+                out.append("<ul>")
+                list_tag = "ul"
+            out.append(f"<li>{_render_inline_md(stripped[2:])}</li>")
+        elif re.match(r"^\d+\.\s+", stripped):
+            flush_para()
+            if list_tag != "ol":
+                close_list()
+                out.append("<ol>")
+                list_tag = "ol"
+            item = re.sub(r"^\d+\.\s+", "", stripped)
+            out.append(f"<li>{_render_inline_md(item)}</li>")
+        else:
+            close_list()
+            para.append(raw)
+
+    flush_para()
+    close_list()
+    return "".join(out) or "<p></p>"
+
+
+def _cell_to_json(val: Any) -> Any:
+    if isinstance(val, int) and abs(val) >= 2**53:
+        return str(val)
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        if math.isnan(val):
+            return None
+        if math.isinf(val):
+            return "inf" if val > 0 else "-inf"
+        return val
+    if isinstance(val, Decimal):
+        if val.is_nan():
+            return None
+        if val.is_infinite():
+            return "-inf" if val.is_signed() else "inf"
+        return format(val, "f")
+    if isinstance(val, (dt.datetime, dt.date, dt.time)):
+        return val.isoformat()
+    if isinstance(val, (bytes, bytearray)):
+        return f"<{len(val)} bytes>"
+    if isinstance(val, (list, tuple)):
+        return [_cell_to_json(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _cell_to_json(v) for k, v in val.items()}
+    return str(val)
+
+
+def _decode_arrow_table(
+    blob: bytes | bytearray | memoryview | pa.Buffer,
+    max_table_rows: int,
+    declared_cols: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    with pa.ipc.open_stream(pa.py_buffer(blob)) as reader:
+        table = reader.read_all()
+    total_rows = int(table.num_rows)
+    truncated = total_rows > max_table_rows
+    sliced = table.slice(0, max_table_rows) if truncated else table
+
+    label_by_idx: dict[int, str] = {}
+    if isinstance(declared_cols, list):
+        for i, col in enumerate(declared_cols):
+            if isinstance(col, dict) and isinstance(col.get("name"), str):
+                label_by_idx[i] = col["name"]
+
+    columns: list[dict[str, Any]] = []
+    col_lists: list[list[Any]] = []
+    for idx, field in enumerate(sliced.schema):
+        is_num = (
+            pa.types.is_integer(field.type)
+            or pa.types.is_floating(field.type)
+            or pa.types.is_decimal(field.type)
+        )
+        columns.append(
+            {
+                "name": label_by_idx.get(idx, field.name),
+                "type": str(field.type),
+                "numeric": bool(is_num),
+            }
+        )
+        col_lists.append([_cell_to_json(v) for v in sliced.column(idx).to_pylist()])
+
+    num_out = sliced.num_rows
+    rows = [[col_lists[c][r] for c in range(len(columns))] for r in range(num_out)]
+    return {
+        "columns": columns,
+        "rows": rows,
+        "total_rows": total_rows,
+        "truncated": truncated,
+    }
+
+
+def _nice_ticks(low: float, high: float, wanted: int = 5) -> tuple[list[float], float]:
+    span = high - low
+    if not math.isfinite(span) or span <= 0:
+        span = 1.0
+        high = low + 1.0
+    raw = max(span / max(1, wanted), math.ulp(low), math.ulp(high), sys.float_info.min)
+    power = 10.0 ** math.floor(math.log10(raw))
+    step = power
+    for mult in (1.0, 2.0, 2.5, 5.0, 10.0):
+        cand = mult * power
+        if cand >= raw:
+            step = cand
+            break
+    start = math.ceil(low / step - 1e-9) * step
+    ticks: list[float] = []
+    v = start
+    guard = 0
+    while v <= high + step * 1e-6 and guard < 32:
+        ticks.append(round(v, 10))
+        v += step
+        guard += 1
+    if not ticks:
+        ticks = [low, high]
+    return ticks, step
+
+
+def _format_axis_num(val: float, largest: float, y_format: str, step: float, french: bool) -> str:
+    if y_format == "percent":
+        return f"{round(val * 100)}%"
+    if abs(val) < 1e-12:
+        return "0"
+    # Keep adjacent ticks distinct even for a domain such as 980k…1.04M.
+    scale, unit = 1, ""
+    if largest >= 1e9:
+        scale, unit = 10**9, "Md" if french else "B"
+    elif largest >= 1e6:
+        scale, unit = 10**6, "M"
+    elif largest >= 10_000:
+        scale, unit = 1000, "k"
+    if step < scale / 1000:
+        scale, unit = 1, ""
+    digits = min(12, max(0, 1 + math.ceil(math.log10(scale) - math.log10(step))))
+    text = f"{val / scale:,.{digits}f}".replace(",", " ")
+    if digits:
+        text = text.rstrip("0").rstrip(".")
+    if french:
+        text = text.replace(".", ",")
+    return text + (" " if unit and french else "") + unit
+
+
+def _format_x_tick(val: Any, x_kind: str) -> str:
+    if val is None:
+        return "—"
+    s = str(val)
+    if x_kind == "time" and len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
+        if s[8:10] == "01" and (len(s) == 10 or s[11:19] == "00:00:00"):
+            return s[:7]
+        return s[:10]
+    if len(s) > 16:
+        return s[:15] + "…"
+    return s
+
+
+def _chart_number(
+    value: Any, style: dict[str, Any], french: bool, numbers: str, *,
+    axis: tuple[float, float] | None = None, digits: int = 2,
+) -> str:
+    """Mirror the live chart's readings, without rounding away distinct axis ticks."""
+    if value is None:
+        return "—"
+    kind = style.get("y_format") or style.get("format") or ""
+    percent = kind == "percent" or kind.endswith("%")
+    suffix = {"EUR": "€", "GBP": "£", "USD": "$"}.get(kind, "")
+    scale = 100 if percent else 1
+    scaled = value * scale
+    if axis is not None:
+        largest, step = axis
+        text = _format_axis_num(scaled, largest * scale, "", step * scale, french)
+    else:
+        fixed = re.search(r"\.([0-9])[%f]$", kind)
+        decimals = int(fixed[1]) if fixed else 1 if percent else digits
+        # Intl.NumberFormat rounds ties away from zero, unlike Python's round().
+        with localcontext() as ctx:
+            ctx.rounding = ROUND_HALF_UP
+            text = f"{Decimal(str(scaled)):.{decimals}f}"
+        if not fixed and not percent and decimals:
+            text = text.rstrip("0").rstrip(".")
+        text = _display_cell(text, True, french, numbers)
+    if percent:
+        return text + (" %" if french else "%")
+    return text + "".join(" " + unit for unit in (suffix, style.get("unit")) if unit)
+
+
+def _render_chart_svg(
+    props: dict[str, Any], *, french: bool = False, paired: bool = False, numbers: str = ""
+) -> str:
+    mark = str(props.get("mark", "line"))
+    xs = props.get("x") or []
+    series_list = props.get("series") or []
+    height = int(props.get("height") or 300)
+    height = max(180, min(640, height))
+    width = 400 if props.get("horizontal") and (paired or props.get("span", 12) <= 6) else 760
+    x_kind = str(props.get("x_kind", "category"))
+    x_label = str(props.get("x_label") or "")
+    y_label = str(props.get("y_label") or "")
+    title = str(props.get("title") or "")
+    y_format = str(props.get("y_format") or "")
+    french_numbers = numbers == "fr-FR" if numbers else french
+    stacked = mark in ("area", "bar") and len(series_list) > 1 and props.get("stacked", True) is not False
+
+    parts: list[str] = [f'<figure class="chart" data-mark="{_escape(mark)}">']
+    if title:
+        parts.append(f'<div class="chart-title">{_escape(title)}</div>')
+
+    if props.get("notice"):
+        parts.append(f'<figcaption class="muted">{_escape(props["notice"])}</figcaption>')
+    if not xs or not series_list:
+        message = "Aucune donnée sur ce périmètre." if french else "No chart data"
+        parts.append(f'<p class="chart-empty">{message}</p></figure>')
+        return "".join(parts)
+
+    single_ink = len(series_list) == 1
+    slots = [0 if single_ink else (i % 8 + 1) for i in range(len(series_list))]
+    if single_ink and props.get("reference") is not None:
+        slots = [2 if series_list[0]["name"] == props["reference"] else 1]
+
+    if mark in ("histogram", "heatmap", "waterfall", "bullet"):
+        # The shared client draws the geometry. Keep a readable fallback in
+        # viewers that intentionally disable the snapshot's scripts.
+        parts.append('<div class="chart-data"><table><thead><tr>')
+        for name in [x_label, *(s["name"] for s in series_list)]:
+            parts.append(f'<th scope="col">{_escape(name)}</th>')
+        parts.append("</tr></thead><tbody>")
+        def row(key: Any, values: list[Any], *, movement: bool = False) -> None:
+            parts.append(f'<tr><th scope="row">{_escape(key)}</th>')
+            for j, value in enumerate(values):
+                sign = "+" if movement and j == 0 and value is not None and value > 0 else ""
+                reading = _chart_number(value, props, french_numbers, numbers)
+                parts.append(f'<td>{_escape(sign + reading)}</td>')
+            parts.append("</tr>")
+
+        if mark == "waterfall":
+            row(props["start_label"], [None, props["start"]])
+        if mark == "histogram":
+            edges = [_chart_number(v, props["bin_style"], french_numbers, numbers, digits=10) for v in props["edges"]]
+        for i, key in enumerate(xs):
+            if mark == "histogram":
+                key = edges[i] if props["edges"][i] == props["edges"][i + 1] else (
+                    f"[{edges[i]} ; {edges[i + 1]}{']' if i == len(xs) - 1 else '['}"
+                )
+            row(key, [s["values"][i] for s in series_list], movement=mark == "waterfall")
+        if mark == "waterfall":
+            row(props["end_label"], [None, props["end"]])
+        parts.append("</tbody></table></div></figure>")
+        return "".join(parts)
+
+    # Legend
+    if len(series_list) > 1 or props.get("reference") is not None:
+        legend_items = []
+        for idx, ser in enumerate(series_list):
+            color_attr = f' style="background:{_escape(ser["color"])}"' if ser.get("color") else ""
+            role = " reference" if props.get("reference") is not None and ser["name"] == props["reference"] else ""
+            legend_items.append(
+                f'<span><i class="swatch s{slots[idx]}{role}"{color_attr}></i>{_escape(ser.get("name", ""))}</span>'
+            )
+        parts.append(f'<div class="chart-bar"><div class="legend">{"".join(legend_items)}</div></div>')
+
+    # Compute Y domain
+    vals: list[float] = []
+    if stacked:
+        for i in range(len(xs)):
+            pos_sum = 0.0
+            neg_sum = 0.0
+            for ser in series_list:
+                v = ser.get("values", [])[i] if i < len(ser.get("values", [])) else None
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    fv = float(v)
+                    if fv >= 0:
+                        pos_sum += fv
+                    else:
+                        neg_sum += fv
+            vals.append(pos_sum)
+            vals.append(neg_sum)
+    else:
+        for ser in series_list:
+            for v in (*ser.get("values", []), *ser.get("lows", [])):
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    vals.append(float(v))
+
+    target = props.get("y_ref")
+    if target is not None:
+        vals.append(target)
+    low = min(vals) if vals else 0.0
+    high = max(vals) if vals else 1.0
+    if y_format == "percent":
+        low, high = 0.0, 1.0
+    else:
+        zero = props.get("y_zero")
+        if mark in ("area", "bar") or zero is True or (
+            zero is not False and (mark != "line" or low < (high - low) * 0.5)
+        ):
+            low = min(0.0, low)
+            high = max(0.0, high)
+        if low == high:
+            high = low + max(1.0, math.ulp(low) * 8)
+        _, step0 = _nice_ticks(low, high, 5)
+        low = math.floor(low / step0) * step0
+        high = math.ceil(high / step0) * step0
+
+    y_ticks, step = _nice_ticks(low, high, 5)
+    largest = max(abs(low), abs(high))
+    def display(v: float, *, axis: bool = False) -> str:
+        return _chart_number(v, props, french_numbers, numbers, axis=(largest, step) if axis else None)
+
+    y_texts = [display(t, axis=True) for t in y_ticks]
+    if numbers == "en-US":
+        y_texts = [text.replace(" ", ",") for text in y_texts]
+    horizontal = mark == "bar" and bool(props.get("horizontal"))
+    x_labels_txt = [_format_x_tick(xv, x_kind) for xv in xs]
+    if x_kind == "time" and all(x and len(str(x)) == 10 for x in xs) and not all(str(x).endswith("-01") for x in xs):
+        pattern = "%d/%m" if len({str(x)[:4] for x in xs}) == 1 else "%d/%m/%y"
+        x_labels_txt = [dt.date.fromisoformat(str(x)).strftime(pattern) if french else str(x) for x in xs]
+    left_labels = x_labels_txt if horizontal else y_texts
+    left_title, bottom_title = (x_label, y_label) if horizontal else (y_label, x_label)
+    show_left_title = bool(left_title and not title)
+    pad_top = 20
+    pad_right = 40 if horizontal else 20
+    pad_bottom = 36 if bottom_title else 30
+    label_width = max(map(len, left_labels), default=1) * 8
+    pad_left = min(260, max(52, label_width + 18 + (18 if show_left_title else 0)))
+    inner_w = max(80, width - pad_left - pad_right)
+    inner_h = max(60, height - pad_top - pad_bottom)
+
+    def y_px(v: float) -> float:
+        fraction = (v - low) / (high - low)
+        return pad_left + inner_w * fraction if horizontal else pad_top + inner_h * (1.0 - fraction)
+
+    n_x = len(xs)
+    band = (inner_h if horizontal else inner_w) / max(1, n_x)
+    if mark != "bar" and x_kind in ("number", "time") and n_x > 1:
+        def coordinate(value):
+            if x_kind == "time":
+                stamp = dt.datetime.fromisoformat(str(value))
+                return (stamp if stamp.tzinfo else stamp.replace(tzinfo=dt.UTC)).timestamp()
+            return float(value)
+
+        scaled = [coordinate(x) if x is not None else None for x in xs]
+        valid = [x for x in scaled if x is not None]
+        start, end = min(valid, default=0), max(valid, default=0)
+
+        def x_px(i: int) -> float:
+            value = scaled[i]
+            fraction = (value - start) / (end - start) if end > start and value is not None else 0.5
+            return pad_left + inner_w * fraction
+    else:
+        def x_px(i: int) -> float:
+            return (pad_top if horizontal else pad_left) + band * (i + 0.5)
+
+    svg_parts: list[str] = [
+        '<div class="plot">',
+        f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{_escape(title or mark + " chart")}">',
+    ]
+
+    def axis_text(position: float, text: str, *, left: bool) -> str:
+        if left:
+            x, y, anchor = pad_left - 10.0, position + 4, "end"
+        else:
+            x, y, anchor = position, height - (18 if bottom_title else 10), "middle"
+        return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{_escape(text)}</text>'
+
+    svg_parts.append('<g class="grid-layer">')
+    for tick_val, tick_text in zip(y_ticks, y_texts):
+        pos = y_px(tick_val)
+        cls = "axis" if abs(tick_val) < 1e-12 else "grid"
+        x1, x2, y1, y2 = ((pos, pos, pad_top, height - pad_bottom) if horizontal
+                          else (pad_left, width - pad_right, pos, pos))
+        svg_parts.append(
+            f'<line class="{cls}" x1="{x1:.1f}" x2="{x2:.1f}" y1="{y1:.1f}" y2="{y2:.1f}"/>'
+            + axis_text(pos, tick_text, left=not horizontal)
+        )
+    if show_left_title:
+        mid_y = pad_top + inner_h / 2.0
+        svg_parts.append(
+            f'<text class="axis-title" x="14" y="{mid_y:.1f}" transform="rotate(-90 14 {mid_y:.1f})" '
+            f'text-anchor="middle">{_escape(left_title)}</text>'
+        )
+    svg_parts.append('</g><g class="axis-layer">')
+    max_x_len = max(map(len, x_labels_txt), default=1)
+    max_ticks = max(2, int(inner_h / 18 if horizontal else inner_w / max(36, max_x_len * 7 + 14)))
+    count = min(n_x, max_ticks)
+    last_tick = -math.inf
+    for k in range(count):
+        i = round(k * (n_x - 1) / max(1, count - 1))
+        at = x_px(i)
+        if not horizontal:
+            at = min(at, width - len(x_labels_txt[i]) * 4)
+        if at - last_tick >= (16 if horizontal else max_x_len * 7 + 4):
+            svg_parts.append(axis_text(at, x_labels_txt[i], left=horizontal))
+            last_tick = at
+    if bottom_title:
+        svg_parts.append(
+            f'<text class="axis-title" x="{pad_left + inner_w / 2.0:.1f}" y="{height - 3:.1f}" '
+            f'text-anchor="middle">{_escape(bottom_title)}</text>'
+        )
+    svg_parts.append('</g><g class="marks-layer">')
+    y0 = y_px(max(low, min(high, 0.0)))
+
+    if mark == "bar":
+        # Compute intervals once for both orientations. Positive and negative
+        # stacks start on opposite sides of zero, as in the live renderer.
+        groups = 1 if stacked else len(series_list)
+        group_size = min(24 * groups if horizontal else 64, band * 0.72)
+        thickness = max(1.0, group_size / groups)
+        positive, negative = [0.0] * n_x, [0.0] * n_x
+        for s_idx, ser in enumerate(series_list):
+            slot = slots[s_idx]
+            style_attr = f' style="fill:{_escape(ser["color"])}"' if ser.get("color") else ""
+            lows = ser.get("lows", [])
+            for i, v in enumerate(ser.get("values", [])[:n_x]):
+                if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
+                    continue
+                bottom = lows[i] if not stacked and i < len(lows) else None
+                if stacked:
+                    bases = positive if v >= 0 else negative
+                    start = y_px(bases[i])
+                    bases[i] += v
+                    end = y_px(bases[i])
+                else:
+                    start, end = (y_px(bottom) if bottom is not None else y0), y_px(v)
+                offset = x_px(i) - group_size / 2 + (0 if stacked else s_idx * thickness)
+                edge, size = min(start, end), abs(end - start)
+                rx, ry, rw, rh = ((edge, offset, size, thickness) if horizontal
+                                  else (offset, edge, thickness, size))
+                bounds = f"{display(bottom)}–{display(v)}" if bottom is not None else display(v)
+                tip = f"{ser.get('name', '')}: {bounds} ({x_labels_txt[i]})"
+                svg_parts.append(
+                    f'<rect class="bar s{slot}"{style_attr} x="{rx:.1f}" y="{ry:.1f}" '
+                    f'width="{rw:.1f}" height="{rh:.1f}" rx="2"><title>{_escape(tip)}</title></rect>'
+                )
+    elif mark == "scatter":
+        sizes = props.get("sizes")
+        valid = [v for v in sizes or [] if v is not None and v > 0]
+        smallest, biggest = min(valid, default=0), max(valid, default=0)
+
+        def radius(i: int) -> float:
+            if sizes is not None:
+                v = sizes[i]
+                if v is None or v <= 0:
+                    return 3.5
+                if biggest == smallest:
+                    return 6
+                return round(3 + 11 * math.sqrt((v - smallest) / (biggest - smallest)), 2)
+            if props.get("point_size"):
+                return round(max(1.5, min(24, math.sqrt(props["point_size"]))), 2)
+            return 4.5
+
+        for s_idx, ser in enumerate(series_list):
+            slot = slots[s_idx]
+            style_attr = f' style="fill:{_escape(ser["color"])}"' if ser.get("color") else ""
+            s_vals = ser.get("values", [])
+            s_name = str(ser.get("name", ""))
+            for i in range(n_x):
+                v = s_vals[i] if i < len(s_vals) else None
+                if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(float(v)):
+                    continue
+                fv = float(v)
+                tip = f"{s_name}: {display(fv)} ({x_labels_txt[i]})"
+                svg_parts.append(
+                    f'<circle class="point s{slot}"{style_attr} cx="{x_px(i):.1f}" cy="{y_px(fv):.1f}" r="{radius(i):g}">'
+                    f"<title>{_escape(tip)}</title></circle>"
+                )
+    else:
+        # A stacked area must return to the previous series, not the axis.
+        positive, negative = [0.0] * n_x, [0.0] * n_x
+        for s_idx, ser in enumerate(series_list):
+            slot = slots[s_idx]
+            stroke_attr = f' style="stroke:{_escape(ser["color"])}"' if ser.get("color") else ""
+            if props.get("reference") is not None and ser["name"] == props["reference"]:
+                stroke_attr += ' stroke-dasharray="5 5"'
+            fill_attr = f' style="fill:{_escape(ser["color"])}"' if ser.get("color") else ""
+            s_vals = ser.get("values", [])
+            s_name = str(ser.get("name", ""))
+            baseline = [y0] * n_x
+            segments: list[list[tuple[float, float, float, int]]] = []
+            cur_seg: list[tuple[float, float, float, int]] = []
+            breaks = set(props.get("breaks", ()))
+            for i in range(n_x):
+                if i in breaks and cur_seg:
+                    segments.append(cur_seg)
+                    cur_seg = []
+                v = s_vals[i] if i < len(s_vals) else None
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    fv = float(v)
+                    top = fv
+                    if stacked:
+                        bases = positive if fv >= 0 else negative
+                        baseline[i] = y_px(bases[i])
+                        bases[i] += fv
+                        top = bases[i]
+                    cur_seg.append((x_px(i), y_px(top), fv, i))
+                else:
+                    if cur_seg:
+                        segments.append(cur_seg)
+                        cur_seg = []
+            if cur_seg:
+                segments.append(cur_seg)
+            for seg in segments:
+                d_line = " ".join(
+                    f"{'M' if j == 0 else 'L'}{pt[0]:.1f},{pt[1]:.1f}" for j, pt in enumerate(seg)
+                )
+                if mark == "area" and len(seg) >= 2:
+                    lower = " ".join(f"L{px:.1f},{baseline[i]:.1f}" for px, _, _, i in reversed(seg))
+                    d_area = f"{d_line} {lower} Z"
+                    svg_parts.append(f'<path class="area s{slot}"{fill_attr} d="{d_area}"/>')
+                svg_parts.append(f'<path class="line s{slot}"{stroke_attr} d="{d_line}"/>')
+                if len(seg) <= (120 if props.get("points") else 8 if props.get("reference") is not None else 48):
+                    for px_x, px_y, fv, idx in seg:
+                        tip = f"{s_name}: {display(fv)} ({x_labels_txt[idx]})"
+                        svg_parts.append(
+                            f'<circle class="line-pt s{slot}"{fill_attr} cx="{px_x:.1f}" cy="{px_y:.1f}" r="3">'
+                            f"<title>{_escape(tip)}</title></circle>"
+                        )
+
+    if target is not None:
+        at = y_px(target)
+        x1, x2 = (at, at) if horizontal else (pad_left, pad_left + inner_w)
+        y1, y2 = (pad_top, pad_top + inner_h) if horizontal else (at, at)
+        name = props.get("ref_label") or ("Objectif" if french else "Target")
+        svg_parts.append(
+            f'<line class="target-line" x1="{x1}" x2="{x2}" y1="{y1}" y2="{y2}"/>'
+            f'<text class="strong target-label" x="{pad_left + inner_w}" y="{y1 - 6}" text-anchor="end">'
+            f'{_escape(name)} · {_escape(display(target))}</text>'
+        )
+    svg_parts.append("</g></svg></div></figure>")
+    return "".join(parts) + "".join(svg_parts)
+
+
+def _display_cell(value: Any, numeric: bool, french: bool, numbers: str = "") -> str:
+    if value is None:
+        return "—"
+    text = str(value)
+    if (numbers or french) and numeric and re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+        # Arrow integers and decimals may already be strings to protect precision.
+        whole, _, fraction = text.partition(".")
+        if numbers or len(whole.lstrip("-")) > 4:
+            whole = re.sub(r"\B(?=(\d{3})+(?!\d))", "," if numbers == "en-US" else " ", whole)
+        point = "." if numbers == "en-US" else ","
+        return whole + (point + fraction if fraction else "")
+    return text
+
+
+def _metric_text(props: dict[str, Any], numbers: str) -> str:
+    text = str(props.get("value", "—"))
+    if not numbers or not props.get("number_kind"):
+        return text
+    if props["number_kind"] == "EUR" and text.endswith(" €"):
+        raw = text[:-2].replace(" ", "").replace(",", ".")
+        return _display_cell(raw, True, False, numbers) + " €"
+    return _display_cell(text, True, False, numbers)
+
+
+def _render_table_html(
+    table_id: str,
+    table_data: dict[str, Any],
+    height: int = 360,
+    border: bool = True,
+    *,
+    french: bool = False,
+    searchable: bool = True,
+    numbers: str = "",
+) -> str:
+    cols = table_data["columns"]
+    rows = table_data["rows"]
+    total_rows = table_data["total_rows"]
+    truncated = table_data["truncated"]
+
+    def count(value: int) -> str:
+        return _display_cell(value, True, french, numbers or ("fr-FR" if french else "en-US"))
+
+    if french:
+        noun = "lignes" if len(rows) > 1 else "ligne"
+        count_text = f"{count(len(rows))} {noun}"
+        if truncated:
+            count_text += f" sur {count(total_rows)} · extrait"
+    elif truncated:
+        count_text = f"Showing {count(len(rows))} of {count(total_rows)} rows (truncated)"
+    else:
+        count_text = f"{count(total_rows)} {'row' if total_rows == 1 else 'rows'}"
+
+    th_parts = []
+    for idx, col in enumerate(cols):
+        num_cls = ' class="number"' if col["numeric"] else ""
+        th_parts.append(
+            f'<th{num_cls}><button type="button" data-col="{idx}">{_escape(col["name"])}</button></th>'
+        )
+
+    body_rows: list[str] = []
+    if not rows:
+        message = "Aucune ligne sur ce périmètre." if french else "Empty table"
+        body_rows.append(f'<tr><td colspan="{max(1, len(cols))}" class="pal-table-empty">{message}</td></tr>')
+    else:
+        for row in rows:
+            cells = []
+            for idx, col in enumerate(cols):
+                val = row[idx] if idx < len(row) else None
+                num_cls = ' class="number"' if col["numeric"] else ""
+                cells.append(f"<td{num_cls}>{_escape(_display_cell(val, col['numeric'], french, numbers))}</td>")
+            body_rows.append(f"<tr>{''.join(cells)}</tr>")
+
+    json_blob = _safe_json_for_script(table_data)
+    max_h = max(160, min(680, int(height or 360)))
+    placeholder = "Rechercher…" if french else "Filter rows..."
+    search_label = "Rechercher dans le tableau" if french else "Filter table rows"
+    search = (
+        f'<div class="table-tools"><input type="search" class="table-search" placeholder="{placeholder}" '
+        f'aria-label="{search_label}"></div>'
+    ) if searchable else ""
+    return (
+        f'<div class="table pal-table pal-export-table{"" if border else " borderless"}" data-table-id="{_escape(table_id)}">'
+        '<div class="pal-table-bar">'
+        f'<span data-table-count>{_escape(count_text)}</span>'
+        f"{search}"
+        "</div>"
+        f'<div class="scroller" style="max-height:{max_h}px">'
+        "<table>"
+        f"<thead><tr>{''.join(th_parts)}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        "</table>"
+        "</div>"
+        f'<script type="application/json" class="pal-table-data">{json_blob}</script>'
+        "</div>"
+    )
+
+
+def _delta_html(delta: Any, delta_color: str, cls_prefix: str = "delta") -> str:
+    if delta is None or str(delta) == "":
+        return ""
+    raw = str(delta).strip()
+    if not re.match(r"^[-+−]?\s*\d", raw) or re.fullmatch(r"[-+−]?\s*0+(?:[.,]0+)?(?:\s*[%€$£])?", raw):
+        return f'<div class="{cls_prefix} neutral">{_escape(raw)}</div>'
+    falling = raw.startswith(("-", "−"))
+    if delta_color == "off":
+        tone = "neutral"
+    elif falling == (delta_color == "inverse"):
+        tone = "good"
+    else:
+        tone = "bad"
+    arrow = "↓" if falling else "↑"
+    shown = raw.lstrip("+-−")
+    return f'<div class="{cls_prefix} {tone}">{arrow} {_escape(shown)}</div>'
+
+
+def _sparkline_html(props: dict[str, Any]) -> str:
+    """Same 120 × 32 coordinates and zero baseline as the native metric."""
+    data = [v for v in props.get("chart_data", ()) if v is not None and math.isfinite(v)]
+    if not data:
+        return ""
+    kind = props.get("chart_type", "line")
+    origin = data[0] if kind == "line" else 0
+    low, high = min(origin, min(data)), max(origin, max(data))
+    step = 120 / (len(data) if kind == "bar" else max(1, len(data) - 1))
+
+    def y(value: float) -> float:
+        return 16 if high == low else 30 - 28 * (value - low) / (high - low)
+
+    if kind == "bar":
+        path = "".join(f"M{(i + 0.5) * step:.2f} {y(0):.2f}V{y(v):.2f}" for i, v in enumerate(data))
+        marks = f'<path d="{path}" stroke="currentColor" stroke-width="{step * 0.75:.2f}"/>'
+    elif len(data) == 1:
+        marks = f'<circle cx="60" cy="{y(data[0]):.2f}" r="2" fill="currentColor"/>'
+    else:
+        path = "M" + "L".join(f"{i * step:.2f} {y(v):.2f}" for i, v in enumerate(data))
+        marks = ""
+        if kind == "area":
+            marks = f'<path d="{path}V{y(0):.2f}H0Z" fill="currentColor" opacity=".16"/>'
+        marks += (
+            f'<path d="{path}" fill="none" stroke="currentColor" stroke-width="2" '
+            'vector-effect="non-scaling-stroke"/>'
+        )
+    label = ", ".join(str(v) for v in data)
+    return (
+        '<svg class="metric-trend" viewBox="0 0 120 32" preserveAspectRatio="none" '
+        f'role="img" aria-label="{_escape(label)}">{marks}</svg>'
+    )
+
+
+def _render_widget_snapshot(kind: str, props: dict[str, Any]) -> str:
+    label = str(props.get("label") or "")
+    value = props.get("value")
+    if kind == "button":
+        cls = "button pal-btn primary" if props.get("type") == "primary" else "button pal-btn"
+        return f'<button type="button" class="{cls}" disabled>{_escape(label)}</button>'
+    if kind == "toggle":
+        checked = " checked" if value else ""
+        cls = ' class="toggle"' if kind == "toggle" else ""
+        return (
+            f'<label class="check"><input type="checkbox"{cls}{checked} disabled>'
+            f"<span>{_render_inline_md(label)}</span></label>"
+        )
+    # Generic snapshot field (selectbox, multiselect, slider, number_input, text_input, radio, etc.)
+    if isinstance(value, list):
+        if value:
+            body = '<div class="pal-static-chips">' + "".join(
+                f'<span class="pal-badge">{_escape(v)}</span>' for v in value
+            ) + "</div>"
+        else:
+            body = f'<span class="muted">{_escape(props.get("placeholder") or "—")}</span>'
+    elif value is None or value == "":
+        body = '<span class="muted">—</span>'
+    else:
+        body = f"<span>{_escape(value)}</span>"
+
+    head = f'<div class="field-head"><span>{_render_inline_md(label)}</span></div>' if label else ""
+    return f'<div class="field">{head}<div class="pal-static-widget">{body}</div></div>'
+
+
+def _sidebar_mode(side_children: list[dict[str, Any]], page_cfg: dict[str, Any]) -> str:
+    design = page_cfg.get("design_theme")
+    forced = page_cfg.get("sidebar_mode") or (design.get("sidebar_mode") if isinstance(design, dict) else None)
+    if forced in ("side", "bar"):
+        return str(forced)
+    kinds = [e["kind"] for e in side_children]
+    controls = sum(1 for k in kinds if k in _COMPACT_SIDEBAR_KINDS)
+    simple = all(k in _COMPACT_SIDEBAR_KINDS or k in _QUIET_SIDEBAR_KINDS for k in kinds)
+    return "bar" if (simple and controls <= 4) else "side"
+
+
+def export_html(
+    source: str,
+    path: str,
+    *,
+    title: str | None = None,
+    query: dict[str, list[str]] | None = None,
+    max_table_rows: int = 5000,
+    strict: bool = False,
+    timeout: float = 15,
+) -> tuple[str, dict[str, Any]]:
+    """Run a Palier script once and export a standalone 100% offline HTML document."""
+    if not isinstance(max_table_rows, int) or isinstance(max_table_rows, bool) or max_table_rows < 0:
+        raise ValueError("max_table_rows must be a non-negative integer.")
+
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite.")
+    project = load_project(path)
+    page_cfg: dict[str, Any] = {}
+    tables_ipc: dict[str, bytes | bytearray | memoryview | pa.Buffer] = {}
+
+    def emit(op: dict[str, Any]) -> None:
+        kind = op.get("op")
+        if kind == "page":
+            for k, v in op.items():
+                if k != "op":
+                    page_cfg[k] = v
+        elif kind == "table":
+            ref = op.get("ref")
+            blob = op.get("blob")
+            if isinstance(ref, str) and isinstance(blob, (bytes, bytearray, memoryview, pa.Buffer)):
+                tables_ipc[ref] = blob
+
+    added_sys_path: str | None = None
+    try:
+        if path and not path.startswith("<"):
+            script_dir = str(Path(path).resolve().parent)
+            if script_dir not in sys.path:
+                sys.path.insert(0, script_dir)
+                added_sys_path = script_dir
+        try:
+            screen = capture(source, path, project, emit, query, timeout)
+        except SnapshotError as exc:
+            raise ExportScriptError(str(exc)) from exc
+    finally:
+        if added_sys_path is not None:
+            sys.path.remove(added_sys_path)
+
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for elem in screen:
+        children_by_parent.setdefault(elem["parent"], []).append(elem)
+    for bucket in children_by_parent.values():
+        bucket.sort(key=lambda e: tuple(e["order"]))
+
+    main_children = children_by_parent.get("main", [])
+    side_children = children_by_parent.get("sidebar", [])
+
+    decoded_tables_cache: dict[tuple[str, tuple[tuple[Any, Any], ...]], dict[str, Any]] = {}
+    tables_meta: list[dict[str, Any]] = []
+    chart_count = plotly_count = 0
+    table_seq = 0
+    warnings = []
+    locale = str(page_cfg.get("locale") or "en")
+    french = locale.lower().split("-")[0] == "fr"
+    css = (page_cfg.get("design_theme") or {}).get("css", "")
+    pattern = re.search(r"--ligne-numbers:\s*(fr-FR|en-US)\s*;", css)
+    numbers = pattern[1] if pattern else ("fr-FR" if french else "en-US")
+
+    def render_element(elem: dict[str, Any], *, paired: bool = False) -> str:
+        nonlocal chart_count, plotly_count, table_seq
+        kind = elem["kind"]
+        props = elem.get("props") or {}
+        eid = elem["id"]
+        kids = children_by_parent.get(eid, [])
+        span = props.get("span")
+        span_style = f"--pal-span:{int(span)};" if isinstance(span, int) and span > 0 else ""
+
+        def wrap_span(inner: str) -> str:
+            if not span_style:
+                return inner
+            # Each renderer below emits one unstyled root. The grid must see
+            # its real children (fields, charts, metrics), just as in session.
+            return inner.replace(">", f' style="{span_style}">', 1)
+
+        if kind == "title":
+            level = props.get("level", 1)
+            tag = f"h{level if level in (1, 2, 3, 4, 5, 6) else 1}"
+            return wrap_span(f"<{tag}>{_render_inline_md(str(props.get('body', '')))}</{tag}>")
+
+        if kind == "chat":
+            # The CLI mounts a fresh session. Never replay a question or put
+            # a live upload/control identity into an offline document.
+            heading = props.get("title") or ("Conversation" if french else "Chat")
+            note = ("Les échanges sont disponibles dans l’application interactive."
+                    if french else "Messages are available in the interactive app.")
+            return wrap_span(f'<section class="pal-chat"><strong>{_escape(heading)}</strong>'
+                             f'<p class="muted">{note}</p></section>')
+
+        if kind == "markdown":
+            return wrap_span(f'<div class="markdown">{_render_markdown(str(props.get("body", "")))}</div>')
+
+        if kind == "callout":
+            return wrap_span(f'<div class="alert pal-alert {_escape(props["tone"])}"><p>{_render_inline_md(props["body"])}</p></div>')
+
+        if kind == "badge":
+            return wrap_span(f'<span class="pal-badge {_escape(props["tone"])}">{_escape(props["body"])}</span>')
+
+        if kind == "text":
+            return wrap_span(f'<div class="text">{_escape(props.get("body", ""))}</div>')
+
+        if kind == "error":
+            where = f'<div class="muted">line {_escape(props["line"])}</div>' if props.get("line") else ""
+            trace = f"<pre>{_escape(props['trace'])}</pre>" if props.get("trace") else ""
+            return wrap_span(
+                f'<div class="alert pal-alert error" role="alert"><strong>{_escape(props.get("body", ""))}</strong>{where}{trace}</div>'
+            )
+
+        if kind == "metric":
+            bordered = " bordered" if props.get("border") else ""
+            active_class = " active" if props.get("active") else ""
+            delta = _delta_html(props.get("delta"), str(props.get("delta_color", "normal")), "delta")
+            return wrap_span(
+                f'<div class="metric pal-kpi{bordered}{active_class}">'
+                f'<div class="metric-label">{_render_inline_md(str(props.get("label", "")))}</div>'
+                f'<div class="metric-value">{_escape(_metric_text(props, numbers))}</div>'
+                f"{delta}{_sparkline_html(props)}</div>"
+            )
+
+        if kind == "chart":
+            chart_count += 1
+            if props.get("notice"):
+                warnings.append(props["notice"])
+            fallback = _render_chart_svg(props, french=french, paired=paired, numbers=numbers)
+            payload = _safe_json_for_script(props)
+            embedded = f'<script type="application/json" data-native-chart>{payload}</script>'
+            return wrap_span(fallback.removesuffix("</figure>") + embedded + "</figure>")
+
+        if kind == "plotly":
+            chart_count += 1
+            plotly_count += 1
+            payload = _safe_json_for_script({"figure": props["figure"], "height": props["height"]})
+            return wrap_span(
+                '<div class="pal-extension"><script type="application/json" data-plotly-figure>'
+                + payload + "</script></div>"
+            )
+
+        if kind == "dataframe":
+            ref = props.get("ref")
+            table_seq += 1
+            tid = f"tbl-{table_seq}"
+            if isinstance(ref, str) and ref in tables_ipc:
+                col_sig = tuple(
+                    (c.get("name"), c.get("label"))
+                    for c in (props.get("columns") or [])
+                    if isinstance(c, dict)
+                )
+                cache_key = (ref, col_sig)
+                if cache_key not in decoded_tables_cache:
+                    decoded_tables_cache[cache_key] = _decode_arrow_table(
+                        tables_ipc[ref], max_table_rows, props.get("columns")
+                    )
+                tdata = decoded_tables_cache[cache_key]
+            else:
+                raise ExportScriptError(f"No data received for {kind} {tid}.")
+            if tdata["truncated"]:
+                warnings.append(f"{tid} truncated: {len(tdata['rows'])} of {tdata['total_rows']} rows.")
+            tables_meta.append({"ref": ref, "rows": len(tdata["rows"]), "total_rows": tdata["total_rows"],
+                                "truncated": tdata["truncated"]})
+            return wrap_span(_render_table_html(
+                tid, tdata, int(props.get("height") or 360), props.get("border", True),
+                french=french, searchable=props.get("searchable", True), numbers=numbers,
+            ))
+
+        if kind == "table_download":
+            # There is no live Rust cursor or unlimited warehouse export in a snapshot.
+            return wrap_span(_render_widget_snapshot("button", props))
+
+        if kind == "card":
+            title_txt = props.get("title")
+            subtitle_txt = props.get("subtitle")
+            badge_txt = props.get("badge")
+            accent = props.get("accent")
+            padding = props.get("padding")
+            cls = "pal-card has-accent" if accent else "pal-card"
+            styles = []
+            if span_style:
+                styles.append(span_style)
+            if accent:
+                styles.append(f"--pal-card-accent:{_escape(accent)}")
+            if padding:
+                styles.append(f"padding:{_escape(padding)}")
+            st_attr = f' style="{";".join(styles)}"' if styles else ""
+            head_html = ""
+            if title_txt or subtitle_txt or badge_txt:
+                t_html = f'<h3 class="pal-card-title">{_render_inline_md(str(title_txt))}</h3>' if title_txt else ""
+                s_html = f'<div class="pal-card-subtitle">{_render_inline_md(str(subtitle_txt))}</div>' if subtitle_txt else ""
+                b_html = f'<span class="pal-badge pal-card-badge">{_escape(badge_txt)}</span>' if badge_txt else ""
+                head_html = f'<div class="pal-card-head"><div class="pal-card-titles">{t_html}{s_html}</div>{b_html}</div>'
+            inner = "".join(render_element(k) for k in kids)
+            return f'<section class="{cls}"{st_attr}>{head_html}<div class="pal-card-body stack">{inner}</div></section>'
+
+        if kind == "grid":
+            layout = props.get("composition")
+            if layout == "more":
+                label = _escape(props["label"])
+                summary = _escape(props.get("summary") or "")
+                inner = "".join(render_element(k) for k in kids)
+                return (
+                    f'<details class="pal-more" open><summary><span>{label}</span>'
+                    f'<span class="pal-criteria">{summary}</span></summary>'
+                    f'<div class="pal-secondary">{inner}</div></details>'
+                )
+            if layout in ("metrics", "filters", "analysis"):
+                pair = layout == "analysis" and len(kids) > 1
+                inner = "".join(render_element(k, paired=pair) for k in kids)
+                css = "pal-grid pal-metrics" if layout == "metrics" else f"pal-{layout}"
+                return wrap_span(f'<div class="pal-compose"><div class="{css}">{inner}</div></div>')
+            cols = int(props.get("cols") or 3)
+            styles = [f"--pal-grid-cols:{cols}"]
+            if span_style:
+                styles.append(span_style)
+            if props.get("min_width"):
+                styles.append(f"--pal-grid-min:{_escape(props['min_width'])}")
+            gap = props.get("gap")
+            if isinstance(gap, str) and gap in _GAP_SIZES:
+                styles.append(f"--pal-grid-gap:{_GAP_SIZES[gap]}")
+            align = props.get("align")
+            if isinstance(align, str) and align:
+                styles.append(f"align-items:{_escape(align)}")
+            inner = "".join(render_element(k) for k in kids)
+            cls = "pal-grid auto-grid" if props.get("min_width") else "pal-grid"
+            return f'<div class="{cls}" style="{";".join(styles)}">{inner}</div>'
+
+        if kind == "page_link":
+            # Only the current page is captured. Never offer a destination
+            # whose data is not present in the standalone file.
+            return ""
+
+        if kind == "tabs":
+            labels = props.get("labels") or [k.get("props", {}).get("label", f"Tab {i + 1}") for i, k in enumerate(kids)]
+            active = props.get("active_index", props.get("default_index", 0))
+            if type(active) is not int or not 0 <= active < len(kids):
+                active = 0
+            if props.get("navigation") and kids:
+                labels = props.get("page_labels", labels)
+                body = render_element(kids[active])
+                return f'<section class="pal-snapshot-page"><div class="page-name">{_escape(labels[active])}</div>{body}</section>'
+            if "active_index" in props and kids:
+                # A lazy tab's unmounted siblings have no data. Do not mount
+                # them (or submit extra SQL) or offer blank tabs offline.
+                labels, kids, active = [labels[active]], [kids[active]], 0
+            btn_html = "".join(
+                f'<button type="button" role="tab" aria-selected="{"true" if i == active else "false"}" '
+                f'tabindex="{"0" if i == active else "-1"}" data-tab-idx="{i}">{_render_inline_md(str(lbl))}</button>'
+                for i, lbl in enumerate(labels)
+            )
+            panel_html = []
+            for i, tab_child in enumerate(kids):
+                tab_inner = "".join(render_element(c) for c in children_by_parent.get(tab_child["id"], []))
+                hidden_attr = "" if i == active else " hidden"
+                panel_html.append(
+                    f'<div class="stack" role="tabpanel" data-tab-panel="{i}"{hidden_attr}>{tab_inner}</div>'
+                )
+            return wrap_span(
+                f'<div class="tabs pal-tabs" data-pal-tabs>'
+                f'<div class="tablist" role="tablist">{btn_html}</div>'
+                f'<div class="pal-tab-panels">{"".join(panel_html)}</div>'
+                f"</div>"
+            )
+
+        if kind in ("tab", "form"):
+            inner = "".join(render_element(k) for k in kids)
+            return f'<div class="stack">{inner}</div>'
+
+        if elem.get("widget"):
+            return wrap_span(_render_widget_snapshot(kind, props))
+
+        warnings.append(f"Unsupported export element: {kind}")
+        return wrap_span(f'<div class="muted">{_escape(kind)}</div>')
+
+    main_html = "".join(render_element(e) for e in main_children)
+    side_html = "".join(render_element(e) for e in side_children)
+
+    design_cfg = page_cfg.get("design_theme")
+    if not isinstance(design_cfg, dict):
+        design_cfg = {}
+    brand_title = page_cfg.get("brand_title") or design_cfg.get("brand_title")
+    hide_chrome = bool(page_cfg.get("hide_chrome") or design_cfg.get("hide_chrome"))
+    layout = str(page_cfg.get("layout") or "centered")
+    design_name = str(design_cfg.get("name") or "default")
+
+    resolved_title = (
+        title
+        or (str(page_cfg["title"]) if page_cfg.get("title") else None)
+        or (str(brand_title) if brand_title else None)
+        or Path(path).stem
+    )
+
+    body_classes: list[str] = ["palier-app"]
+    if layout == "wide":
+        body_classes.append("wide")
+    if hide_chrome:
+        body_classes.append("hide-chrome")
+    body_cls_attr = f' class="{" ".join(body_classes)}"' if body_classes else ""
+
+    has_sidebar = bool(side_children)
+    shell_mode = _sidebar_mode(side_children, page_cfg) if has_sidebar else "bar"
+    fold_hidden = "" if has_sidebar else " hidden"
+    sidebar_hidden = "" if has_sidebar else " hidden"
+    badge = "Instantané" if french else "Static snapshot"
+    fold_label = "Afficher ou masquer la barre latérale" if french else "Show or hide the sidebar"
+    theme_label = "Basculer entre les modes clair et sombre" if french else "Switch between light and dark"
+    controls_label = "Commandes" if french else "Controls"
+
+    if brand_title:
+        brand_block = f'<div id="brand-custom" class="brand-custom">{_escape(brand_title)}</div>'
+    else:
+        brand_block = (
+            '<div id="brand" role="img" aria-label="palier">'
+            '<svg width="24" height="24" viewBox="0 0 32 32" fill="none" stroke-linecap="round" '
+            'stroke-linejoin="round" aria-hidden="true">'
+            '<path d="M3 11h11v11h15" stroke="currentColor" stroke-width="4"/>'
+            '<path class="water" d="M20 15.5h9" stroke-width="3"/>'
+            "</svg>"
+            "<strong>palier</strong>"
+            "</div>"
+        )
+
+    base_css = _safe_style_text(_load_base_css())
+    theme_css = _safe_style_text(_render_theme_css(page_cfg))
+    extra_css = _safe_style_text(_EXPORT_EXTRA_CSS)
+
+    if strict and warnings:
+        raise ExportScriptError("; ".join(warnings))
+
+    script_blocks = f"<script>\n{_EXPORT_JS}\n</script>\n"
+    script_blocks += _chart_scripts(chart_count > plotly_count, plotly_count > 0)
+    script_hashes = [
+        f"'sha256-{csp_sha256_b64(m.group(1))}'"
+        for m in re.finditer(r"<script[^>]*>(.*?)</script>", script_blocks, flags=re.DOTALL | re.IGNORECASE)
+        if not re.search(r'type\s*=\s*["\']application/json["\']', m.group(0), flags=re.IGNORECASE)
+    ]
+    script_src = " ".join(script_hashes) if script_hashes else "'none'"
+    csp_policy = (
+        f"default-src 'none'; script-src {script_src}; style-src 'unsafe-inline'; "
+        "img-src data: blob:; font-src data:; connect-src 'none'; "
+        "object-src 'none'; base-uri 'none'; form-action 'none'"
+    )
+    html_doc = (
+        "<!doctype html>\n"
+        f'<html lang="{_escape(locale)}" data-locale="{_escape(locale)}" data-numbers="{_escape(numbers)}" data-design-theme="{_escape(design_name)}">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<meta name="color-scheme" content="light dark">\n'
+        f'<meta http-equiv="Content-Security-Policy" content="{_escape(csp_policy)}">\n'
+        f"<title>{_escape(resolved_title)}</title>\n"
+        f"<style>\n{base_css}\n{extra_css}\n{theme_css}\n</style>\n"
+        "</head>\n"
+        f"<body{body_cls_attr}>\n"
+        '<header id="top" class="pal-header">\n'
+        f"  {brand_block}\n"
+        '  <div id="state">\n'
+        f'    <span class="pal-export-badge">{badge}</span>\n'
+        '    <div id="tools">\n'
+        f'      <button type="button" class="tool" id="fold" aria-controls="sidebar" aria-expanded="true" '
+        f'aria-label="{fold_label}" title="{fold_label}"{fold_hidden}>'
+        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">'
+        '<path d="M2.5 3.5h11v9h-11zM6 3.5v9"/></svg></button>\n'
+        f'      <button type="button" class="tool" id="theme" aria-label="{theme_label}" title="{theme_label}">'
+        '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
+        'stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/>'
+        '<path d="M8 2.5a5.5 5.5 0 0 0 0 11z" fill="currentColor"/></svg></button>\n'
+        "    </div>\n"
+        "  </div>\n"
+        "</header>\n"
+        f'<div id="shell" class="{_escape(shell_mode)}">\n'
+        f'  <aside id="sidebar" class="pal-sidebar" aria-label="{controls_label}"{sidebar_hidden}>{side_html}</aside>\n'
+        f'  <main id="main" class="pal-main">{main_html}</main>\n'
+        "</div>\n"
+        f"{script_blocks}"
+        "</body>\n"
+        "</html>\n"
+    )
+
+    stats: dict[str, Any] = {
+        "title": resolved_title,
+        "elements": len(screen),
+        "warnings": warnings,
+        "tables": len(tables_meta),
+        "charts": chart_count,
+        "tables_meta": tables_meta,
+        "truncated_tables": sum(1 for item in tables_meta if item["truncated"]),
+        "bytes": len(html_doc.encode("utf-8")),
+    }
+    stats["version"] = __version__
+    return html_doc, stats
+
+
+def export_script_to_html(
+    script_path: Path,
+    out_path: Path,
+    *,
+    title: str | None = None,
+    query: dict[str, list[str]] | None = None,
+    max_table_rows: int = 5000,
+    strict: bool = False,
+    timeout: float = 15,
+) -> dict[str, Any]:
+    """Read `script_path`, export to standalone HTML, write UTF-8 to `out_path`, and return stats."""
+    source = script_path.read_text(encoding="utf-8")
+    html_doc, stats = export_html(
+        source,
+        str(script_path),
+        title=title,
+        query=query,
+        max_table_rows=max_table_rows,
+        strict=strict,
+        timeout=timeout,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(html_doc, encoding="utf-8")
+    return {**stats, "output": str(out_path)}
+
+
+__all__ = ["ExportScriptError", "export_html", "export_script_to_html"]

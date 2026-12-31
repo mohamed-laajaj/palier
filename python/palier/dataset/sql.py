@@ -1,0 +1,757 @@
+"""Explicit remote sources. Only compiled, bounded projections cross the driver boundary."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import hashlib
+import re
+import threading
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from importlib import import_module
+from itertools import chain
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack
+
+from ..reactive import Signal
+from ..reactive.identity import reader_key
+from ..user import UserContext
+from .expressions import Predicate
+from .measures import Measure
+from .selection import ALL, NULL, Selection
+
+if TYPE_CHECKING:
+    from ..ui.jobs import Context
+    from ..ui.warehouse import Warehouse
+
+Dialect = Literal["duckdb", "postgres", "bigquery"]
+Policy = Callable[[UserContext], Mapping[str, Any]]
+Scope = Literal["session", "user", "global"]
+
+
+class CacheOptions(TypedDict, total=False):
+    scope: Scope
+    ttl: float | str
+    stale_while_revalidate: float | str
+    swr: float | str
+    max_local_bytes: int
+    target_batch_bytes: int
+    result_ttl: float
+
+
+def _scalar(value: Any) -> Any:
+    # Keep NumPy optional. Convert scalar values before both binding and
+    # hashing, never ndarray inputs or arbitrary objects with an item method.
+    if type(value).__module__.startswith("numpy"):
+        np = import_module("numpy")
+        if isinstance(value, np.generic):
+            return value.item()
+    return value
+
+
+@dataclass(frozen=True)
+class Statement:
+    sql: str
+    params: tuple[Any, ...]
+    schema_only: bool = False
+
+
+@dataclass(frozen=True)
+class Fields:
+    """Projection metadata, obtained without fetching any application rows."""
+
+    names: tuple[str, ...]
+    narrow: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class Source:
+    dialect: Dialect
+    table: str
+    fetch: Callable[[Statement, Context], Awaitable[Any]]
+    max_rows: int = 100_000
+    policy: Policy | None = None
+    scope: Scope = "session"
+    ttl: float | str = 0
+    stale_while_revalidate: float | str = 0
+    swr: float | str | None = None
+    _connection: tuple[Any, ...] = ()
+    stream: Callable[..., Awaitable[Any]] | None = None
+    statement: Statement | None = None
+    max_local_bytes: int | None = None
+    target_batch_bytes: int = 1 << 20
+    result_ttl: float = 300
+    snapshot: bool = False
+
+    @property
+    def namespace(self) -> tuple[Any, ...]:
+        # A query on the same table in another database is not a cache hit.
+        # Custom drivers share only if they use the same fetch implementation.
+        return (self.dialect, self.table, self.max_rows, self._connection)
+
+    def __post_init__(self) -> None:
+        if self.max_local_bytes is not None and (type(self.max_local_bytes) is not int or self.max_local_bytes < 0):
+            raise ValueError("max_local_bytes must be a non-negative integer.")
+        if type(self.target_batch_bytes) is not int or not 1 <= self.target_batch_bytes <= 2 << 20:
+            raise ValueError("target_batch_bytes must be between 1 and 2097152.")
+        if type(self.result_ttl) not in (int, float) or not 0 < self.result_ttl < float("inf"):
+            raise ValueError("result_ttl must be a positive number of seconds.")
+        if not self._connection:
+            object.__setattr__(self, "_connection", (reader_key(self.fetch),))
+        if self.swr is not None and self.stale_while_revalidate:
+            raise ValueError("Specify swr or stale_while_revalidate, not both.")
+        if self.dialect not in ("duckdb", "postgres", "bigquery"):
+            raise ValueError("Unsupported SQL dialect.")
+        if type(self.max_rows) is not int or self.max_rows < 1:
+            raise ValueError("max_rows must be a positive integer.")
+        if not self.table or not all(re.fullmatch(r"[\w-]+", part) for part in self.table.split(".")):
+            raise ValueError("Expected a qualified table name, not a SQL expression.")
+
+
+class Compiler:
+    """One parameter namespace per statement. Identifiers are never expressions."""
+
+    def __init__(self, source: Source, user: UserContext, *, as_of: dt.datetime | None = None):
+        self.source = source
+        self.params: list[Any] = []
+        table = source.table
+        name = (
+            f"`{table}`"
+            if source.dialect == "bigquery"
+            else ".".join(self.ident(c) for c in table.split("."))
+        )
+        if source.statement is not None:
+            name = f"({source.statement.sql}) AS _query"
+            for value in source.statement.params:
+                self.bind(value() if isinstance(value, Signal) else value)
+        elif source.dialect == "bigquery" and as_of is not None:
+            name += " FOR SYSTEM_TIME AS OF " + self.bind(as_of)
+        self.base = f"SELECT * FROM {name}"
+        if source.policy is not None:
+            rules = source.policy(user) if user.authenticated and user.id else {}
+            if not isinstance(rules, Mapping):
+                raise TypeError("Expected a mapping of column restrictions.")
+            # Permissions are not UI selections: no implicit pass-through.
+            if any(
+                isinstance(v, (Signal, Selection)) or v is ALL or v is NULL or v is None
+                for v in rules.values()
+            ):
+                raise ValueError("A policy must return explicit authorized values.")
+            self.base += " WHERE " + (self.conditions(rules) if rules else "FALSE")
+
+    def ident(self, name: str) -> str:
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not name.isprintable()
+            or any(c in name for c in ('"', "`", "\\", ",", ";"))
+        ):
+            raise ValueError(f"Invalid SQL column: {name!r}.")
+        quote = "`" if self.source.dialect == "bigquery" else '"'
+        return f"{quote}{name}{quote}"
+
+    def bind(self, value: Any) -> str:
+        self.params.append(_scalar(value))
+        index = len(self.params)
+        return {"duckdb": "?", "postgres": "$" + str(index), "bigquery": f"@p{index}"}[self.source.dialect]
+
+    def literal(self, value: Any) -> str:
+        """A bare PostgreSQL SELECT parameter has no column to infer its type from."""
+        marker = self.bind(value)
+        if self.source.dialect != "postgres":
+            return marker
+        value = self.params[-1]
+        types = {
+            bool: "boolean", int: "bigint", float: "double precision", Decimal: "numeric",
+            dt.date: "date", dt.time: "time", bytes: "bytea", str: "text",
+        }
+        kind = types.get(type(value))
+        if isinstance(value, dt.datetime):
+            kind = "timestamptz" if value.tzinfo else "timestamp"
+        return f"CAST({marker} AS {kind})" if kind else marker
+
+    def _predicate(self, column: str, raw: Any) -> str:
+        field = self.ident(column)
+        value = raw() if isinstance(raw, Signal) else raw
+        if isinstance(value, Predicate):
+            predicate = value.resolve()
+            # PostgreSQL infers an untyped parameter from the column. On an
+            # integer column asyncpg would silently bind a bin edge of 3.33
+            # as 3, making the drill-down disagree with the histogram.
+            def bound(v: Any) -> str:
+                return self.literal(v) if isinstance(v, float) else self.bind(v)
+
+            if predicate.op == "between":
+                low, high = map(bound, predicate.args)
+                return f"{field} BETWEEN {low} AND {high}"
+            operand = predicate.args[0]
+            if operand is None or operand is NULL:
+                if predicate.op != "<>":
+                    raise ValueError("Only ne() accepts NULL.")
+                return f"{field} IS NOT NULL"
+            return f"{field} {predicate.op} {bound(operand)}"
+        if isinstance(value, Selection):
+            value = ALL if not value and value.empty == "all" else value.keys
+        if value is ALL:
+            return "TRUE"
+        if value is None or value is NULL:
+            return f"{field} IS NULL"
+        if isinstance(value, (tuple, list, set, frozenset)):
+            choices = [self.bind(v) for v in value if v is not None and v is not NULL]
+            sql = f"{field} IN ({', '.join(choices)})" if choices else "FALSE"
+            return f"({sql} OR {field} IS NULL)" if len(choices) != len(value) else sql
+        return f"{field} = {self.bind(value)}"
+
+    def conditions(self, predicates: Mapping[str, Any]) -> str:
+        return " AND ".join(self._predicate(k, v) for k, v in predicates.items()) or "TRUE"
+
+    def measure(self, alias: str, spec: Measure, keys: str = "") -> SqlMeasure:
+        col = self.ident(spec.column) if spec.column else "*"
+        name = self.ident(alias)
+        if self.source.dialect == "bigquery" and col != "*":
+            col = f"_rows.{col}"
+        if spec.operation == "count_distinct":
+            expr = f"COUNT(DISTINCT {col})"
+        elif spec.operation == "mean" and self.source.dialect == "duckdb":
+            # DuckDB has no avg(BOOLEAN); true/false contribute 1/0, NULL is ignored.
+            expr = f"AVG(CAST({col} AS DOUBLE))"
+        elif spec.operation in ("median", "quantile"):
+            q = float(spec.fraction)
+            if self.source.dialect == "duckdb":
+                expr = f"quantile_cont({col}, {q})"
+            elif self.source.dialect == "postgres":
+                expr = f"percentile_cont({q}) WITHIN GROUP (ORDER BY {col})"
+            else:
+                # BigQuery's exact PERCENTILE_CONT is analytic. It is constant
+                # within each group. Reduce that constant with the other KPIs
+                # in an outer aggregation, including the empty-input case.
+                partition = f"PARTITION BY {keys}" if keys else ""
+                return SqlMeasure(
+                    f"ANY_VALUE(_quantiles.{name}) AS {name}",
+                    f"PERCENTILE_CONT({col}, {q}) OVER ({partition}) AS {name}",
+                )
+        else:
+            op = {"count": "COUNT", "sum": "SUM", "mean": "AVG", "min": "MIN", "max": "MAX"}[spec.operation]
+            expr = f"{op}({col})"
+        if spec.operation == "sum" and not spec.preserve_null:
+            expr = f"COALESCE({expr}, 0)"
+        return SqlMeasure(f"{expr} AS {name}")
+
+
+@dataclass(frozen=True)
+class SqlMeasure:
+    term: str
+    window: str = ""
+
+
+def aggregate_sql(base: str, measures: Mapping[str, SqlMeasure], keys: str = "") -> str:
+    fields = ", ".join(item.term for item in measures.values())
+    windows = ", ".join(item.window for item in measures.values() if item.window)
+    relation = f"({base}) AS _rows"
+    if windows:
+        # Keep user columns and generated aliases in separate structs.
+        relation = f"(SELECT _rows, STRUCT({windows}) AS _quantiles FROM {relation}) AS _prepared"
+    if keys:
+        return f"SELECT {keys}, {fields} FROM {relation} GROUP BY {keys}"
+    return f"SELECT {fields} FROM {relation}"
+
+
+async def _blocking(
+    open_job: Callable[[], Any],
+    collect: Callable[[Any], Any],
+    abort: Callable[[Any], Any],
+    close: Callable[[Any], None],
+) -> Any:
+    """Don't lose cancellation between submitting a blocking job and obtaining its handle."""
+    handle = asyncio.create_task(asyncio.to_thread(open_job))
+    result = None
+    try:
+        job = await asyncio.shield(handle)
+        result = asyncio.create_task(asyncio.to_thread(collect, job))
+        return await asyncio.shield(result)
+    except asyncio.CancelledError:
+        # Even a late handle must be interrupted. Keep the driver alive until
+        # the blocking call exits; no close/execute race on a DuckDB connection.
+        with suppress(Exception):
+            job = await handle
+            await asyncio.to_thread(abort, job)
+        if result is not None:
+            with suppress(Exception):
+                await result
+        raise
+    finally:
+        if handle.done() and not handle.cancelled() and handle.exception() is None:
+            await asyncio.to_thread(close, handle.result())
+
+
+def _select(statement: str, dialect: Dialect) -> str:
+    """Locate a single SELECT's boundaries, without rewriting SQL or its parameters.
+
+    This is for composability of trusted app SQL, not an authorization parser.
+    """
+    invalid = ValueError("Expected a single SELECT or WITH statement.")
+    if not isinstance(statement, str):
+        raise invalid
+    i = end = 0
+    terminated = False
+    while i < len(statement):
+        ch = statement[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if statement.startswith("--", i) or (dialect == "bigquery" and ch == "#"):
+            i = statement.find("\n", i)
+            if i < 0:
+                break
+            continue
+        if statement.startswith("/*", i):
+            depth = 1
+            i += 2
+            while depth:
+                if i >= len(statement):
+                    raise invalid
+                if statement.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                elif statement.startswith("/*", i) and dialect != "bigquery":
+                    depth += 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if terminated:
+            raise invalid
+        if not end and not re.match(r"(?i)(?:select|with)\b", statement[i:]):
+            raise invalid
+        if ch == ";":
+            terminated = True
+            i += 1
+            continue
+        if ch in ("'", '"') or (dialect == "bigquery" and ch == '`'):
+            quote = ch * 3 if dialect == "bigquery" and statement.startswith(ch * 3, i) else ch
+            escapes = dialect == "bigquery" or (ch == "'" and i > 0 and statement[i-1] in "eE")
+            i += len(quote)
+            while i < len(statement):
+                if escapes and statement[i] == "\\":
+                    i += 2
+                elif statement.startswith(quote, i):
+                    i += len(quote)
+                    if len(quote) == 1 and statement.startswith(quote, i):
+                        i += 1
+                    else:
+                        break
+                else:
+                    i += 1
+            else:
+                raise invalid
+        elif ch == "$" and dialect != "bigquery" and (
+            tag := re.match(r"\$(?:[a-zA-Z_]\w*)?\$", statement[i:])
+        ):
+            marker = tag.group()
+            close = statement.find(marker, i + len(marker))
+            if close < 0:
+                raise invalid
+            i = close + len(marker)
+        else:
+            i += 1
+        end = i
+    if not end:
+        raise invalid
+    # In particular, a final '-- ...' must not consume the compiler's ') AS ...'.
+    return statement[:end].strip()
+
+
+def query(conn: Source, statement: str, params: tuple[Any, ...] | list[Any] = ()) -> Warehouse:
+    """Trusted, single SELECT; use ?, $1.. or @p1.. for data, never interpolation."""
+    from ..ui.warehouse import Warehouse
+    if not isinstance(conn, Source):
+        raise TypeError("Expected a SQL source.")
+    statement = _select(statement, conn.dialect)
+    if not isinstance(params, (tuple, list)):
+        raise TypeError("params must be a sequence of positional values.")
+
+    return Warehouse(replace(conn, statement=Statement(statement, tuple(params))))
+
+
+def duckdb(
+    table: str = "_query",
+    *,
+    database: str | Path,
+    max_rows: int = 100_000,
+    policy: Policy | None = None,
+    **cache: Unpack[CacheOptions],
+) -> Source:
+    """A private connection per query; existing databases always open read-only."""
+
+    async def execute(statement: Statement, ctx: Context, consume: Any = None) -> Any:
+        driver = import_module("duckdb")
+
+        def collect(con: Any) -> Any:
+            ctx.cancel_token.raise_if_cancelled()
+            relation = con.sql(statement.sql, params=list(statement.params))
+            if statement.schema_only:
+                return Fields(tuple(relation.columns), frozenset(
+                    name for name, kind in zip(relation.columns, relation.types, strict=True)
+                    if str(kind) in ("TINYINT", "SMALLINT", "INTEGER", "UTINYINT", "USMALLINT", "UINTEGER")
+                ))
+            if consume is None:
+                return relation.to_arrow_table()
+            if getattr(consume, "budget", 0):
+                # EXPLAIN does not run the projection. Unknown cardinality is remote.
+                import json
+                plan = con.execute("EXPLAIN (FORMAT JSON) " + statement.sql, list(statement.params)).fetchone()
+                node = json.loads(plan[1])[0]
+                while node["name"] in ("ORDER_BY", "PROJECTION") and len(node["children"]) == 1:
+                    node = node["children"][0]
+                estimate = node["extra_info"].get("Estimated Cardinality")
+                if estimate is not None and str(estimate).isdigit():
+                    consume.estimate(int(estimate) * sum(
+                        32 if str(kind) in ("VARCHAR", "BLOB") else 8 for kind in relation.types
+                    ))
+            with relation.to_arrow_reader(2048) as reader:
+                return consume(reader.schema, reader)
+
+        return await _blocking(
+            # DuckDB cannot create a fresh in-memory catalog in read-only mode.
+            lambda: driver.connect(str(database), read_only=str(database) != ":memory:"),
+            collect,
+            lambda con: con.interrupt(),
+            lambda con: con.close(),
+        )
+
+    return Source("duckdb", table, execute, max_rows, policy, stream=execute, _connection=(Path(database).resolve(),), **cache)
+
+
+async def _pool(dsn: str) -> Any:
+    # Loop-local: sessions share the first connection attempt, not its cancellation.
+    loop = asyncio.get_running_loop()
+    pools = vars(loop).setdefault("_palier_postgres", {})
+    task = pools.get(dsn)
+    if task is None:
+        driver = import_module("asyncpg")
+        task = asyncio.ensure_future(driver.create_pool(dsn, min_size=1, max_size=8))
+        pools[dsn] = task
+    try:
+        return await asyncio.shield(task)
+    except BaseException:
+        if task.done() and (task.cancelled() or task.exception()) and pools.get(dsn) is task:
+            del pools[dsn]
+        raise
+
+
+async def close_postgres_pools() -> None:
+    for connection in vars(asyncio.get_running_loop()).pop("_palier_snapshots", set()):
+        connection.terminate()
+    pools = vars(asyncio.get_running_loop()).pop("_palier_postgres", {})
+    for task in pools.values():
+        if not task.cancelled() and task.exception() is None:
+            pool = task.result()
+            try:
+                await asyncio.wait_for(pool.close(), 5)
+            except Exception:  # noqa: BLE001 - force release even on driver teardown errors
+                pool.terminate()
+
+
+def postgres(
+    table: str = "_query",
+    *,
+    dsn: str,
+    max_rows: int = 100_000,
+    policy: Policy | None = None,
+    **cache: Unpack[CacheOptions],
+) -> Source:
+    def convert(fields: Any, rows: Any, remote: bool = False) -> Any:
+        pa = import_module("pyarrow")
+        # Empty and all-null results have no values to infer from. In
+        # particular, a valid row_key must survive a filter matching zero rows.
+        types = {
+            "bool": pa.bool_(),
+            "int2": pa.int16(),
+            "int4": pa.int32(),
+            "int8": pa.int64(),
+            "float4": pa.float32(),
+            "float8": pa.float64(),
+            "date": pa.date32(),
+            "timestamp": pa.timestamp("us"),
+            "timestamptz": pa.timestamp("us", tz="UTC"),
+            "bytea": pa.binary(),
+            "text": pa.string(),
+            "varchar": pa.string(),
+            "bpchar": pa.string(),
+            "uuid": pa.string(),
+        }
+        columns = {}
+        schema = []
+        for i, field in enumerate(fields):
+            values = [row[i] for row in rows]
+            kind = field.type.name
+            if kind == "uuid":
+                values = [str(value) if value is not None else None for value in values]
+            dtype = types.get(kind)
+            if remote and dtype is None:
+                # The Arrow stream must have one stable schema across pages.
+                # Preserve exact numerics as decimal strings, including all-null batches.
+                if kind not in ("numeric", "json", "jsonb", "inet", "time", "timetz", "interval"):
+                    raise ValueError(f"Cast unsupported remote PostgreSQL type {kind!r} in the projection.")
+                dtype = pa.string()
+                values = [None if v is None else str(v) for v in values]
+            array = pa.array(values, type=dtype)
+            columns[field.name] = array
+            # asyncpg attributes have no numeric typmod. Never infer a scale
+            # from the first cursor batch; another may be wider or all-null.
+            logical = {b"palier:logical": b"numeric"} if remote and kind == "numeric" else None
+            schema.append(pa.field(field.name, array.type, metadata=logical))
+        return pa.table(columns, schema=pa.schema(schema))
+
+
+    async def execute(statement: Statement, ctx: Context, consume: Any = None) -> Any:
+        pool = await _pool(dsn)
+        if hasattr(consume, "postgres"):
+            direct = await consume.postgres(dsn, pool, statement, convert)
+            if direct is not None:
+                return direct
+            if consume.key:
+                # The keyed remote path owns its order (for seek predicates).
+                # Restore it when planning chose the ordinary Arrow cursor.
+                ordering = consume.ordering
+                if not any(n == consume.key for n, _, _ in ordering):
+                    ordering += ((consume.key, ordering[-1][1] if ordering else False, True),)
+                order = ", ".join(
+                    '"' + name.replace('"', '""') + '"' + (" DESC" if desc else " ASC")
+                    + (" NULLS LAST" if last else " NULLS FIRST")
+                    for name, desc, last in ordering
+                )
+                statement = Statement(statement.sql + " ORDER BY " + order, statement.params)
+        async with pool.acquire() as con:
+            ctx.cancel_token.raise_if_cancelled()
+            if consume is None:
+                prepared = await con.prepare(statement.sql)
+                if statement.schema_only:
+                    attrs = prepared.get_attributes()
+                    return Fields(tuple(f.name for f in attrs), frozenset(
+                        f.name for f in attrs if f.type.name in ("int2", "int4")
+                    ))
+                rows = await prepared.fetch(*statement.params)
+                return await asyncio.to_thread(convert, prepared.get_attributes(), rows)
+            # One MVCC snapshot and one cursor, not one query per page.
+            async with con.transaction(isolation="repeatable_read", readonly=True):
+                prepared = await con.prepare(statement.sql)
+                fields = prepared.get_attributes()
+                if getattr(consume, "hidden", 0):
+                    fields = fields[:-consume.hidden]
+                cursor = await prepared.cursor(*statement.params)
+                schema = convert(fields, (), True).schema
+                loop = asyncio.get_running_loop()
+
+                active: asyncio.Task[Any] | None = None
+                stopped = False
+
+                async def fetch() -> Any:
+                    nonlocal active
+                    if stopped:
+                        raise asyncio.CancelledError
+                    active = asyncio.current_task()
+                    try:
+                        return await cursor.fetch(2048)
+                    finally:
+                        active = None
+
+                def batches() -> Any:
+                    while True:
+                        ctx.cancel_token.raise_if_cancelled()
+                        rows = asyncio.run_coroutine_threadsafe(fetch(), loop).result()
+                        if not rows:
+                            break
+                        yield from convert(fields, rows, True).to_batches()
+
+                task = asyncio.create_task(asyncio.to_thread(consume, schema, batches()))
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # Interrupt the driver on its own loop. Join the consumer
+                    # before releasing its transaction back to the pool.
+                    stopped = True
+                    if active is not None:
+                        active.cancel()
+                    with suppress(Exception, asyncio.CancelledError):
+                        await task
+                    raise
+
+    return Source(
+        "postgres",
+        table,
+        execute,
+        max_rows,
+        policy,
+        stream=execute,
+        _connection=(hashlib.sha256(dsn.encode()).digest(),),
+        **cache,
+    )
+
+
+def _bq_type(value: Any) -> str:
+    value = _scalar(value)
+    if isinstance(value, dt.datetime):
+        return "TIMESTAMP" if value.tzinfo else "DATETIME"
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise TypeError("Expected a finite BigQuery decimal.")
+        return "BIGNUMERIC" if value.adjusted() >= 29 or int(value.as_tuple().exponent) < -9 else "NUMERIC"
+    types = {
+        str: "STRING",
+        bool: "BOOL",
+        int: "INT64",
+        float: "FLOAT64",
+        dt.date: "DATE",
+        dt.time: "TIME",
+        bytes: "BYTES",
+    }
+    try:
+        return types[type(value)]
+    except KeyError:
+        raise TypeError(f"Unsupported BigQuery parameter: {type(value).__name__}.") from None
+
+
+def bigquery(
+    table: str = "_query",
+    *,
+    project: str | None = None,
+    location: str | None = None,
+    maximum_bytes_billed: int | None = None,
+    read_api: Literal["auto", "rest"] = "auto",
+    snapshot: Literal["auto", "off"] = "auto",
+    max_rows: int = 100_000,
+    policy: Policy | None = None,
+    **cache: Unpack[CacheOptions],
+) -> Source:
+    if snapshot not in ("auto", "off"):
+        raise ValueError("Expected snapshot='auto' or 'off'.")
+    if read_api not in ("auto", "rest"):
+        raise ValueError("Expected read_api='auto' or 'rest'.")
+    if maximum_bytes_billed is not None and (
+        type(maximum_bytes_billed) is not int or maximum_bytes_billed <= 0
+    ):
+        raise ValueError("maximum_bytes_billed must be a positive integer.")
+
+    async def execute(statement: Statement, ctx: Context, consume: Any = None) -> Any:
+        bq = import_module("google.cloud.bigquery")
+
+        params = [
+            bq.ScalarQueryParameter(f"p{i}", _bq_type(v), _scalar(v))
+            for i, v in enumerate(statement.params, 1)
+        ]
+        config = bq.QueryJobConfig(use_legacy_sql=False, query_parameters=params)
+        if statement.schema_only:
+            config.dry_run = True
+        if maximum_bytes_billed is not None:
+            config.maximum_bytes_billed = maximum_bytes_billed
+
+        def submit() -> tuple[Any, Any]:
+            client = bq.Client(project=project, location=location)
+            try:
+                ctx.cancel_token.raise_if_cancelled()
+                return client, client.query(statement.sql, job_config=config)
+            except BaseException:
+                client.close()
+                raise
+
+        # A query job can already be complete while its Storage read is
+        # blocked. Cancelling just the SQL job would not release that stream.
+        storage: Any = None
+        lock = threading.Lock()
+        stopped = threading.Event()
+
+        def close_storage() -> None:
+            nonlocal storage
+            with lock:
+                reader, storage = storage, None
+            if reader is not None:
+                reader.transport.close()
+
+        def abort(pair: tuple[Any, Any]) -> None:
+            stopped.set()
+            try:
+                close_storage()
+            finally:
+                if not statement.schema_only:
+                    pair[1].cancel()
+
+        def download(job: Any, consume: Callable[..., Any]) -> Any:
+            nonlocal storage
+            rows = job.result()
+            ctx.cancel_token.raise_if_cancelled()
+            reader = None
+            if read_api == "auto" and getattr(job, "destination", None) is not None:
+                try:
+                    module = import_module("google.cloud.bigquery_storage")
+                except ModuleNotFoundError as exc:
+                    if exc.name != "google.cloud.bigquery_storage":
+                        raise
+                else:
+                    reader = module.BigQueryReadClient()
+                    with lock:
+                        storage = reader
+            try:
+                if stopped.is_set():
+                    raise asyncio.CancelledError
+                # The SDK can still serve a small, already cached response
+                # without opening a stream. Never retry a partial read via REST.
+                options = {} if reader is None else {"max_queue_size": 1, "max_stream_count": 1}
+                batches = iter(rows.to_arrow_iterable(bqstorage_client=reader, **options))
+                expected = getattr(rows, "total_rows", None)
+
+                def checked(first: Any) -> Any:
+                    count = 0
+                    for batch in chain((first,), batches):
+                        count += batch.num_rows
+                        yield batch
+                    if expected is not None and count != expected:
+                        raise ValueError("Incomplete BigQuery result.")
+
+                try:
+                    first = next(batches, None)
+                    if first is None:
+                        if expected:
+                            raise ValueError("Incomplete BigQuery result.")
+                        return consume(job.to_arrow(create_bqstorage_client=False).schema, ())
+                    return consume(first.schema, checked(first))
+                finally:
+                    if hasattr(batches, "close"):
+                        batches.close()
+            finally:
+                close_storage()
+
+        def collect(pair: tuple[Any, Any]) -> Any:
+            job = pair[1]
+            if statement.schema_only:
+                if not job.schema:
+                    raise ValueError("BigQuery did not return a schema for the dry run.")
+                return tuple(field.name for field in job.schema)
+            try:
+                if consume is not None:
+                    if (hasattr(consume, "bigquery") and hasattr(pair[0], "list_rows")
+                            and hasattr(pair[0], "get_table")):
+                        return consume.bigquery(pair[0], job, project, location, maximum_bytes_billed, read_api)
+                    return download(job, consume)
+                return job.to_arrow(create_bqstorage_client=False)
+            finally:
+                from ..ui._bigquery_usage import JobStats
+
+                ctx._bq_jobs.append(JobStats.read(job))
+
+        return await _blocking(submit, collect, abort, lambda pair: pair[0].close())
+
+    return Source(
+        "bigquery",
+        table,
+        execute,
+        max_rows,
+        policy,
+        stream=execute,
+        _connection=(project, location, maximum_bytes_billed, read_api),
+        snapshot=snapshot == "auto",
+        **cache,
+    )

@@ -1,0 +1,264 @@
+Palier 1.0 — reactive applications
+=================================
+
+French: fr/REACTIVITY.txt. See also MIGRATION.md, REMOTE_TABLES.md,
+CHARTS.md, CHAT.md, STUDIO.md and THREAT_MODEL.md.
+
+Start with a session
+--------------------
+Run "palier init demo" then "palier run --inspect demo/app.py". On loopback,
+pick the amount in the inspector and trace the quantity and price. Change
+quantity to 7. The amount becomes 175.00 €. The title and unchanged fields
+are not remounted. Run "palier docs --llm" for the compact installed reference
+or "palier docs --json" for machine-readable signatures.
+
+Palier mounts Python once per session. A control returns a signal. Pass the
+signal itself to an output. Read it with signal() in a tracked calculation
+or a view. A top-level if does not subscribe. Do not mutate a published
+container; return a new value when its contents change.
+
+A command can write to a state. Derived calculations are pure, synchronous
+and take no arguments. A batch publishes the settled state, not the sequence
+of intermediate writes. Dependencies follow the branch actually read. Equal
+results stop propagation to their consumers.
+
+Language, widgets and identity
+------------------------------
+Set [ui].locale in palier.toml beside the app or specify p.page(locale="fr").
+Page settings win over project settings, then English is used. This is also
+true without p.page(). p.locale() returns the active tag. A theme can override
+numeric presentation independently of language. Switching language does not
+convert a currency. Treat labels as presentation; use stable English key=
+values for controls, URL parameters, form fields and saved preferences.
+
+Use p.state above all views that need the same data. Share a field via bind=.
+Set key= on repeated controls and states created by helpers. On reload, only
+compatible fields and simple changed states can be restored. An unfinished
+action is not replayed. A virtual environment under the project is not app
+source, even if it is not called .venv. PALIER_WATCH=0 disables watching.
+
+Structure and panels
+--------------------
+Use @p.view for structure, not for every number that changes. Place the
+structural guards outside the branch they control. A view owns its child
+signals and resources. Normal unmount releases them; external state survives.
+Use p.grid with spans, or min_width for responsive cells without spans.
+p.filters, p.metrics and p.analysis group related controls, metrics and charts.
+
+    import palier as p
+
+    show = p.toggle("Details", key="details")
+    quantity = p.slider("Quantity", 1, 100, 4, key="n")
+
+    @p.view
+    def details():
+        if show():
+            p.text(p.derived(lambda: f"{quantity()} units"))
+
+Use eager tabs as context managers. Lazy tabs take decorated render functions:
+
+    overview, detail = p.tabs(["Overview", "Orders"], lazy=True, keep_alive=True)
+
+    @overview
+    def totals():
+        p.metric("Quantity", quantity)
+
+    @detail
+    def orders():
+        p.text(p.derived(lambda: f"Quantity: {quantity()}"))
+
+p.navigation({"Overview": totals, "Orders": orders}, keep_alive=True) is the
+corresponding page pattern. Declare shared state before navigation and use
+p.page_link for internal links. The default keep_alive=False unmounts panels
+on departure. For tabs, keep_alive=True requires lazy=True. Use distinct keys
+even on separate retained panels. Pass labels={"Orders": "Commandes"} to
+p.navigation to translate the visible name without changing page links,
+saved routes or --param page=Orders.
+
+Retention mounts a panel on first visit. Hidden descendants remain owned but
+suspended. Changes can mark a computation dirty; hidden sinks do not publish.
+On return, stale computations pull their dependencies. Unchanged versions,
+status and freshness do not republish. A changed structural guard or a failed
+mount can require rebuilding the panel. Nested retained panels resume only
+after their ancestors become active. Hidden event targets cannot be used to
+trigger actions or constrain visible fields. Resolved queries can be reused;
+pending reads and streams restart on resume. An accepted command can still
+finish. Retention uses more memory than unmounting and is not an access rule.
+
+Explore the sample data
+-----------------------
+The examples are in the source checkout. Install the data extra. Launch:
+
+    palier run --inspect examples/reactive/exploration.py
+
+Select South, then Lamp (€1,400). Return to North: Lamp is absent, so the
+product becomes Desk (€1,800). Turn on Compare products, then open Orders.
+Only two Desk rows belong to North. The chart and the order table are
+different structural branches. In sales.py, South without a product filter
+means four orders and €3,250. The chart and table use the same rows.
+
+    palier run --inspect examples/reactive/billing_dashboard.py
+
+The generator publishes sample_invoices.parquet atomically beside the script.
+There is one synthetic invoice per customer. Revenue is in euros. Returns count
+units, not customers. The local Parquet file is not tracked or distributed.
+
+1. Choose June to September 2026 and all segments. Check 500,000 customers,
+   €122,289,947, 2,813,580 units and 6,495 returns.
+2. Select North. Bars keep the comparison in view. The metrics, line and table
+   show €30,903,078, 126,364 customers, 710,909 units and 1,403 returns.
+3. Select Island and August. Island is billed in Central that month. Do not
+   silently reset an absent selection to the national aggregate. The table
+   and download should be empty until you clear the region.
+4. In September for North, search P000 and sort by customer_id descending.
+   The CSV and XLSX include results beyond the first grid page. In the
+   comparison and investigation apps distinguish posting region from original
+   territory. The correction adjusts the change, not the original invoices.
+
+Datasets, filters and measures
+------------------------------
+Use p.data with a path, Arrow, Polars, pandas or a signal producing a frame.
+Use where, select, sort, limit and group_by to build a plan. Reuse the same
+plan for multiple measures so the runtime can fuse compatible aggregations.
+Within a derived calculation use to_polars() for custom work.
+
+    sales = p.data("sales.csv")
+    region = p.select("Region", sales.distinct("region"), key="region")
+    local = sales.where(region=region)
+    product = p.select("Product", local.distinct("product"), key="product")
+    visible = local.where(product=product)
+    totals = visible.aggregate(orders=p.count(), revenue=p.sum("revenue"))
+    p.metric("Revenue", totals["revenue"], format="EUR")
+    table = p.table(visible)
+    p.download("Export XLSX", data=table.filtered, format="xlsx")
+
+An option list may be a sequence, a signal or a zero-argument function.
+A live select returns the effective signal. Loading or an empty domain
+disables only that control. A single empty choice represents None. A multiple
+selection stores keys; empty means all by default, or none with empty="none".
+p.ALL passes all, p.NULL matches null and a Python [] matches no rows.
+Lists and tuples are membership filters. Use p.between for inclusive bounds
+and p.gt, p.gte, p.lt, p.lte or p.ne for comparisons. In one with_columns
+call, all expressions read the same original input.
+
+Chart selections name logical keys. Use the chart's filtered dataset for
+detail, or bind two views to one p.state(p.Selection()). A table row key must
+be unique and stable. table.filtered includes search and sort, not checked
+rows. Use remember_columns to persist visibility preferences in the browser.
+A chart using cadence="day" breaks at missing dates. All-null grouped chart
+values stay null; sampling must preserve gaps and extrema rather than joining
+unrelated dates. See CHARTS.md for the gallery and Plotly figures.
+
+Workers, queries and sharing
+----------------------------
+Sessions in one worker may reuse immutable local Parquet row buffers for the
+same revision and plan. Selections, user state and control identities are
+session-local. A worker restart loses in-process caches. A file revision
+change invalidates dependent reads. Keep sensitive data behind source-side
+authorization; hiding a column in a grid is not a permission check.
+
+SQL sources include p.sql.duckdb, p.sql.postgres, p.sql.bigquery and configured
+warehouse names. Bind trusted query parameters with ?, $1 or @p1 as appropriate.
+Never assemble SQL from untrusted input. Filtering and aggregation can run
+at the source. max_rows bounds a result, not warehouse cost. Ordinary SQL
+projections default to 100,000 rows. Use remote="auto" to choose Arrow or
+paging, or remote=True to force paging. The default result_ttl is 300 seconds.
+Read REMOTE_TABLES.md before enabling large exports or billing a cloud job.
+
+For application I/O, list reactive inputs explicitly:
+
+    import asyncio
+
+    @p.query(inputs={"quantity": quantity})
+    async def quote(quantity, ctx):
+        await asyncio.sleep(0.01)
+        return quantity * 25
+
+    p.metric("Quote", quote, format="EUR")
+
+Read inputs as arguments, never as graph signals from a background worker.
+A synchronous query uses a thread; set SDK timeouts and use ctx.cancel_token
+for cooperative cancellation. A stream is an async generator of complete
+snapshots. Query state exposes loading, stale, error and refresh(). ttl
+permits reuse; stale_while_revalidate keeps the prior result during refresh.
+The default scope is session. User scope requires trusted identity. Global
+sharing is public. Reuse a cache_key only for truly equivalent clients.
+
+Commands, forms and concurrency
+-------------------------------
+Use @p.command for a write. Bind a button's args to the displayed values.
+A form calls its command with one dictionary by key or label. Validation
+belongs in the command. Use invalidates=[read] or read.refresh() for reads
+affected by a successful write. Observe pending, error and result. An unknown
+outcome is not permission to retry; reconcile with the system of record.
+
+Open examples/reactive/reservations.py in two independent browser sessions.
+The SQLite primary key arbitrates a race for a workshop seat. Refresh the
+losing session before reserving again. A unique intent in the same transaction
+prevents a duplicate write. The local register persists across restarts.
+
+Kernel checks without a server
+-----------------------------
+>>> import palier as p
+>>> from palier.reactive import Deferred, Runtime, watch
+>>> runtime = Runtime()
+>>> amounts = []
+>>> with runtime.mount() as page:
+...     quantity = p.state(2)
+...     price_cents = p.state(500)
+...     @p.derived
+...     def amount():
+...         return quantity() * price_cents()
+...     watch(amount, amounts.append)
+>>> with runtime.batch():
+...     quantity.set(3)
+...     price_cents.set(600)
+>>> amounts
+[1000, 1800]
+>>> runtime.inspect()["last"]["evaluated"] == [amount.id]
+True
+
+A late response cannot replace a newer request or revive a disposed owner.
+
+>>> results = []
+>>> with runtime.mount(parent=page) as detail:
+...     discount = Deferred[int]()
+...     @p.derived
+...     def net():
+...         return amount() - discount()
+...     watch(net, results.append)
+>>> first = discount.start()
+>>> second = discount.start()
+>>> results
+[]
+>>> second.resolve(50)
+True
+>>> first.resolve(120)
+False
+>>> results
+[1750]
+>>> third = discount.start()
+>>> detail.dispose()
+>>> third.resolve(100)
+False
+>>> runtime.inspect()["subscriptions"]
+1
+>>> runtime.close()
+>>> runtime.inspect()["nodes"]
+[]
+
+Export and diagnosis
+--------------------
+    palier export html examples/reactive/exploration.py --strict --param region=South --param product=Stool --param tab=Orders -o orders.html
+
+Parameters target keys, not commands. Set parent filters before their children.
+Repeat a name for multiple values. A lazy tab is selected by label. HTML export
+starts a fresh anonymous session and retains only the active page or lazy panel
+even when keep_alive=True. SQL reads may run. Commands and chat handlers are
+not replayed. Review data embedded in HTML before sharing it.
+
+Use --inspect on loopback to distinguish a changed input, an evaluated node,
+an unchanged value, waiting work, a cache hit and an actual publication. A
+browser timing includes rendering; a server duration does not. Run the tests
+and isolated wheel check described in the README. A simulated BigQuery SDK is
+not evidence of cloud behavior.

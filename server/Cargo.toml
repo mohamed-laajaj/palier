@@ -1,0 +1,27 @@
+[package]
+name = "palier-server"
+version = "1.0.0"
+edition = "2024"
+description = "Sessions, screen replay and Arrow tables for palier apps"
+
+[dependencies]
+arrow-array = { version = "60", features = ["chrono-tz"] }
+arrow-cast = "60"
+arrow-ipc = "60"
+arrow-ord = "60"
+arrow-schema = "60"
+arrow-select = "60"
+axum = { version = "0.8", features = ["ws"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+getrandom = "0.4"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "io-std", "sync", "time", "signal"] }
+
+[profile.dev]
+debug = false
+[profile.release]
+lto = "thin"
+strip = true

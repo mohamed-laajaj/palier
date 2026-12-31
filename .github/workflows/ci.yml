@@ -17,15 +17,15 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
       - run: python -m pip install -e ".[dev,postgres,bigquery,plotly]"
       - name: Require ephemeral PostgreSQL on Linux
         if: runner.os == 'Linux'
@@ -65,7 +65,7 @@ jobs:
           python -m playwright install --with-deps chromium webkit
           python -m tools.native.browser --repeats 1 --report server/target/browser.json
           python -m tools.native.browser --locale fr-FR --cases locales studio --report server/target/browser-fr.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: tests-${{ matrix.os }}
@@ -82,12 +82,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v7
       - name: Build and verify an isolated installation
         shell: bash
         run: |
@@ -100,7 +100,7 @@ jobs:
             options+=(--browser)
           fi
           python tools/native/check_wheel.py dist/*.whl --report dist/wheel.json "${options[@]}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheel-${{ matrix.os }}
           path: |

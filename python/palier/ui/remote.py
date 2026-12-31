@@ -8,7 +8,7 @@ from typing import Any
 
 from ..dataset import Selection
 from ..dataset.sql import Statement
-from ..diagnostics import Observer, observing, report
+from ..diagnostics import Observer, observing, report, trace
 from ..reactive import Derived, State
 from ._filters import InvalidFilter
 from .jobs import Context
@@ -92,6 +92,8 @@ class RemoteReads:
                     {"error": "Result unavailable or too large.", "done": True},
                     b"",
                 )
+                if failure := trace(exc):
+                    meta["reference"] = failure.reference
             if meta["done"]:
                 self.readers.pop(stream, None)
         finally:

@@ -80,6 +80,36 @@ struct Meta {
     #[serde(default)]
     unfiltered_total: usize,
     error: Option<String>,
+    reference: Option<String>,
+}
+
+// Only this worker field can cross the HTTP boundary, never the error text.
+#[derive(Debug)]
+struct Incident(String);
+
+impl std::fmt::Display for Incident {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Incident {}
+
+pub fn reference(error: &io::Error) -> Option<&str> {
+    let value = &error.get_ref()?.downcast_ref::<Incident>()?.0;
+    let code = value.strip_prefix("E-")?;
+    (code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F')))
+        .then_some(value)
+}
+
+#[test]
+fn only_a_well_formed_incident_can_be_forwarded() {
+    let error = |value: &str| io::Error::other(Incident(value.to_owned()));
+    assert_eq!(reference(&error("E-0123ABCD")), Some("E-0123ABCD"));
+    assert_eq!(reference(&io::Error::other("E-0123ABCD")), None);
+    for bad in ["E-0123abca", "E-0123456", "E-01234567\r\n", "E-0123456G", "message"] {
+        assert_eq!(reference(&error(bad)), None);
+    }
 }
 
 pub struct Read {
@@ -137,7 +167,10 @@ impl Read {
             if error == "invalid_filter" {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "Invalid column or unsupported filter."));
             }
-            return Err(io::Error::other(error));
+            if let Some(reference) = meta.reference {
+                return Err(io::Error::other(Incident(reference)));
+            }
+            return Err(io::Error::other("remote read failed"));
         }
         self.done = meta.done;
         self.sequence += 1;

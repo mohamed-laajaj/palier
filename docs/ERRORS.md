@@ -58,7 +58,7 @@ A failure shown by several elements is written and counted once. If it comes bac
 
 For an alert, watch the counter in `/metrics`: `app_errors` in JSON, `palier_app_errors_total` in Prometheus format. It counts every failure since the server started, including the repeats that are not written. An exception that your code catches, a read replaced by newer inputs and a cancelled request are not failures.
 
-A page of a remote table that cannot be read is written and counted too, but the table shows no reference.
+If the worker fails to read a remote table page, the table shows the journal reference next to the retry button. A network interruption or a failed download may leave the browser without a reference.
 
 ### What the journal contains
 

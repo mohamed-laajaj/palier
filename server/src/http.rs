@@ -646,7 +646,12 @@ async fn remote_response(
             Ok(page) => (headers, Json(page)).into_response(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => StatusCode::GONE.into_response(),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-            Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+            Err(e) => {
+                if let Some(value) = crate::remote::reference(&e).and_then(|v| HeaderValue::from_str(v).ok()) {
+                    headers.insert("x-palier-error-reference", value);
+                }
+                (StatusCode::BAD_GATEWAY, headers).into_response()
+            }
         };
     }
     let (mime, name) = if xlsx {

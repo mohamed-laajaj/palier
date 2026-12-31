@@ -58,7 +58,7 @@ Une erreur affichée par plusieurs éléments est écrite et comptée une seule 
 
 Pour une alerte, surveillez le compteur de `/metrics` : `app_errors` en JSON, `palier_app_errors_total` au format Prometheus. Il compte toutes les erreurs depuis le démarrage du serveur, y compris les répétitions qui ne sont pas écrites. Une exception interceptée par votre code, une lecture remplacée par de nouveaux paramètres ou une demande annulée ne sont pas des erreurs.
 
-Une page de tableau distant impossible à lire est aussi écrite et comptée, mais le tableau n’affiche pas de référence.
+Si le worker échoue à lire une page de tableau distant, le tableau affiche la référence du journal à côté du bouton de réessai. En cas de coupure réseau ou d’échec de téléchargement, le navigateur peut ne pas recevoir de référence.
 
 ### Ce que contient le journal
 

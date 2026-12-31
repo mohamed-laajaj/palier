@@ -157,6 +157,47 @@ p.text(p.derived(lambda: f"State: {rows.error()}"))""")
     assert REFERENCE.search(texts(frames)[-1])
 
 
+@pytest.mark.parametrize("prefix", ["", "async "])
+def test_raising_the_same_exception_again_is_a_new_incident(visit, journal, prefix):
+    app, frames = visit(f"""
+issue = ValueError("private")
+@p.command
+{prefix}def act(): raise issue
+p.button("Act", command=act, key="act")""")
+    for count in range(1, 4):
+        app.update(app.prepare({"k:act": True}, intent=str(count)))
+        app.settle()
+        assert len(incidents(frames)) == count
+    assert len(told(frames)) == len(journal()) == 1
+
+
+@pytest.mark.parametrize("where", ["mount", "formula", "sync", "async"])
+def test_an_application_abort_also_leaves_a_neutral_reference(visit, journal, where, vault):  # noqa: F811
+    vault.PRIVATE = PRIVATE
+    source = "class Abort(BaseException): pass\n"
+    if where == "mount":
+        source += "raise Abort(vault.PRIVATE)"
+    elif where == "formula":
+        source += """
+level = p.slider("Level", 0, 9, 0, key="level")
+@p.derived
+def total():
+    if level(): raise SystemExit(vault.PRIVATE)
+    return 0
+p.text(total)"""
+    else:
+        command = COMMAND.format("async " if where == "async" else "")
+        source += command.replace("vault.fail()", "raise Abort(vault.PRIVATE)")
+    app, frames = visit(source)
+    if where == "formula":
+        app.update(app.prepare({"k:level": 1}))
+    elif where != "mount":
+        click(app)
+    [line], [incident] = journal(), incidents(frames)
+    assert ("SystemExit" if where == "formula" else "Abort") in line
+    assert PRIVATE not in repr(frames) and told(frames) == {incident["reference"]}
+
+
 def test_a_repeated_failure_is_counted_each_time_but_not_written_each_time(visit, journal, monkeypatch):
     clock = SimpleNamespace(now=1000.0)
     monkeypatch.setattr(diagnostics, "monotonic", lambda: clock.now)
@@ -304,6 +345,13 @@ def test_the_line_names_causes_groups_and_the_library_that_raised():
     assert failed(several).line.startswith("ExceptionGroup[KeyError, ValueError] at ")
     library = failed(lambda: textwrap.dedent(7)).line
     assert re.match(rf"\w+ at {here} in <lambda> \(raised at \S+\.py:\d+\)", library), library
+
+
+def test_reference_does_not_depend_on_the_private_message():
+    def reject(message):
+        raise ValueError(message)
+
+    assert len({failed(lambda value=value: reject(value)).reference for value in ("one", "two")}) == 1
 
 
 def test_an_exception_without_a_position_says_where_it_is_shown(visit, journal, tmp_path):

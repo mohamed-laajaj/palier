@@ -48,7 +48,7 @@ class Cancelled(ContainedError):
 
 @dataclass
 class Failure:
-    """One exception, however many copies, elements and sessions read it."""
+    """One occurrence, however many copies, elements and sessions read it."""
 
     line: str
     reference: str
@@ -147,15 +147,21 @@ def trace(error: BaseException) -> Failure | None:
     """Identify a failure. Call it before its frames are dropped; None if nothing went wrong in the app."""
     if isinstance(error, (Refusal, Cancelled)):
         return None
+    forwarded = error.__dict__.get("_palier_forwarded")
+    if isinstance(forwarded, Failure):
+        return forwarded
     if isinstance(error, ContainedError) and error.__cause__ is not None:
         error = error.__cause__
     failure = error.__dict__.get("_palier_failure")
-    if failure is None:
+    # A new raise of the same object attaches a fresh traceback. Readers
+    # raising a stand-in, on the other hand, all share the original incident.
+    if not isinstance(failure, Failure) or error.__traceback__ is not None:
         place, located = _place(error)
         line = _kind(error) + place
         # The place names the failure: it keeps its reference across sessions, workers and restarts.
         failure = Failure(line, "E-" + sha256(line.encode()).hexdigest()[:8].upper(), located, detail=_detail(error))
         _set(error, "_palier_failure", failure)
+        BaseException.with_traceback(error, None)
     return failure
 
 
@@ -169,7 +175,7 @@ def follow(error: BaseException, original: BaseException, cause: BaseException |
     if cause is not None:
         _set(error, "__cause__", cause)
     if (failure := trace(original)) is not None:
-        _set(error, "_palier_failure", failure)
+        _set(error, "_palier_forwarded", failure)
     return error
 
 

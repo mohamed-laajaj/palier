@@ -160,7 +160,9 @@ class _Loop:
             except asyncio.CancelledError as exc:
                 asked = flight.ctx.cancel_token.cancelled
                 result = Result(error=Cancelled("Request cancelled.") if asked else contain(exc), uncertain=True)
-            except (Exception, SystemExit) as exc:  # noqa: BLE001 - confine application failures
+            except GeneratorExit:
+                raise
+            except BaseException as exc:  # noqa: BLE001 - even a failing user task must release its flight
                 result = Result(error=contain(exc), uncertain=isinstance(exc, (TimeoutError, ConnectionError)))
             try:
                 flight.finish(result)

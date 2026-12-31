@@ -101,7 +101,9 @@ class ReactiveSession:
                     screen.recovery.names(namespace)
             if program.code is not None:
                 self._restore = {}
-        except (Exception, SystemExit) as exc:  # noqa: BLE001 - report user errors to this session
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException as exc:  # noqa: BLE001 - report user errors to this session
             # Drop partial output, controls and subscriptions together. A bad
             # script must not kill the worker or prevent a later source reload.
             screen.close()
@@ -319,9 +321,15 @@ class ReactiveSession:
                         screen.jobs.resume()
                     for state, value in {**screen.changed_files(), **changes}.items():
                         state.set(value)
-        except Exception as exc:
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException as exc:
             if not screen.runtime.failure:
-                raise
+                if isinstance(exc, Exception):
+                    raise
+                # sys.exit() or an application abort escaped a calculation.
+                # Do not keep a partially published view or lose the cause.
+                screen.runtime.failure = "A view could not be committed. Open a new session."
             screen.fatal = exc  # A disposed branch cannot display its own command error.
         self._flush()
 

@@ -207,7 +207,7 @@ class Runner(threading.Thread):
         with observing(self._observe):
             try:
                 self._run()
-            except Exception as exc:  # noqa: BLE001 - the default thread hook would print the message
+            except BaseException as exc:  # noqa: BLE001 - the default thread hook would print the message
                 report(exc)
 
     def _run(self) -> None:

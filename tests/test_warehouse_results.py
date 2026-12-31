@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import json
+import re
 import sys
 import threading
 import time
@@ -121,6 +122,32 @@ def test_underestimate_reuses_live_reader_and_bounds_each_actual_credit():
 def test_bad_budgets_are_configuration_errors(kwargs):
     with pytest.raises(ValueError):
         sql.duckdb(database=":memory:", **kwargs)
+
+
+@pytest.mark.skipif(not SERVER.is_file(), reason="build the release binary first")
+def test_remote_failure_only_returns_the_journal_reference(tmp_path, capfd):
+    pytest.importorskip("duckdb")
+    source = """
+        import palier as p
+        from palier.ui.remote_duckdb import DuckDBResult
+        async def broken(self, reader):
+            raise PermissionError("private table value")
+        DuckDBResult.pull = broken
+        result = p.sql.query(p.sql.duckdb(database=":memory:"), "SELECT 1 AS id")
+        p.table(result, remote=True, key="remote")
+    """
+    with _app(tmp_path, source) as url, connect(url.replace("http:", "ws:") + "/ws") as ws:
+        sid = json.loads(ws.recv(timeout=5))["sid"]
+        ref = _settled(ws)["k:remote"]["props"]["ref"]
+        with pytest.raises(urllib.error.HTTPError) as error:
+            _get(f"{url}/table/{sid}/{ref}?limit=1")
+        response = error.value
+        assert response.code == 502 and response.read() == b""
+        incident = response.headers["X-Palier-Error-Reference"]
+        assert re.fullmatch("E-[0-9A-F]{8}", incident)
+        assert response.headers["Cache-Control"] == "no-store"
+    log = capfd.readouterr().err
+    assert f"{incident} PermissionError" in log and "private table value" not in log
 
 
 @pytest.mark.skipif(not SERVER.is_file(), reason="build the release binary first")

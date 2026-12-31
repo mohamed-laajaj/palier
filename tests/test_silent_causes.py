@@ -5,7 +5,7 @@ from contextlib import closing
 from importlib import import_module
 from types import SimpleNamespace
 
-from palier.diagnostics import Journal
+from palier.diagnostics import Journal, trace
 from palier.ui._chat_actions import JournalFull
 from palier.ui.remote import RemoteReads
 from palier.ui.session import Program, ReactiveSession
@@ -29,6 +29,7 @@ def test_a_failed_table_page_is_neutral_and_reported():
     asyncio.run(RemoteReads(sent.append, lambda error, _: seen.append(error)).serve(request, handle))
     assert [message["params"]["error"] for message in sent] == ["Result unavailable or too large."]
     assert PRIVATE not in repr(sent) and [type(error) for error in seen] == [PermissionError]
+    assert sent[0]["params"]["reference"] == trace(seen[0]).reference
 
 
 CHAT = """

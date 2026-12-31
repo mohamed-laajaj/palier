@@ -136,9 +136,12 @@ export function createFocusScope(container, { triggerEl = null, onEscape = null,
     const items = getFocusable();
     if (!items.length) { event.preventDefault(); focusSelf(); return; }
     const active = (container.ownerDocument || (typeof document !== "undefined" ? document : null))?.activeElement;
-    const first = items[0], last = items[items.length - 1];
-    if (event.shiftKey && (active === first || !items.includes(active))) { event.preventDefault(); last.focus?.(); }
-    else if (!event.shiftKey && (active === last || !items.includes(active))) { event.preventDefault(); first.focus?.(); }
+    // WebKit can skip checkboxes during native Tab navigation. Keep both
+    // directions inside the open scope, including the intermediate items.
+    event.preventDefault();
+    const current = items.indexOf(active);
+    const start = current < 0 && event.shiftKey ? 0 : current;
+    items[(start + (event.shiftKey ? -1 : 1) + items.length) % items.length].focus?.();
   };
 
   container.addEventListener("keydown", onKeyDown);

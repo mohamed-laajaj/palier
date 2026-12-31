@@ -84,7 +84,7 @@ function buttonClass(props) {
 function multiselect(props, ctx) {
   const summary = h("summary");
   const list = h("div", { class: "choices" });
-  const box = h("details", { class: "multi" }, summary, list);
+  const box = h("details", { class: "multi", "aria-label": props.label }, summary, list);
   let chosen = [];
   let scope = null;
   const syncLimit = () => {
@@ -101,6 +101,7 @@ function multiselect(props, ctx) {
   };
   /** Each tag can be dropped with the pointer; the keyboard and screen readers use the list. */
   const summarize = () => {
+    box.setAttribute("aria-label", props.label);
     summary.setAttribute("aria-label", `${props.label}: ${chosen.join(", ") || props.placeholder || (french() ? "aucune sélection" : "none")}`);
     const drop = (option) => (event) => {
       event.preventDefault(); // do not open the list

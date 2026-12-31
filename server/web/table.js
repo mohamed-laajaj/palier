@@ -54,7 +54,7 @@ export function table(props, ctx) {
     showAll, done));
   const foot = h("div", { class: "count pal-table-bar" }, countLabel, retry, selectionStatus, columnToggle, tools);
   const empty = h("p", { class: "table-empty", role: "status", hidden: true });
-  const detailTitle = h("h2", { id: id + "-title", "aria-live": "polite" });
+  const detailTitle = h("h2", { id: id + "-title", "aria-live": "polite" }, fr ? "Détail de la ligne" : "Row details");
   const detailFields = h("dl");
   const detailPosition = h("span", { role: "status" });
   const previous = h("button", {

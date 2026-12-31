@@ -1,6 +1,6 @@
 # Palier
 
-[English](../../README.md) · [Historique](CHANGELOG.md) · [Migration](MIGRATION.md)
+[English](../../README.md) · [Historique](CHANGELOG.md) · [Migration](MIGRATION.md) · [Conteneur et notices](DEPLOYMENT.md)
 
 Créez une application de données en Python. Palier monte un graphe réactif par session. Quand une valeur change, seuls les résultats qui en dépendent sont actualisés. Le serveur Rust fournit les vues, les tableaux et les téléchargements.
 

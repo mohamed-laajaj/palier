@@ -1,0 +1,361 @@
+PALIER — THIRD-PARTY COMPONENTS AND NOTICES
+===========================================
+
+This file records factual attribution and upstream license/notice texts for
+third-party components distributed inside Palier native wheels (the compiled
+`palier-server` binary and bundled font assets). Build-only scripts,
+compile-time procedural macros, dev dependencies, and crates linked only on
+other targets are excluded from per-target wheel inventories.
+
+Locked source reference: server/Cargo.lock (SHA-256: 3a269307922143f13bb5540cd81b0e59e49dc76bb8244cd5dd446da8dcdff208)
+Per-target machine inventory inside wheels: palier/notices/third-party-inventory.json
+Project license: Apache-2.0 (see LICENSE).
+Note: This inventory is a factual technical provenance record, not legal advice.
+
+---------------------------------------------------------------------------
+1. BUNDLED FONT ASSETS
+---------------------------------------------------------------------------
+- Geist (`palier/web/fonts/geist.woff2`) and Geist Mono (`palier/web/fonts/geist-mono.woff2`)
+  License: SIL Open Font License 1.1 (OFL-1.1)
+  Full license text distributed in `palier/web/fonts/OFL.txt` and `.dist-info/licenses/server/web/fonts/OFL.txt`.
+
+---------------------------------------------------------------------------
+2. UPSTREAM APACHE-2.0 NOTICE FILES (PROPAGATED VERBATIM)
+---------------------------------------------------------------------------
+Components (10): arrow-array 60.3.0, arrow-bit-utils 60.3.0, arrow-buffer 60.3.0, arrow-cast 60.3.0, arrow-cmp 60.3.0, arrow-data 60.3.0, arrow-ipc 60.3.0, arrow-ord 60.3.0, arrow-schema 60.3.0, arrow-select 60.3.0
+
+Apache Arrow
+Copyright 2016-2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+This product includes software from the compact-thrift project (Apache 2.0)
+ * Copyright Jörn Horstmann
+ * https://github.com/jhorstmann/compact-thrift
+
+---------------------------------------------------------------------------
+3. ADDITIONAL VERBATIM LICENSES (ISC / BSD-3-CLAUSE / MULTI-LICENSE)
+---------------------------------------------------------------------------
+### matchit 0.8.4
+[LICENSE]
+MIT License
+
+Copyright (c) 2022 Ibraheem Ahmed
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+[LICENSE.httprouter]
+BSD 3-Clause License
+
+Copyright (c) 2013, Julien Schmidt
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+### ring 0.17.14
+[LICENSE]
+*ring* uses an "ISC" license, like BoringSSL used to use, for new code
+files. See LICENSE-other-bits for the text of that license.
+
+See LICENSE-BoringSSL for code that was sourced from BoringSSL under the
+Apache 2.0 license. Some code that was sourced from BoringSSL under the ISC
+license. In each case, the license info is at the top of the file.
+
+See src/polyfill/once_cell/LICENSE-APACHE and src/polyfill/once_cell/LICENSE-MIT
+for the license to code that was sourced from the once_cell project.
+
+[LICENSE-other-bits]
+Copyright 2015-2025 Brian Smith.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
+OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+### untrusted 0.9.0
+[LICENSE.txt]
+// Copyright 2015-2016 Brian Smith.
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---------------------------------------------------------------------------
+4. MIT-LICENSED RUST DEPENDENCIES (STANDARD MIT TEXT + COPYRIGHTS)
+---------------------------------------------------------------------------
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Copyright lines recorded from locked crate license files:
+- ahash 0.8.17: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2018 Tom Kaitchuck
+- atoi 3.1.1: Copyright (c) 2017
+- atomic-waker 1.1.2: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2016 Alex Crichton ; Copyright (c) 2017 The Tokio Authors
+- axum 0.8.9: Copyright (c) 2019 axum Contributors
+- axum-core 0.5.6: Copyright (c) 2019–2025 axum Contributors
+- base64 0.22.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2015 Alice Maz
+- base64 0.23.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2025 Alice Maz, Marshall Pierce
+- bitflags 2.13.2: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 The Rust Project Developers
+- block-buffer 0.10.4: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2018-2019 The RustCrypto Project Developers
+- bytes 1.12.2: Copyright (c) 2018 Carl Lerche
+- cfg-if 1.0.5: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 Alex Crichton
+- chrono 0.4.46: Copyright (c) 2014, Kang Seonghoon. ; copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner]
+- chrono-tz 0.10.4: Copyright (c) 2016-2024 Benjamin Sago & the chronotope maintainers ; copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2016 Djzin
+- core-foundation-sys 0.8.7: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2012-2013 Mozilla Foundation
+- cpufeatures 0.2.17: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2020-2025 The RustCrypto Project Developers
+- crypto-common 0.1.7: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2021 RustCrypto Developers
+- data-encoding 2.11.1: Copyright (c) 2015-2020 Julien Cretin ; Copyright (c) 2017-2020 Google Inc.
+- digest 0.10.7: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2017 Artyom Pavlov
+- errno 0.3.15: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 Chris Wong
+- form_urlencoded 1.2.3: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2013-2016 The rust-url developers
+- futures-core 0.3.34: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) 2016 Alex Crichton ; Copyright (c) 2017 The Tokio Authors
+- futures-sink 0.3.34: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) 2016 Alex Crichton ; Copyright (c) 2017 The Tokio Authors
+- futures-task 0.3.34: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) 2016 Alex Crichton ; Copyright (c) 2017 The Tokio Authors
+- futures-util 0.3.34: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) 2016 Alex Crichton ; Copyright (c) 2017 The Tokio Authors
+- generic-array 0.14.7: Copyright (c) 2015 Bartłomiej Kamiński
+- getrandom 0.2.17: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2018-2024 The rust-random Project Developers ; Copyright (c) 2014 The Rust Project Developers
+- getrandom 0.3.4: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2018-2025 The rust-random Project Developers ; Copyright (c) 2014 The Rust Project Developers
+- getrandom 0.4.4: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2018-2026 The rust-random Project Developers ; Copyright (c) 2014 The Rust Project Developers
+- half 2.7.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- hashbrown 0.17.2: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2016 Amanieu d'Antras
+- http 1.6.0: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2017 http-rs authors ; Copyright (c) 2017 http-rs authors
+- http-body 1.1.0: Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
+- http-body-util 0.1.5: Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
+- httparse 1.10.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2015-2025 Sean McArthur
+- httpdate 1.0.4: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2016 Pyfisch
+- hyper 1.13.1: Copyright (c) 2014-2026 Sean McArthur
+- hyper-util 0.1.22: Copyright (c) 2023-2025 Sean McArthur
+- iana-time-zone 0.1.65: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2020 Andrew Straw ; Copyright (c) 2020 Andrew D. Straw
+- itoa 1.0.19: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- lexical-core 1.0.6: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2009 The Go Authors. All rights reserved. ; Copyright 2014, the V8 project authors. All rights reserved. ; Copyright (c) 2013 Andreas Samoljuk
+- lexical-parse-float 1.0.6: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2009 The Go Authors. All rights reserved. ; Copyright 2014, the V8 project authors. All rights reserved. ; Copyright (c) 2013 Andreas Samoljuk
+- lexical-parse-integer 1.0.6: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2009 The Go Authors. All rights reserved. ; Copyright 2014, the V8 project authors. All rights reserved. ; Copyright (c) 2013 Andreas Samoljuk
+- lexical-util 1.0.7: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner]
+- lexical-write-float 1.0.6: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2009 The Go Authors. All rights reserved. ; Copyright 2014, the V8 project authors. All rights reserved. ; Copyright (c) 2013 Andreas Samoljuk
+- lexical-write-integer 1.0.6: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2009 The Go Authors. All rights reserved. ; Copyright 2014, the V8 project authors. All rights reserved. ; Copyright (c) 2013 Andreas Samoljuk
+- libc 0.2.192: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) The Rust Project Developers
+- libm 0.2.16: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) 2018 Jorge Aparicio ; copyright: ; Copyright © 2005-2020 Rich Felker, et al. ; Copyright © 1993,2004 Sun Microsystems or ; Copyright © 2003-2011 David Schultz or ; Copyright © 2003-2009 Steven G. Kargl or ; Copyright © 2003-2009 Bruce D. Evans or ; Copyright © 2008 Stephen L. Moshier or ; Copyright © 2017-2018 Arm Limited ; Copyright notices are retained in src/* files where relevant.
+- log 0.4.35: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 The Rust Project Developers
+- memchr 2.8.4: Copyright (c) 2015 Andrew Gallant
+- mime 0.3.18: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 Sean McArthur
+- mio 1.2.6: Copyright (c) 2014 Carl Lerche and other MIO contributors
+- num-bigint 0.5.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 The Rust Project Developers
+- num-complex 0.4.6: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 The Rust Project Developers
+- num-integer 0.1.47: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 The Rust Project Developers
+- num-traits 0.2.19: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 The Rust Project Developers
+- once_cell 1.21.4: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner]
+- percent-encoding 2.3.2: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2013-2025 The rust-url developers
+- phf 0.12.1: Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi ; COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+- phf_shared 0.12.1: Copyright (c) 2014-2022 Steven Fackler, Yuki Okushi ; COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+- pin-project-lite 0.2.19: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- ppv-lite86 0.2.21: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2019 The CryptoCorrosion Contributors ; Copyright (c) 2019 The CryptoCorrosion Contributors
+- rand 0.9.5: Copyrights in the Rand project are retained by their contributors. No ; copyright assignment is required to contribute to the Rand project. ; copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2018 Developers of the Rand project ; Copyright (c) 2014 The Rust Project Developers
+- rand_chacha 0.9.0: Copyrights in the Rand project are retained by their contributors. No ; copyright assignment is required to contribute to the Rand project. ; copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2018 Developers of the Rand project ; Copyright (c) 2014 The Rust Project Developers
+- rand_core 0.9.5: Copyrights in the Rand project are retained by their contributors. No ; copyright assignment is required to contribute to the Rand project. ; copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2018 Developers of the Rand project ; Copyright (c) 2014 The Rust Project Developers
+- serde 1.0.230: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- serde_core 1.0.230: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- serde_json 1.0.157: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- serde_path_to_error 0.1.20: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- serde_urlencoded 0.7.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) 2016 Anthony Ramine
+- sha1 0.10.7: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2006-2009 Graydon Hoare ; Copyright (c) 2009-2013 Mozilla Foundation ; Copyright (c) 2016 Artyom Pavlov
+- sha2 0.10.9: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2006-2009 Graydon Hoare ; Copyright (c) 2009-2013 Mozilla Foundation ; Copyright (c) 2016 Artyom Pavlov
+- signal-hook-registry 1.4.9: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2017 tokio-jsonrpc developers
+- siphasher 1.0.6: Copyright 2012-2016 The Rust Project Developers. ; Copyright 2016-2026 Frank Denis. ; copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner]
+- slab 0.4.12: Copyright (c) 2019 Carl Lerche
+- smallvec 1.16.7: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2018 The Servo Project Developers
+- socket2 0.6.7: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2014 Alex Crichton
+- thiserror 2.0.27: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of,
+- tokio 1.55.1: Copyright (c) Tokio Contributors
+- tokio-tungstenite 0.29.0: Copyright (c) 2017 Daniel Abramov ; Copyright (c) 2017 Alexey Galakhov
+- tower 0.5.3: Copyright (c) 2019 Tower Contributors
+- tower-layer 0.3.3: Copyright (c) 2019 Tower Contributors
+- tower-service 0.3.3: Copyright (c) 2019 Tower Contributors
+- tracing 0.1.45: Copyright (c) 2019 Tokio Contributors
+- tracing-core 0.1.37: Copyright (c) 2019 Tokio Contributors
+- tungstenite 0.29.0: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright [yyyy] [name of copyright owner] ; Copyright (c) 2017 Alexey Galakhov ; Copyright (c) 2016 Jason Housley
+- typenum 1.20.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2014 Paho Lurie-Gregg ; Copyright (c) 2014 Paho Lurie-Gregg
+- windows-link 0.101.0: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) Microsoft Corporation.
+- windows-link 0.2.1: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) Microsoft Corporation.
+- windows-sys 0.61.2: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright (c) Microsoft Corporation.
+- zerocopy 0.8.66: copyright notice that is included in or attached to the work ; copyright license to reproduce, prepare Derivative Works of, ; Copyright 2023 The Fuchsia Authors ; Copyright 2019 The Fuchsia Authors. ; copyright notice, this list of conditions and the following disclaimer
+- zmij 1.0.23: (no explicit copyright line in crate license file)
+
+---------------------------------------------------------------------------
+5. RUNTIME DEPENDENCIES BY CARGO TARGET (EXCLUDING BUILD / PROC-MACRO TOOLS)
+---------------------------------------------------------------------------
+- ahash 0.8.17 | MIT OR Apache-2.0 | targets=all
+- arrow-array 60.3.0 | Apache-2.0 | targets=all
+- arrow-bit-utils 60.3.0 | Apache-2.0 | targets=all
+- arrow-buffer 60.3.0 | Apache-2.0 | targets=all
+- arrow-cast 60.3.0 | Apache-2.0 | targets=all
+- arrow-cmp 60.3.0 | Apache-2.0 | targets=all
+- arrow-data 60.3.0 | Apache-2.0 | targets=all
+- arrow-ipc 60.3.0 | Apache-2.0 | targets=all
+- arrow-ord 60.3.0 | Apache-2.0 | targets=all
+- arrow-schema 60.3.0 | Apache-2.0 | targets=all
+- arrow-select 60.3.0 | Apache-2.0 | targets=all
+- atoi 3.1.1 | MIT | targets=all
+- atomic-waker 1.1.2 | Apache-2.0 OR MIT | targets=all
+- axum 0.8.9 | MIT | targets=all
+- axum-core 0.5.6 | MIT | targets=all
+- base64 0.22.1 | MIT OR Apache-2.0 | targets=all
+- base64 0.23.1 | MIT OR Apache-2.0 | targets=all
+- bitflags 2.13.2 | MIT OR Apache-2.0 | targets=all
+- block-buffer 0.10.4 | MIT OR Apache-2.0 | targets=all
+- bytes 1.12.2 | MIT | targets=all
+- cfg-if 1.0.5 | MIT OR Apache-2.0 | targets=all
+- chrono 0.4.46 | MIT OR Apache-2.0 | targets=all
+- chrono-tz 0.10.4 | MIT OR Apache-2.0 | targets=all
+- core-foundation-sys 0.8.7 | MIT OR Apache-2.0 | targets=macos
+- cpufeatures 0.2.17 | MIT OR Apache-2.0 | targets=all
+- crypto-common 0.1.7 | MIT OR Apache-2.0 | targets=all
+- data-encoding 2.11.1 | MIT | targets=all
+- digest 0.10.7 | MIT OR Apache-2.0 | targets=all
+- errno 0.3.15 | MIT OR Apache-2.0 | targets=macos,linux
+- flatbuffers 26.12.11 | Apache-2.0 | targets=all
+- form_urlencoded 1.2.3 | MIT OR Apache-2.0 | targets=all
+- futures-core 0.3.34 | MIT OR Apache-2.0 | targets=all
+- futures-sink 0.3.34 | MIT OR Apache-2.0 | targets=all
+- futures-task 0.3.34 | MIT OR Apache-2.0 | targets=all
+- futures-util 0.3.34 | MIT OR Apache-2.0 | targets=all
+- generic-array 0.14.7 | MIT | targets=all
+- getrandom 0.2.17 | MIT OR Apache-2.0 | targets=all
+- getrandom 0.3.4 | MIT OR Apache-2.0 | targets=all
+- getrandom 0.4.4 | MIT OR Apache-2.0 | targets=all
+- half 2.7.1 | MIT OR Apache-2.0 | targets=all
+- hashbrown 0.17.2 | MIT OR Apache-2.0 | targets=all
+- http 1.6.0 | MIT OR Apache-2.0 | targets=all
+- http-body 1.1.0 | MIT | targets=all
+- http-body-util 0.1.5 | MIT | targets=all
+- httparse 1.10.1 | MIT OR Apache-2.0 | targets=all
+- httpdate 1.0.4 | MIT OR Apache-2.0 | targets=all
+- hyper 1.13.1 | MIT | targets=all
+- hyper-util 0.1.22 | MIT | targets=all
+- iana-time-zone 0.1.65 | MIT OR Apache-2.0 | targets=macos,linux
+- itoa 1.0.19 | MIT OR Apache-2.0 | targets=all
+- lexical-core 1.0.6 | MIT/Apache-2.0 | targets=all
+- lexical-parse-float 1.0.6 | MIT/Apache-2.0 | targets=all
+- lexical-parse-integer 1.0.6 | MIT/Apache-2.0 | targets=all
+- lexical-util 1.0.7 | MIT/Apache-2.0 | targets=all
+- lexical-write-float 1.0.6 | MIT/Apache-2.0 | targets=all
+- lexical-write-integer 1.0.6 | MIT/Apache-2.0 | targets=all
+- libc 0.2.192 | MIT OR Apache-2.0 | targets=macos,linux
+- libm 0.2.16 | MIT | targets=all
+- log 0.4.35 | MIT OR Apache-2.0 | targets=all
+- matchit 0.8.4 | MIT AND BSD-3-Clause | targets=all
+- memchr 2.8.4 | Unlicense OR MIT | targets=all
+- mime 0.3.18 | MIT OR Apache-2.0 | targets=all
+- mio 1.2.6 | MIT | targets=all
+- num-bigint 0.5.1 | MIT OR Apache-2.0 | targets=all
+- num-complex 0.4.6 | MIT OR Apache-2.0 | targets=all
+- num-integer 0.1.47 | MIT OR Apache-2.0 | targets=all
+- num-traits 0.2.19 | MIT OR Apache-2.0 | targets=all
+- once_cell 1.21.4 | MIT OR Apache-2.0 | targets=all
+- percent-encoding 2.3.2 | MIT OR Apache-2.0 | targets=all
+- phf 0.12.1 | MIT | targets=all
+- phf_shared 0.12.1 | MIT | targets=all
+- pin-project-lite 0.2.19 | Apache-2.0 OR MIT | targets=all
+- ppv-lite86 0.2.21 | MIT OR Apache-2.0 | targets=all
+- rand 0.9.5 | MIT OR Apache-2.0 | targets=all
+- rand_chacha 0.9.0 | MIT OR Apache-2.0 | targets=all
+- rand_core 0.9.5 | MIT OR Apache-2.0 | targets=all
+- ring 0.17.14 | Apache-2.0 AND ISC | targets=all
+- ryu 1.0.23 | Apache-2.0 OR BSL-1.0 | targets=all
+- serde 1.0.230 | MIT OR Apache-2.0 | targets=all
+- serde_core 1.0.230 | MIT OR Apache-2.0 | targets=all
+- serde_json 1.0.157 | MIT OR Apache-2.0 | targets=all
+- serde_path_to_error 0.1.20 | MIT OR Apache-2.0 | targets=all
+- serde_urlencoded 0.7.1 | MIT/Apache-2.0 | targets=all
+- sha1 0.10.7 | MIT OR Apache-2.0 | targets=all
+- sha2 0.10.9 | MIT OR Apache-2.0 | targets=all
+- signal-hook-registry 1.4.9 | MIT OR Apache-2.0 | targets=macos,linux
+- siphasher 1.0.6 | MIT OR Apache-2.0 | targets=all
+- slab 0.4.12 | MIT | targets=all
+- smallvec 1.16.7 | MIT OR Apache-2.0 | targets=all
+- socket2 0.6.7 | MIT OR Apache-2.0 | targets=all
+- sync_wrapper 1.0.3 | Apache-2.0 | targets=all
+- thiserror 2.0.27 | MIT OR Apache-2.0 | targets=all
+- tokio 1.55.1 | MIT | targets=all
+- tokio-tungstenite 0.29.0 | MIT | targets=all
+- tower 0.5.3 | MIT | targets=all
+- tower-layer 0.3.3 | MIT | targets=all
+- tower-service 0.3.3 | MIT | targets=all
+- tracing 0.1.45 | MIT | targets=all
+- tracing-core 0.1.37 | MIT | targets=all
+- tungstenite 0.29.0 | MIT OR Apache-2.0 | targets=all
+- typenum 1.20.1 | MIT OR Apache-2.0 | targets=all
+- untrusted 0.9.0 | ISC | targets=all
+- windows-link 0.101.0 | MIT OR Apache-2.0 | targets=windows
+- windows-link 0.2.1 | MIT OR Apache-2.0 | targets=windows
+- windows-sys 0.61.2 | MIT OR Apache-2.0 | targets=windows
+- zerocopy 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | targets=all
+- zmij 1.0.23 | MIT | targets=all

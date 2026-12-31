@@ -34,6 +34,7 @@ class Supervisor:
             / 1000
         )
         self.children: dict[str, _Child] = {}
+        self._without_events: set[str] = set()
         self.journal = Journal()  # a child per visitor cannot tell that a failure repeats
         self.lock = threading.Lock()
         atexit.register(self.close)
@@ -52,6 +53,10 @@ class Supervisor:
             return
         if kind == "open":
             with self.lock:
+                if "restore" in message:
+                    self._without_events.discard(sid)
+                else:
+                    self._without_events.add(sid)
                 previous = self.children.pop(sid, None)
                 opened = self.children[sid] = _Child(self, message)
             if previous:
@@ -59,8 +64,15 @@ class Supervisor:
             opened.start()
             return
         with self.lock:
+            if kind in ("events", "close"):
+                self._without_events.discard(sid)
             child = self.children.pop(sid, None) if kind == "close" else self.children.get(sid)
-        if child:
+            idle_stop = kind == "drain" and child is None and sid in self._without_events
+        # A failed mount cannot have started a command. After even one
+        # event, neither a missing child nor an idle view proves completion.
+        if idle_stop:
+            self.pipe.send({"op": "drained", "sid": sid})
+        elif child:
             if kind == "close":
                 child.close()
             else:
@@ -70,6 +82,7 @@ class Supervisor:
         with self.lock:
             children = tuple(self.children.values())
             self.children.clear()
+            self._without_events.clear()
         for child in children:
             child.close()
 

@@ -76,11 +76,13 @@ class Runner(threading.Thread):
         restore=None,
         query=None,
         journal: Journal | None = None,
+        stopping: threading.Event | None = None,
     ):
         super().__init__(daemon=True, name=f"session-{sid[:6]}")
         self.sid, self.pipe = sid, pipe
         self._on_exit = on_exit
         self._closed = threading.Event()
+        self._stopping = stopping or threading.Event()
         self._telemetry_log = telemetry_log
         self.trace_id: str | None = trace_id
         self.inbox: queue.Queue = queue.Queue(maxsize=512)
@@ -247,7 +249,7 @@ class Runner(threading.Thread):
                     self.session.pause()
                 elif kind == "resume" and (value is not None or self.session.last_cancelled or self.session.paused):
                     self._timed(self.session.resume, value)
-                elif kind == "reload":
+                elif kind == "reload" and not self._stopping.is_set():
                     self._timed(self.session.reload, value)
                 elif kind == "drain":
                     draining = True
@@ -481,6 +483,7 @@ class Worker:
         self._absent_modules: set[Path] = set()
         self._extra_watched: dict[Path, tuple[int, ...] | None] = {}
         self.runners: dict[str, Runner] = {}
+        self._stopping = threading.Event()
         self._restarting = threading.Lock()
         self._async_worker = WorkerLoop()
         self._entry_revision = _source_revision(self.path)
@@ -510,6 +513,8 @@ class Worker:
     def _restart(self) -> None:
         """A new revision owns a fresh query broker and a new tree per session."""
         with self._restarting:
+            if self._stopping.is_set():
+                return
             self._evict_local_modules()
             self._module_paths.clear()
             with self._watch_lock:
@@ -536,6 +541,10 @@ class Worker:
 
     def handle(self, message: dict, blob: bytes = b"") -> None:
         sid, kind = message["sid"], message["type"]
+        if kind == "drain":
+            # Stop reloads now, including ones already in a session queue.
+            # The FIFO fence below still waits behind all admitted actions.
+            self._stopping.set()
         if kind == "invalidate":
             # A sibling worker already notified Rust. Do not echo the broadcast.
             return
@@ -569,6 +578,7 @@ class Worker:
                 on_exit=self._on_runner_exit,
                 query=message.get("query"),
                 journal=self.journal,
+                stopping=self._stopping,
                 restore=message.get("restore") if env_bool("PALIER_WORKER_CHECKPOINT") else None,
             )
             self.runners[sid].start()
@@ -708,6 +718,8 @@ class Worker:
         inputs = revisions()
         while True:
             time.sleep(WATCH_EVERY)
+            if self._stopping.is_set():
+                return
             try:
                 now = self._watched_snapshot()
                 if not now or self.path not in now:

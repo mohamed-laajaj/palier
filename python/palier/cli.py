@@ -61,32 +61,38 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
 
 
 def _run_managed(command: list[str], env: dict[str, str]) -> int:
-    """Run a child server process in its own process group, forwarding signals cleanly."""
-    # Native argv is [server, host, port, python, script]. A uv launcher
-    # instead owns a whole process group, including the nested Palier CLI.
+    """Keep the service in one private process group, even through uv."""
+    # Native argv is [server, host, port, python, script].
     native = (
         len(command) == 5 and command[3] == sys.executable and command[2].isdecimal()
         and (command[0] == env.get("PALIER_SERVER") or Path(command[0]).name == SERVER)
     )
+    via_uv = os.name == "posix" and env.get("_PALIER_UV_GROUP") == "1"
     popen_kwargs: dict[str, Any] = {"env": env}
     if os.name == "posix":
-        popen_kwargs["start_new_session"] = True
+        # A second signal to the outer CLI must reach the server too, not
+        # just uv and the inner CLI. Never join an unrelated caller's group.
+        nested = native and via_uv and os.getpgrp() == os.getppid()
+        if native:
+            env.pop("_PALIER_UV_GROUP", None)
+        popen_kwargs["start_new_session"] = not nested
     proc = subprocess.Popen(command, **popen_kwargs)
     prev_term = signal.getsignal(signal.SIGTERM)
     prev_int = signal.getsignal(signal.SIGINT)
-    terminated = False
+    signals_received = 0
 
     def _forward(_signum: int, _frame: Any) -> None:
-        nonlocal terminated
+        nonlocal signals_received
         if proc.poll() is not None:
             return
-        if not terminated:
-            terminated = True
-            if not native:
+        signals_received += 1
+        if signals_received == 1:
+            if not native and not via_uv:
                 _signal_group(proc, signal.SIGTERM)
             elif os.name == "posix" or _signum != signal.SIGINT:
-                # Signalling the group now would kill workers before they can
-                # drain. On Windows the console already sent Ctrl+C to Rust.
+                # uv forwards SIGTERM itself. Signalling the group would
+                # deliver it twice and kill workers before they can drain.
+                # On Windows the console already sent Ctrl+C to Rust.
                 try:
                     proc.terminate()
                 except ProcessLookupError:
@@ -100,7 +106,13 @@ def _run_managed(command: list[str], env: dict[str, str]) -> int:
         while True:
             try:
                 rc = proc.wait()
-                return EXIT_OK if terminated and rc in (0, -signal.SIGINT, -signal.SIGTERM) else rc
+                if via_uv and not native and rc < 0 and signals_received < 2:
+                    # A killed wrapper can leave its children running.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass  # The group may already have been killed.
+                return EXIT_OK if signals_received and rc in (0, -signal.SIGINT, -signal.SIGTERM) else rc
             except KeyboardInterrupt:
                 _forward(signal.SIGINT, None)
     finally:
@@ -190,6 +202,8 @@ def run(args: argparse.Namespace) -> int:
             uv_bin = shutil.which("uv")
             if uv_bin:
                 uv_env = env.copy()
+                if os.name == "posix":
+                    uv_env["_PALIER_UV_GROUP"] = "1"
                 try:
                     with ExitStack() as stack:
                         launcher = stack.enter_context(uv_launcher(args.script, source, meta))

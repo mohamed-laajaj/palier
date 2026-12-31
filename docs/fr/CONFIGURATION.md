@@ -65,7 +65,7 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 | `PALIER_MAX_CONNECTIONS` | entier `1..=100000` | `2048` | Nombre maximal de connexions HTTP/WebSocket simultanées |
 | `PALIER_SESSION_TTL_S` | entier `>= 1` | `600` | Durée en secondes avant expiration d’une session détachée |
 | `PALIER_WS_PING_S` | entier `>= 1` | `20` | Intervalle de battement WebSocket en secondes |
-| `PALIER_SHUTDOWN_GRACE_S` | entier `>= 1` | `5` | Délai en secondes de drainage HTTP et d’arrêt des workers |
+| `PALIER_SHUTDOWN_GRACE_S` | entier `>= 1` | `5` | Délai en secondes partagé par les requêtes HTTP ouvertes et les commandes admises. L’arrêt des workers peut ensuite prendre autant de temps. |
 | `PALIER_EXPORT_IDLE_MS` | entier `>= 1` | `30000` | Délai d’inactivité en millisecondes des exports distants en flux |
 | `PALIER_RATE_LIMIT_RPS` | flottant fini `>= 0` (`0` désactive) | `0.0` | Limite de requêtes par seconde et par clé |
 | `PALIER_BASE_PATH` | `/segment/...` | vide | Préfixe de montage des routes HTTP, statiques et WebSocket |

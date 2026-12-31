@@ -67,8 +67,8 @@ cd /srv/palier/app
 PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv --port 8600 app.py
 ```
 
-- `--no-uv` conserve l’environnement que vous avez figé. Sans lui, un script qui déclare des dépendances PEP 723 peut être lancé par `uv`, qui résout les paquets au démarrage. Dans un essai local sous macOS avec ce lanceur, un seul `SIGTERM` a terminé le processus avec le code 247, laissant le dossier d’envois dans `TMPDIR`. Testez votre propre superviseur.
-- `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions.
+- `--no-uv` conserve l’environnement que vous avez figé. Sinon, `uv` peut résoudre les dépendances PEP 723 au démarrage. Sous POSIX, envoyez un seul `SIGTERM` au processus `palier run` que vous avez lancé : `uv` le transmet au lanceur imbriqué. Viser tout le groupe peut forcer l’arrêt. Testez ensemble votre superviseur et votre lanceur.
+- `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions. Dès réception de la demande d’arrêt, les workers ignorent les rechargements en attente, mais ne peuvent pas annuler un rechargement déjà commencé.
 - Donnez à chaque instance un `TMPDIR` privé et existant (`TMP` ou `TEMP` sous Windows). Les envois et les résultats paginés y sont écrits. Si le dossier manque, le serveur s’arrête au démarrage sur une panique Rust qui cite `upload_dir`.
 - Utilisez un compte système dédié, propriétaire du strict nécessaire. L’isolation des processus ne change pas ce compte.
 - `palier run --help` liste les options de processus. `--isolate-sessions`, `--run-timeout` et `--cancel-grace-ms` sont expliquées dans [Application](THREAT_MODEL.md#application).

@@ -193,7 +193,8 @@ def test_final_check_announces_what_the_page_shows(guide, settings, locale, tmp_
 @pytest.mark.parametrize("guide", GUIDES, ids=("en", "fr"))
 def test_operator_traps_are_named(guide):
     lines = guide.read_text(encoding="utf-8").splitlines()
-    for words in (("kill -9", "Address already in use", "`palier-server`"), ("`uv`", "`SIGTERM`", "247"),
+    for words in (("kill -9", "Address already in use", "`palier-server`"),
+                  ("`uv`", "`SIGTERM`", "`palier run`", "`--no-uv`"),
                   ("`TMPDIR`", "`upload_dir`")):
         assert any(all(word in line for word in words) for line in lines), words
 

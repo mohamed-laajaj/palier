@@ -2,11 +2,13 @@
 
 import os
 import signal
+import subprocess
 import time
 
 import pytest
+from palier.worker import WATCH_EVERY
 from test_isolation import _worker
-from test_runtime_config import _cli_server
+from test_runtime_config import _cli_server, _recv_run
 from test_server_boundaries import _run, _send
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
@@ -73,6 +75,16 @@ p.text(background)
 def test_shutdown_does_not_replay_or_assume_an_outcome(
     tmp_path, isolated, asynchronous, finish
 ):
+    _check_shutdown(tmp_path, isolated, asynchronous, finish, edit=False)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize("isolated", [False, True])
+def test_watch_does_not_reload_during_drain(tmp_path, isolated):
+    _check_shutdown(tmp_path, isolated, asynchronous=True, finish=True, edit=True)
+
+
+def _check_shutdown(tmp_path, isolated, asynchronous, finish, edit):
     app = APP.format(
         kind="async " if asynchronous else "",
         wait="await asyncio.sleep(.01)" if asynchronous else "time.sleep(.01)",
@@ -81,6 +93,7 @@ def test_shutdown_does_not_replay_or_assume_an_outcome(
         "PALIER_ISOLATE_SESSIONS": str(int(isolated)),
         "PALIER_CANCEL_GRACE_MS": "0",
         "PALIER_SHUTDOWN_GRACE_S": "4" if finish else "1",
+        "PALIER_WATCH": str(int(edit)),
     }
     with _cli_server(tmp_path, app, env_overrides=env) as (proc, url, ready):
         assert ready
@@ -103,6 +116,11 @@ def test_shutdown_does_not_replay_or_assume_an_outcome(
             with pytest.raises(ConnectionClosed):
                 while True:
                     ws.recv(timeout=3)
+            if edit:
+                # A deployment during the drain must not replace the live screen.
+                (tmp_path / "app.py").write_text(app + "\n# edit\n")
+                with pytest.raises(subprocess.TimeoutExpired):
+                    proc.wait(timeout=WATCH_EVERY * 2)
             if finish:
                 (tmp_path / "release").touch()
             assert proc.wait(timeout=6) == 0
@@ -114,3 +132,28 @@ def test_shutdown_does_not_replay_or_assume_an_outcome(
             assert time.monotonic() - stopping >= 0.9
             assert not receipts.exists()
         assert ("outcomes unknown" in proc.stderr.read().lower()) is not finish
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX signal delivery")
+@pytest.mark.parametrize("submitted", [False, True])
+def test_stopped_session_is_idle_only_if_no_event_was_sent(tmp_path, submitted):
+    source = "import os\nos._exit(3)\n"
+    if submitted:
+        source = "import os\n" + APP.format(kind="", wait="os._exit(3)")
+    env = {
+        "PALIER_ISOLATE_SESSIONS": "1",
+        "PALIER_WORKER_CHECKPOINT": "0",
+        "PALIER_SHUTDOWN_GRACE_S": "1",
+    }
+    with _cli_server(tmp_path, source, env_overrides=env) as (proc, url, ready):
+        assert ready
+        with connect(url.replace("http:", "ws:") + "/ws") as ws:
+            if submitted:
+                _run(ws)
+                _send(ws, {"k:approve": True})
+            events, _ = _recv_run(ws)
+            assert any(op["id"] == "session-stopped" for op in events)
+            proc.terminate()
+            assert proc.wait(timeout=4) == 0
+        assert (tmp_path / "starts").exists() is submitted
+        assert ("outcomes unknown" in proc.stderr.read().lower()) is submitted

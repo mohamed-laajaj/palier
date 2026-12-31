@@ -65,7 +65,7 @@ To resolve a timeout/isolation conflict, choose one of:
 | `PALIER_MAX_CONNECTIONS` | integer `1..=100000` | `2048` | Maximum concurrent HTTP/WebSocket connections |
 | `PALIER_SESSION_TTL_S` | integer `>= 1` | `600` | Seconds before an abandoned detached session expires |
 | `PALIER_WS_PING_S` | integer `>= 1` | `20` | WebSocket heartbeat interval in seconds |
-| `PALIER_SHUTDOWN_GRACE_S` | integer `>= 1` | `5` | Seconds to drain HTTP and close workers on shutdown |
+| `PALIER_SHUTDOWN_GRACE_S` | integer `>= 1` | `5` | Seconds shared by open HTTP requests and admitted commands. Worker cleanup can take another full period. |
 | `PALIER_EXPORT_IDLE_MS` | integer `>= 1` | `30000` | Idle timeout in milliseconds for streaming remote exports |
 | `PALIER_RATE_LIMIT_RPS` | finite float `>= 0` (`0` disables) | `0.0` | Per-key request rate limit |
 | `PALIER_BASE_PATH` | `/segment/...` | empty | Mount prefix for HTTP, static assets, and WebSocket routes |

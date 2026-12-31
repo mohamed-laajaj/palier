@@ -67,8 +67,8 @@ cd /srv/palier/app
 PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv --port 8600 app.py
 ```
 
-- `--no-uv` keeps your pinned environment. Without it, a script that declares PEP 723 requirements can be launched through `uv`, which resolves packages at start. In a local macOS test with this launcher, one `SIGTERM` ended the process with code 247 and left the upload folder in `TMPDIR`. Test your own supervisor.
-- `PALIER_WATCH=0` stops an edited file from reloading every session.
+- `--no-uv` keeps your pinned environment. Otherwise `uv` can resolve PEP 723 dependencies at startup. On POSIX, send one `SIGTERM` to the outer `palier run` only: `uv` forwards it to the inner launcher. Signalling the whole group can force shutdown. Test your supervisor and launcher together.
+- `PALIER_WATCH=0` stops an edited file from reloading every session. Workers ignore queued reloads once they receive the shutdown request, but cannot undo a reload already in progress.
 - Give each instance a private, existing `TMPDIR` (`TMP` or `TEMP` on Windows). Uploads and paged results are written there. If the folder is missing, the server stops at start with a Rust panic that names `upload_dir`.
 - Use a dedicated system account that owns only what the app needs. Process isolation does not change that account.
 - `palier run --help` lists the process options. `--isolate-sessions`, `--run-timeout` and `--cancel-grace-ms` are explained under [application code](THREAT_MODEL.md#application-code).

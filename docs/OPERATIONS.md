@@ -70,6 +70,15 @@ PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv
 - `--no-uv` keeps your pinned environment. Otherwise `uv` can resolve PEP 723 dependencies at startup. On POSIX, send one `SIGTERM` to the outer `palier run` only: `uv` forwards it to the inner launcher. Signalling the whole group can force shutdown. Test your supervisor and launcher together.
 - `PALIER_WATCH=0` stops an edited file from reloading every session. Workers ignore queued reloads once they receive the shutdown request, but cannot undo a reload already in progress.
 - Give each instance a private, existing `TMPDIR` (`TMP` or `TEMP` on Windows). Uploads and paged results are written there. If the folder is missing, the server stops at start with a Rust panic that names `upload_dir`.
+- Palier never scans `TMPDIR` or guesses dead PIDs at startup, because doing so would risk deleting an active instance's directory (for example across containers sharing a volume). To remove an instance's temporary files even after `palier-server` receives `SIGKILL`, give each instance its own ephemeral directory with `tools/operations/instance_tmp.py` (or a service manager such as systemd `PrivateTmp=yes` / container ephemeral storage):
+
+```sh
+cd /srv/palier/app
+PALIER_WATCH=0 python3 tools/operations/instance_tmp.py --parent /srv/palier/tmp -- \
+  /srv/palier/current/bin/palier run --no-uv --port 8600 app.py
+```
+
+  `instance_tmp.py` creates one `0700` directory under `--parent`, refuses missing or symlink parents, forwards `SIGTERM`/`SIGINT`, and removes only the directory it created (verified by device and inode) after its child exits. Limits: if `instance_tmp.py` itself is killed by `SIGKILL` or power loss, its cleanup cannot run; if `palier run` itself is killed with `SIGKILL`, `palier-server` stays in its own session (use `SIGTERM` or a cgroup supervisor such as systemd `KillMode=control-group`).
 - Use a dedicated system account that owns only what the app needs. Process isolation does not change that account.
 - `palier run --help` lists the process options. `--isolate-sessions`, `--run-timeout` and `--cancel-grace-ms` are explained under [application code](THREAT_MODEL.md#application-code).
 
@@ -347,7 +356,7 @@ The database carries no schema version: keep the backup taken before each upgrad
 |---|---|---|
 | A worker crashes | It is restarted. Compatible controls and simple states come back; commands, forms, uploads and table selections are not replayed | Check `worker_exits` and standard error |
 | The server or host restarts | All sessions are lost; browsers get new ones | Reconcile writes that were in progress |
-| The server is killed (`SIGKILL`, out of memory) | A `palier-uploads-*` folder stays in `TMPDIR` and the next start does not remove it | When no instance uses that `TMPDIR`, delete the folder |
+| The server is killed (`SIGKILL`, out of memory) | A `palier-uploads-*` folder stays in `TMPDIR` and the next start does not remove it | Launch each instance under `tools/operations/instance_tmp.py --parent ...` (or systemd `PrivateTmp=yes`) so only that instance's owned root is removed on exit; otherwise delete the folder only when no instance uses that `TMPDIR` |
 | `palier run` itself is killed (`kill -9`, out of memory) | Its server runs in its own process group and keeps serving; the next start fails with `Address already in use` | Find `palier-server` with `ps`, send it `SIGTERM`, then start. A supervisor that kills by process group does not reach it |
 | A write has an unknown outcome | A lost response is not proof of failure | Check the system of record before repeating. See [changes and retries](THREAT_MODEL.md#changes-and-retries) |
 | Several instances run behind one address | They do not share sessions | Use session affinity; a reconnection elsewhere starts a new session |

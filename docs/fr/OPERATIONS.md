@@ -70,6 +70,15 @@ PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv
 - `--no-uv` conserve l’environnement que vous avez figé. Sinon, `uv` peut résoudre les dépendances PEP 723 au démarrage. Sous POSIX, envoyez un seul `SIGTERM` au processus `palier run` que vous avez lancé : `uv` le transmet au lanceur imbriqué. Viser tout le groupe peut forcer l’arrêt. Testez ensemble votre superviseur et votre lanceur.
 - `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions. Dès réception de la demande d’arrêt, les workers ignorent les rechargements en attente, mais ne peuvent pas annuler un rechargement déjà commencé.
 - Donnez à chaque instance un `TMPDIR` privé et existant (`TMP` ou `TEMP` sous Windows). Les envois et les résultats paginés y sont écrits. Si le dossier manque, le serveur s’arrête au démarrage sur une panique Rust qui cite `upload_dir`.
+- Palier ne balaie jamais `TMPDIR` et ne devine aucun PID mort au démarrage, afin de ne jamais supprimer le dossier d’une instance active (y compris entre conteneurs sur un volume partagé). Pour retirer les temporaires d’une instance même après un `SIGKILL` de `palier-server`, attribuez-lui une racine éphémère dédiée avec `tools/operations/instance_tmp.py` (ou un gestionnaire de service tel que systemd `PrivateTmp=yes` / stockage éphémère de conteneur) :
+
+```sh
+cd /srv/palier/app
+PALIER_WATCH=0 python3 tools/operations/instance_tmp.py --parent /srv/palier/tmp -- \
+  /srv/palier/current/bin/palier run --no-uv --port 8600 app.py
+```
+
+  `instance_tmp.py` crée un dossier `0700` dédié sous `--parent`, refuse un parent absent ou lien symbolique, transmet `SIGTERM`/`SIGINT` et ne supprime que le dossier qu’il a créé (vérifié par périphérique et inœud) après la fin de son enfant. Limites : si `instance_tmp.py` lui-même reçoit `SIGKILL` ou en cas de coupure matérielle, son nettoyage ne s’exécute pas ; si `palier run` seul reçoit `SIGKILL`, `palier-server` reste dans sa session (utilisez `SIGTERM` ou un superviseur à cgroup tel que systemd `KillMode=control-group`).
 - Utilisez un compte système dédié, propriétaire du strict nécessaire. L’isolation des processus ne change pas ce compte.
 - `palier run --help` liste les options de processus. `--isolate-sessions`, `--run-timeout` et `--cancel-grace-ms` sont expliquées dans [Application](THREAT_MODEL.md#application).
 
@@ -347,7 +356,7 @@ La base ne porte pas de numéro de schéma : gardez la sauvegarde prise avant ch
 |---|---|---|
 | Un worker meurt | Il est relancé. Les contrôles compatibles et les états simples reviennent ; les commandes, formulaires, envois et sélections de table ne sont pas rejoués | Vérifier `worker_exits` et la sortie d’erreur |
 | Le serveur ou l’hôte redémarre | Toutes les sessions sont perdues ; les navigateurs en reçoivent de nouvelles | Rapprocher les écritures qui étaient en cours |
-| Le serveur est tué (`SIGKILL`, mémoire épuisée) | Un dossier `palier-uploads-*` reste dans `TMPDIR` et le démarrage suivant ne le supprime pas | Quand aucune instance n’utilise ce `TMPDIR`, supprimer le dossier |
+| Le serveur est tué (`SIGKILL`, mémoire épuisée) | Un dossier `palier-uploads-*` reste dans `TMPDIR` et le démarrage suivant ne le supprime pas | Lancez chaque instance via `tools/operations/instance_tmp.py --parent ...` (ou systemd `PrivateTmp=yes`) afin de ne supprimer que sa racine possédée à la sortie ; sinon ne supprimez le dossier que quand aucune instance n’utilise ce `TMPDIR` |
 | `palier run` est tué seul (`kill -9`, mémoire épuisée) | Son serveur a son propre groupe de processus et continue de répondre ; le démarrage suivant échoue avec `Address already in use` | Trouver `palier-server` avec `ps`, lui envoyer `SIGTERM`, puis démarrer. Un superviseur qui tue par groupe de processus ne l’atteint pas |
 | Le résultat d’une écriture est inconnu | Une réponse perdue ne prouve pas l’échec | Vérifier dans le système de référence avant de répéter. Voir [Interactions](THREAT_MODEL.md#interactions) |
 | Plusieurs instances derrière une même adresse | Elles ne partagent pas les sessions | Utiliser l’affinité de session ; une reconnexion ailleurs ouvre une nouvelle session |

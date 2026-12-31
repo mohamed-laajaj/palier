@@ -607,7 +607,10 @@ def main() -> None:
     path = Path(sys.argv[1]).resolve()
     # Keep both frame streams private before loading any application code.
     # Redirect fd 0 itself so input() gets EOF and subprocesses do too.
-    with os.fdopen(os.dup(0), "rb") as source, os.fdopen(os.dup(1), "wb") as target:
+    # Daemon session threads can still own the writer when control ends. Closing
+    # it here would wait for them, or flush to a peer that is already gone.
+    target = os.fdopen(os.dup(1), "wb")
+    with os.fdopen(os.dup(0), "rb") as source:
         # Duplicates of standard handles can be inheritable on Windows.
         os.set_inheritable(source.fileno(), False)
         os.set_inheritable(target.fileno(), False)

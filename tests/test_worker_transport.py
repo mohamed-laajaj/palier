@@ -1,7 +1,13 @@
 """Application code and its subprocesses must never read worker frames."""
 
+import os
+import subprocess
+import sys
+import time
+
 import pytest
-from test_isolation import _worker
+from palier.worker import Pipe, read_frame
+from test_isolation import ROOT, _worker
 from test_server_boundaries import SERVER, _app, _text, _wait_workers
 from websockets.sync.client import connect
 
@@ -66,3 +72,72 @@ def test_timeout_worker_keeps_both_websocket_views(tmp_path, monkeypatch):
             assert _text(sibling) == "sibling"
             assert _text(reader) == "EOF"
         _wait_workers(url, 1, exits=0)
+
+
+LINGER = """
+    from pathlib import Path
+    import time
+    import palier as p
+
+    kind = p.state("", url="kind")
+
+    @p.query
+    def slow():
+        Path("reading").touch()
+        time.sleep(1.5)
+        return 1
+
+    @p.view
+    def page():
+        if kind() == "query":
+            p.text(str(slow()))
+        else:
+            Path("computing").touch()
+            time.sleep(0.9)  # cannot be cancelled: still running after control EOF
+            p.text("late")
+"""
+
+
+def test_control_eof_with_a_running_session_leaves_clean_logs(tmp_path, capfd):
+    with _worker(tmp_path, LINGER, isolate=False) as client:
+        client.send("open", "a", query={"kind": ["query"]})
+        client.send("open", "b", query={"kind": ["compute"]})
+        for sid in ("a", "b"):
+            client.until(lambda op: op["op"] == "run" and op["busy"], sid)
+        deadline = time.monotonic() + 5
+        while not all((tmp_path / marker).exists() for marker in ("reading", "computing")):
+            assert time.monotonic() < deadline, "session did not start"
+            time.sleep(0.01)
+    logs = capfd.readouterr().err
+    assert "Traceback" not in logs, logs
+
+
+def test_control_eof_does_not_wait_for_a_peer_that_stopped_reading(tmp_path):
+    app = tmp_path / "main.py"
+    app.write_text(
+        "import palier as p\nfor i in range(3000): p.text(str(i) * 200)\n",
+        encoding="utf-8",
+    )
+    env = dict(
+        os.environ,
+        PYTHONPATH=str(ROOT / "python"),
+        PALIER_ISOLATE_SESSIONS="0",
+        PALIER_WORKER_HELLO="0",
+    )
+    with subprocess.Popen(
+        [sys.executable, "-B", "-m", "palier.worker", str(app)],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        Pipe(process.stdin).send({"type": "open", "sid": "a"})
+        try:
+            # Stop draining only once output is actually flowing, not on the busy frame.
+            while (frame := read_frame(process.stdout)) is not None and frame[0]["op"] != "set":
+                pass
+            assert frame is not None
+            process.stdin.close()
+            assert process.wait(timeout=5) == 0
+        finally:
+            process.kill()

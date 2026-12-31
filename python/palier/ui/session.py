@@ -22,7 +22,7 @@ Changes = dict[State[Any], Any] | Callable[[], None]
 
 
 class _Navigation(dict[State[Any], Any]):
-    """The browser has changed address even if the final values match the last commit."""
+    """A filter edited after Back owns the address, even if it restores the last commit."""
 
 
 @contextmanager
@@ -323,10 +323,16 @@ class ReactiveSession:
         for state, value in changes.items():
             for encode in self.screen.active_bindings(state):
                 encode(value)
+        if "__palier_popstate__" not in values:
+            return changes
         # A filter edited just after Back may have been coalesced with it.
-        if "__palier_popstate__" in values:
-            return _Navigation({**navigation, **changes})
-        return changes
+        # Back alone must not be answered: a link may omit a field mounted since, and
+        # publishing it again would push a new entry and trap the Back button.
+        merged = {**navigation, **changes}
+        linked = {control.state for control, _ in self.screen.urls.fields.values()}
+        if linked & changes.keys():
+            return _Navigation(merged)
+        return merged
 
     def update(self, changes: Changes) -> None:
         if self.screen is None:

@@ -802,9 +802,12 @@ if (scenario === "popstate_cancels_inflight_slider_tick") {
   await import(appUrl);
   const ws = sockets.at(-1);
   hello(ws, "1".repeat(32), false, CTX_A);
-  snap(ws, "g1", 1, [{ ...sliderEl(10, "Level"), id: "k:sld", props: { ...sliderEl(10, "Level").props, url_bound: true } }]);
+  const linked = value => ({ ...sliderEl(value), id: "k:sld", props: { ...sliderEl(value).props, url_bound: true } });
+  snap(ws, "g1", 1, [linked(10)]);
   ws.recv({ op: "query", params: { sld: ["10"] } });
   const sldIn = findInput("k:sld");
+  sldIn.matches = s => s === ":active";
+  sldIn.focus();
   sldIn.value = "40"; sldIn.dispatch("input"); // in flight
   sldIn.value = "75"; sldIn.dispatch("input"); // delayed 50ms tick
   assert.equal(ws.sent.length, 1);
@@ -814,6 +817,7 @@ if (scenario === "popstate_cancels_inflight_slider_tick") {
   flushTimers(100);
   // Publishing the earlier tick must not overwrite Back (or truncate Forward).
   ws.recv({ op: "run", run: { busy: true, native: stamp("g1", 1) } });
+  ws.recv({ op: "set", ...linked(40) });
   ws.recv({ op: "query", params: { sld: ["40"] } });
   const native = { ...stamp("g1", 2), base: 1, event: ws.sent[0].__palier_event__.id };
   ws.recv({ op: "run", run: { busy: false, native } });
@@ -821,6 +825,12 @@ if (scenario === "popstate_cancels_inflight_slider_tick") {
   assert.equal(ws.sent.length, 2);
   assert.equal(ws.sent[1]["k:sld"], undefined);
   assert.deepEqual(ws.sent[1].__palier_popstate__, { sld: ["5"] });
+  // The pointer is still held, but the last input predates Back.
+  ws.recv({ op: "run", run: { busy: true, native: stamp("g1", 2) } });
+  ws.recv({ op: "set", ...linked(5) });
+  ws.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 3), base: 2, event: ws.sent[1].__palier_event__.id } } });
+  assert.equal(Number(sldIn.value), 5);
+  assert.equal(ws.sent.length, 2);
 }
 
 if (scenario === "navigation_during_handshake") {
@@ -1161,3 +1171,21 @@ def test_popstate_overridden_by_initial_value_reemits_query(mount):
         # Browser moved to Est, but a later edit may restore the committed value.
         app.update(app.prepare({"__palier_popstate__": {"region": ["Est"]}, **edit}))
         assert [f["params"] for f in frames if f.get("op") == "query"] == [{"region": [expected]}]
+
+
+def test_back_to_a_link_older_than_a_field_keeps_the_history(mount):
+    app, frames = mount("""
+        import palier as p
+        region = p.select("Region", ["Nord", "Sud"], url="region", key="region")
+        more = p.toggle("More", key="more")
+        @p.view
+        def panel():
+            if more():
+                p.select("City", ["A", "B"], url="city", key="city")
+    """)
+    app.update(app.prepare({"k:more": True}))
+    assert [f["params"] for f in frames if f.get("op") == "query"][-1] == {"region": ["Nord"], "city": ["A"]}
+    frames.clear()
+    # The previous entry has no city. Answering it would push the entry Back has just left.
+    app.update(app.prepare({"__palier_popstate__": {"region": ["Nord"]}}))
+    assert not [f for f in frames if f.get("op") == "query"]

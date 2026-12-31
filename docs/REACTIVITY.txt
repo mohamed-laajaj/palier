@@ -159,6 +159,132 @@ A chart using cadence="day" breaks at missing dates. All-null grouped chart
 values stay null; sampling must preserve gaps and extrema rather than joining
 unrelated dates. See CHARTS.md for the gallery and Plotly figures.
 
+Named sources and row access
+----------------------------
+p.data accepts a file path relative to the app folder, a name declared in
+palier.toml or a source built in code. palier.toml sits beside the app.
+[sources] maps a name to a local CSV or Parquet file. A file has no row rule:
+everyone who can open the app can read all of it. [warehouses.name] declares a
+DuckDB, PostgreSQL or BigQuery table with driver and table. A name cannot be
+in both.
+
+    [sources]
+    targets = "targets.csv"
+
+    [warehouses.sales]
+    driver = "duckdb"
+    database = "demo.duckdb"
+    table = "sales"
+    user_column = "owner"
+    role_column = "team"
+    max_rows = 5000
+    scope = "user"
+    ttl = "5m"
+    swr = "30s"
+
+    [warehouses.orders]
+    driver = "postgres"
+    dsn_env = "APP_POSTGRES_DSN"
+    table = "public.orders"
+    role_column = "team"
+
+    [warehouses.invoices]
+    driver = "bigquery"
+    table = "my-project.finance.invoices"
+    project = "my-project"
+    location = "EU"
+    maximum_bytes_billed = 1000000000
+
+A DuckDB database path is relative to the app folder and is opened read-only.
+PostgreSQL reads the DSN from the environment variable named by dsn_env; a dsn
+key is refused. BigQuery uses the SDK default credentials and applies
+maximum_bytes_billed to each job, not to a whole interaction. Connections open
+only when used.
+
+user_column keeps the rows whose value equals the user ID. role_column keeps
+the rows whose value is one of the user's roles. With both, a row must match
+both. Matching is exact, including case. An anonymous visitor sees no row, and
+neither does a user whose ID or roles match nothing. The rule applies to every
+query Palier builds from the source: option lists, measures, charts, tables and
+downloads. where, selections and URL parameters are added to it and can only
+narrow the result; they are not permissions. A source with a rule is never
+shared publicly: scope="global" becomes "user". orders has a role rule only.
+invoices has none, so every visitor reads what its connection can read.
+
+To try sales, install palier[duckdb] and run this once beside palier.toml:
+
+    from pathlib import Path
+
+    import duckdb
+
+    Path("targets.csv").write_text("region,target\nNorth,120\nSouth,60\n")
+    with duckdb.connect("demo.duckdb") as db:
+        db.execute(
+            "CREATE OR REPLACE TABLE sales AS SELECT * FROM (VALUES "
+            "(1, 'alice', 'north', 'North', 100), (2, 'alice', 'south', 'South', 40), "
+            "(3, 'bob', 'north', 'North', 7), (4, 'alice', 'north', 'South', 25)"
+            ") AS t(id, owner, team, region, amount)"
+        )
+
+Then save this as app.py:
+
+    import palier as p
+
+    sales = p.data("sales")
+    region = p.select("Region", sales.distinct("region"), multiple=True, key="region")
+    local = sales.where(region=region)
+    chart = p.bar(local, x="region", y="amount", select="region")
+    view = local.where(region=chart.selection)
+    p.metric("Rows", view.count())
+    p.metric("Revenue", view.sum("amount"))
+    table = p.table(view.sort("id").limit(500), row_key="id")
+    p.download("Export up to 500 rows", data=table.filtered)
+    p.table(p.data("targets"))
+
+With no region selected, these identities get:
+
+    Signed in as        Regions offered   Rows   Revenue
+    alice, role north   North, South         2       125
+    alice, no role      none                 0         0
+    carol, role north   none                 0         0
+    anonymous           none                 0         0
+
+From sales, an excluded user gets an empty table, chart and menu, and a count
+and sum of zero, not an error. With the default PALIER_AUTH_MODE=none,
+"palier run app.py" identifies nobody: targets still shows its two rows. Sign
+users in with headers or jwt mode, and make owner and team hold the same IDs
+and roles that arrive there (see "Identity and proxy" in OPERATIONS.md).
+"palier export html" is anonymous too: it embeds no row of a source with a rule.
+
+In code, p.sql.duckdb, p.sql.postgres and p.sql.bigquery build a source without
+reading palier.toml: no rule, limit or cache setting of [warehouses.sales]
+applies to it. A relative database path then starts from the current directory,
+not the app folder. Pass what you need again:
+
+    from pathlib import Path
+
+    import palier as p
+
+    own = p.sql.duckdb(
+        "sales",
+        database=Path(__file__).with_name("demo.duckdb"),
+        policy=lambda user: {"owner": user.id},
+    )
+    p.metric("Rows", p.data(own).count())
+
+Here alice counts 3 rows, carol and an anonymous visitor 0. policy= receives
+the signed-in user and returns the allowed values per column. All columns must
+match; a list allows any of its values and an empty list allows none. It is not
+called for an anonymous visitor, who sees no row.
+
+p.sql.query takes a source built in code, not a palier.toml name. For example,
+p.sql.query(own, "SELECT * FROM sales") keeps the rule and applies it to the
+rows the statement returns: the statement must return the columns of the rule,
+or the read fails. The rule does not filter the tables the statement reads, so
+a window, subquery or aggregate computed there can include other users' values.
+Limit the rights of the database account and enforce row rules in the
+warehouse too.
+
 Workers, queries and sharing
 ----------------------------
 Sessions in one worker may reuse immutable local Parquet row buffers for the
@@ -167,8 +293,10 @@ session-local. A worker restart loses in-process caches. A file revision
 change invalidates dependent reads. Keep sensitive data behind source-side
 authorization; hiding a column in a grid is not a permission check.
 
-SQL sources include p.sql.duckdb, p.sql.postgres, p.sql.bigquery and configured
-warehouse names. Bind trusted query parameters with ?, $1 or @p1 as appropriate.
+SQL sources are p.sql.duckdb, p.sql.postgres, p.sql.bigquery and configured
+warehouse names (see "Named sources and row access"). Their cache defaults are
+scope="session", ttl=0 and swr=0; p.data("sales", scope="user", ttl="5m",
+swr="30s") overrides them. Bind trusted query parameters with ?, $1 or @p1.
 Never assemble SQL from untrusted input. Filtering and aggregation can run
 at the source. max_rows bounds a result, not warehouse cost. Ordinary SQL
 projections default to 100,000 rows. Use remote="auto" to choose Arrow or

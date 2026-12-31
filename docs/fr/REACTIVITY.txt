@@ -448,67 +448,155 @@ du fichier, sa taille et ses horodatages avant de réutiliser les lignes.
 Un changement détecté en cours de lecture invalide cette lecture. Un
 rechargement du programme repart avec un registre vide.
 
-Requêtes SQL : filtrer et agréger avant le transfert
----------------------------------------------------
-Installer uniquement les pilotes voulus : palier[duckdb], palier[postgres]
-ou palier[bigquery]. Exemple de sources nommées dans palier.toml :
+Sources nommées et droits sur les lignes
+----------------------------------------
+p.data accepte un chemin de fichier relatif au dossier de l’application, un
+nom déclaré dans palier.toml ou une source construite en code. palier.toml se
+place à côté de l’application. [sources] associe un nom à un CSV ou un Parquet
+local. Un fichier n’a pas de règle de lignes : toute personne qui peut ouvrir
+l’application peut le lire en entier. [warehouses.nom] déclare une table
+DuckDB, PostgreSQL ou BigQuery avec driver et table. Un même nom ne peut pas
+figurer des deux côtés.
 
+    [sources]
+    targets = "targets.csv"
 
-    [warehouses.ventes]
+    [warehouses.sales]
     driver = "duckdb"
     database = "demo.duckdb"
-    table = "ventes"
+    table = "sales"
+    user_column = "owner"
+    role_column = "team"
     max_rows = 5000
     scope = "user"
     ttl = "5m"
     swr = "30s"
 
-    [warehouses.commandes]
+    [warehouses.orders]
     driver = "postgres"
     dsn_env = "APP_POSTGRES_DSN"
-    table = "public.commandes"
-    user_column = "responsable"
-    role_column = "equipe"
+    table = "public.orders"
+    role_column = "team"
 
-    [warehouses.factures]
+    [warehouses.invoices]
     driver = "bigquery"
-    table = "mon-projet.finance.factures"
-    project = "mon-projet"
+    table = "my-project.finance.invoices"
+    project = "my-project"
     location = "EU"
     maximum_bytes_billed = 1000000000
 
-Les connexions ne s’ouvrent qu’à la demande. Les fichiers DuckDB configurés
-sont relatifs au dossier du projet. PostgreSQL lit le DSN dans l’environnement.
-BigQuery utilise les identifiants par défaut du SDK. La limite de facturation
-s’applique à chaque requête, pas à l’ensemble des interactions.
+Le chemin database de DuckDB est relatif au dossier de l’application et le
+fichier est ouvert en lecture seule. PostgreSQL lit le DSN dans la variable
+d’environnement nommée par dsn_env ; une clé dsn est refusée. BigQuery utilise
+les identifiants par défaut du SDK et applique maximum_bytes_billed à chaque
+requête, pas à l’ensemble d’une interaction. Les connexions ne s’ouvrent qu’à
+la demande.
+
+user_column garde les lignes dont la valeur est égale à l’identifiant de
+l’utilisateur. role_column garde les lignes dont la valeur est l’un de ses
+rôles. Avec les deux, une ligne doit satisfaire les deux. La comparaison est
+exacte, casse comprise. Un visiteur anonyme ne voit aucune ligne, pas plus
+qu’un utilisateur dont l’identifiant ou les rôles ne correspondent à rien. La
+règle s’applique à toute requête que Palier construit à partir de la source :
+listes de choix, mesures, graphiques, tableaux et téléchargements. where, les
+sélections et les paramètres d’URL s’y ajoutent et ne peuvent que restreindre
+le résultat ; ce ne sont pas des permissions. Une source avec une règle n’est
+jamais partagée publiquement : scope="global" devient "user". orders n’a
+qu’une règle de rôle. invoices n’en a aucune : chaque visiteur y lit ce que sa
+connexion peut lire.
+
+Pour essayer sales, installer palier[duckdb] puis exécuter ceci une fois à
+côté de palier.toml :
+
+    from pathlib import Path
+
+    import duckdb
+
+    Path("targets.csv").write_text("region,target\nNorth,120\nSouth,60\n")
+    with duckdb.connect("demo.duckdb") as db:
+        db.execute(
+            "CREATE OR REPLACE TABLE sales AS SELECT * FROM (VALUES "
+            "(1, 'alice', 'north', 'North', 100), (2, 'alice', 'south', 'South', 40), "
+            "(3, 'bob', 'north', 'North', 7), (4, 'alice', 'north', 'South', 25)"
+            ") AS t(id, owner, team, region, amount)"
+        )
+
+Enregistrer ensuite ceci dans app.py :
 
     import palier as p
 
-    ventes = p.data("ventes")
-    regions = p.bar(ventes, x="region", y="montant", select="region")
-    vue = ventes.where(region=regions.selection)
-    stats = vue.aggregate(total=p.sum("montant"), lignes=p.count())
-    p.metric("Total", stats["total"], format="EUR")
-    p.metric("Lignes", stats["lignes"])
-    details = p.table(vue.sort("id").limit(500), row_key="id")
-    p.download("Exporter ces 500 lignes au plus", data=details.filtered)
+    sales = p.data("sales")
+    region = p.select("Région", sales.distinct("region"), multiple=True, key="region")
+    local = sales.where(region=region)
+    chart = p.bar(local, x="region", y="amount", select="region")
+    view = local.where(region=chart.selection)
+    p.metric("Lignes", view.count())
+    p.metric("CA", view.sum("amount"))
+    table = p.table(view.sort("id").limit(500), row_key="id")
+    p.download("Exporter 500 lignes au plus", data=table.filtered)
+    p.table(p.data("targets"))
 
-Autre écriture : p.data(p.sql.duckdb("ventes", database="demo.duckdb")).
+Sans région sélectionnée, voici ce qu’obtient chaque identité :
+
+    Identité            Régions proposées   Lignes    CA
+    alice, rôle north   North, South             2   125
+    alice, sans rôle    aucune                   0     0
+    carol, rôle north   aucune                   0     0
+    anonyme             aucune                   0     0
+
+De sales, une personne exclue obtient un tableau, un graphique et une liste
+vides, un décompte et une somme à zéro, sans message d’erreur. Avec la valeur
+par défaut PALIER_AUTH_MODE=none, « palier run app.py » n’identifie personne :
+targets affiche quand même ses deux lignes. Identifier les
+utilisateurs en mode headers ou jwt, et mettre dans owner et team les mêmes
+identifiants et rôles que ceux reçus (voir « Identité et proxy » dans
+OPERATIONS.md). « palier export html » est anonyme aussi : il n’embarque
+aucune ligne d’une source soumise à une règle.
+
+En code, p.sql.duckdb, p.sql.postgres et p.sql.bigquery construisent une
+source sans lire palier.toml : aucune règle, limite ou option de cache de
+[warehouses.sales] ne s’y applique. Un chemin database relatif part alors du
+répertoire courant et non du dossier de l’application. Redonner ce qui est
+nécessaire :
+
+    from pathlib import Path
+
+    import palier as p
+
+    own = p.sql.duckdb(
+        "sales",
+        database=Path(__file__).with_name("demo.duckdb"),
+        policy=lambda user: {"owner": user.id},
+    )
+    p.metric("Lignes", p.data(own).count())
+
+Ici alice compte 3 lignes, carol et un visiteur anonyme 0. policy= reçoit
+l’utilisateur identifié et renvoie les valeurs autorisées par colonne. Toutes
+les colonnes doivent correspondre ; une liste autorise chacune de ses valeurs
+et une liste vide n’en autorise aucune. Elle n’est pas appelée pour un
+visiteur anonyme, qui ne voit aucune ligne.
+
+p.sql.query prend une source construite en code, pas un nom de palier.toml.
+Par exemple, p.sql.query(own, "SELECT * FROM sales") conserve la règle et
+l’applique aux lignes renvoyées par la requête : celle-ci doit renvoyer les
+colonnes de la règle, sinon la lecture échoue. La règle ne filtre pas les
+tables lues par la requête : une fenêtre, une sous-requête ou un agrégat
+calculé à ce niveau peut inclure les valeurs d’autres personnes. Limiter les
+droits du compte SQL et imposer aussi les règles de lignes côté entrepôt.
+
+Requêtes SQL : filtrer et agréger avant le transfert
+---------------------------------------------------
+Installer uniquement les pilotes voulus : palier[duckdb], palier[postgres]
+ou palier[bigquery]. Les sources SQL sont p.sql.duckdb, p.sql.postgres,
+p.sql.bigquery et les noms [warehouses.nom] de palier.toml.
+
 Les options de cache sont également acceptées par les constructeurs SQL
-et p.data("ventes", scope="user", ttl="5m", swr="30s"). Par défaut :
+et p.data("sales", scope="user", ttl="5m", swr="30s"). Par défaut :
 scope="session", ttl=0, swr=0. Deux lecteurs d’une même requête en cours
 partagent son exécution dans le périmètre choisi. Sans durée, une lecture
 ultérieure ne réutilise pas la réponse. swr est l’abréviation SQL de
 stale_while_revalidate. refresh() invalide les projections de la source
 dans ce périmètre. Réserver scope="global" aux résultats publics.
-
-Les trois constructeurs acceptent policy=lambda user: {"equipe": user.roles}
-pour ajouter une restriction à la source. user_column et role_column de la
-configuration s’appliquent ensemble. Avec une politique, une identité absente
-ou une liste de rôles autorisés vide ne donne aucune ligne. Une politique
-ramène un cache global au périmètre utilisateur. Sans politique,
-les droits sont ceux de la connexion. Les applications en production doivent
-aussi configurer les droits du compte SQL et les contrôles côté entrepôt.
 
 Les paramètres sont liés par le pilote. where, select, distinct, group_by, sort et
 limit produisent des sous-requêtes SQL. Chaque vue demande sa projection :

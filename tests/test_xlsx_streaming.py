@@ -111,13 +111,15 @@ def test_xlsx_preflights_only_referenced_dictionary_values_and_invalid_dates(tmp
             assert b"B152" in body and reason in body
             # The invalid entry is still in the dictionary but not in this projection.
             query = urllib.parse.urlencode({"format": "xlsx", "filter": "0:<100"})
-            with urllib.request.urlopen(f"{endpoint}?{query}", timeout=10) as response:
-                with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
-                    sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
-                    rows = sheet.find(SHEET_NS + "sheetData")
-                    assert len(rows) == 101
-                    expected = "ok" if reason == b"32767" else "1970-01-01"
-                    assert ["".join(cell.itertext()) for cell in rows[-1]] == ["99", expected]
+            with (
+                urllib.request.urlopen(f"{endpoint}?{query}", timeout=10) as response,
+                zipfile.ZipFile(io.BytesIO(response.read())) as archive,
+            ):
+                sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+                rows = sheet.find(SHEET_NS + "sheetData")
+                assert len(rows) == 101
+                expected = "ok" if reason == b"32767" else "1970-01-01"
+                assert ["".join(cell.itertext()) for cell in rows[-1]] == ["99", expected]
 
 
 def test_remote_xlsx_rejects_an_invalid_date_even_after_the_first_batch(tmp_path):
@@ -141,9 +143,11 @@ def test_remote_xlsx_rejects_an_invalid_date_even_after_the_first_batch(tmp_path
             with pytest.raises(urllib.error.HTTPError) as error:
                 urllib.request.urlopen(endpoint, timeout=10)
             assert error.value.code == 400 and b"XLSX" in error.value.read()
-            with urllib.request.urlopen(endpoint + "&filter=0%3A%3D0", timeout=10) as response:
-                with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
-                    sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
-                    rows = sheet.find(SHEET_NS + "sheetData")
-                    assert len(rows) == 2
-                    assert ["".join(c.itertext()) for c in rows[1]] == ["0", "1969-07-20"]
+            with (
+                urllib.request.urlopen(endpoint + "&filter=0%3A%3D0", timeout=10) as response,
+                zipfile.ZipFile(io.BytesIO(response.read())) as archive,
+            ):
+                sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+                rows = sheet.find(SHEET_NS + "sheetData")
+                assert len(rows) == 2
+                assert ["".join(c.itertext()) for c in rows[1]] == ["0", "1969-07-20"]

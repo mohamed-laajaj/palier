@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import ipaddress
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -58,6 +61,32 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
             proc.terminate()
     except OSError:
         pass  # deliberate: process already exited
+
+
+def _port_in_use(host: str, port: int) -> bool:
+    if port <= 0:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.bind((host, port))
+    except OSError as err:
+        return err.errno == errno.EADDRINUSE
+    return False
+
+
+def _report_busy_port(rc: int, host: str, port: int) -> int:
+    if rc != 0 and _port_in_use(host, port):
+        print(
+            f"palier run: port {port} on {host} is already in use (AddrInUse). "
+            "Stop the process using this port or pass --port <other>.",
+            file=sys.stderr,
+        )
+    return rc
 
 
 def _run_managed(command: list[str], env: dict[str, str]) -> int:
@@ -216,7 +245,7 @@ def run(args: argparse.Namespace) -> int:
                             uv_env["PALIER_SERVER"] = _find_server()
                         cmd = build_uv_command(args.script, meta, args, uv_bin=uv_bin,
                                                package_root=package_root, launcher=launcher)
-                        return _run_managed(cmd, env=uv_env)
+                        return _report_busy_port(_run_managed(cmd, env=uv_env), args.host, args.port)
                 except (OSError, ValueError) as err:
                     print(f"palier run: could not launch uv: {err}", file=sys.stderr)
                     return EXIT_USAGE
@@ -229,7 +258,7 @@ def run(args: argparse.Namespace) -> int:
 
     command = [_find_server(), args.host, str(args.port), sys.executable, str(args.script)]
     try:
-        return _run_managed(command, env=env)
+        return _report_busy_port(_run_managed(command, env=env), args.host, args.port)
     except KeyboardInterrupt:
         return EXIT_OK
 
@@ -349,8 +378,16 @@ def init(args: argparse.Namespace) -> int:
 
     path = args.directory / "app.py"
     args.directory.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as app:
-        app.write(EXAMPLES[args.template].rstrip() + "\n")
+    try:
+        with path.open("x", encoding="utf-8") as app:
+            app.write(EXAMPLES[args.template].rstrip() + "\n")
+    except FileExistsError:
+        print(
+            f"palier init: {path} already exists; refusing to overwrite existing code. "
+            f"Choose a new directory or run: palier run {path}",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     for extra, module, install_cmd in TEMPLATE_EXTRAS.get(args.template, ()):
         if importlib.util.find_spec(module) is None:
             print(

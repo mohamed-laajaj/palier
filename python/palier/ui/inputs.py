@@ -91,20 +91,23 @@ def _numeric(
         if not isinstance(bind, State):
             raise TypeError("bind requires a writable state.")
         initial = bind.peek()
+    control = f"{'slider' if kind == 'slider' else 'number'}({label!r})"
     dtype = float if any(type(n) is float for n in (initial, low, high, step)) else int
     if low is not None:
-        low = _number(low, dtype)
+        low = _number(low, dtype, name=f"{control} min")
     if high is not None:
-        high = _number(high, dtype)
+        high = _number(high, dtype, name=f"{control} max")
+    if low is not None and high is not None and low > high:
+        raise ValueError(f"{control}: min ({low}) must be <= max ({high}).")
     if step is None:
         step = 1 if dtype is int else 0.01
-    step = _number(step, dtype)
+    step = _number(step, dtype, name=f"{control} step")
     if step <= 0:
-        raise ValueError("step must be positive.")
+        raise ValueError(f"{control}: step must be positive (got {step}).")
 
     def decode(value: Any) -> Number:
-        number: Number = _number(value, dtype)
-        _between(number, low, high)
+        number: Number = _number(value, dtype, name=control)
+        _between(number, low, high, name=control)
         # An HTML range input rounds off-grid values silently. A number field
         # permits manual entries off the +/- step grid.
         if kind == "slider" and low is not None:
@@ -115,7 +118,9 @@ def _numeric(
                 ticks = distance / step
                 aligned = isfinite(ticks) and isclose(ticks, round(ticks), rel_tol=0, abs_tol=1e-8)
             if not aligned:
-                raise ValueError("Value is not on the slider step grid.")
+                raise ValueError(
+                    f"{control}: value {number} is not on the slider step grid (min={low}, step={step})."
+                )
         return number
 
     return _control(
@@ -269,6 +274,7 @@ class _Choices:
         empty: Literal["all", "none"],
         *,
         french: bool = False,
+        name: str = "",
     ) -> None:
         # Keep literal "None", "All"/"Tous" and "NULL" selectable alongside
         # None, p.ALL and p.NULL. Internal prefix markers never reach the browser.
@@ -281,7 +287,8 @@ class _Choices:
                 return "~"
             return "+" + str(item)
 
-        self.items, encoded = _options(options, tag)
+        self.name = name
+        self.items, encoded = _options(options, tag, name=name)
         if multiple and "*" in encoded:
             raise ValueError("p.ALL is not an option of a multiple select; use an empty selection with empty='all' instead.")
         self.labels = [raw[1:] for raw in encoded]
@@ -310,7 +317,12 @@ class _Choices:
 
     def _decode(self, raw: Any) -> Any:
         if not isinstance(raw, str) or raw not in self.values:
-            raise ValueError("Unknown selection.")
+            prefix = f"{self.name}: " if self.name else ""
+            shown = ", ".join(repr(lbl) for lbl in self.labels[:8])
+            if len(self.labels) > 8:
+                shown += f", ... ({len(self.labels)} total)"
+            expected = f" Expected one of: {shown}." if shown else ""
+            raise ValueError(f"{prefix}Unknown selection {raw!r}.{expected}")
         return self.values[raw]
 
     def _encode(self, chosen: Any) -> str:
@@ -324,7 +336,8 @@ class _Choices:
             raw = str(chosen)
         candidate = self._decode(raw)
         if candidate is not chosen and (type(candidate) is not type(chosen) or candidate != chosen):
-            raise ValueError("Invalid default selection.")
+            prefix = f"{self.name}: " if self.name else ""
+            raise ValueError(f"{prefix}Invalid default selection {chosen!r}; pass one of the declared options.")
         return raw
 
     def decode(self, raw: Any) -> Any:
@@ -381,7 +394,9 @@ def _live_select(
     requested = bind if bind is not None else State(initial)
     if multiple:
         requested._guard(lambda v: _reset_choice(v, empty))
-    domain = Derived(lambda: _Choices(options(), multiple, empty, french=screen.french))
+    domain = Derived(
+        lambda: _Choices(options(), multiple, empty, french=screen.french, name=f"select({props['label']!r})")
+    )
     domain.kind = "options"
     default = unset
 
@@ -670,7 +685,7 @@ def select(
             disabled=disabled,
             url=url,
         )
-    menu = _Choices(options, multiple, empty, french=current().french)
+    menu = _Choices(options, multiple, empty, french=current().french, name=f"select({label!r})")
     if not menu.items and not multiple:
         raise ValueError("select requires at least one option.")
     return _control(
@@ -723,9 +738,20 @@ def date(label: str, value: Date | tuple[Date, Date] | None = None, *, min: Date
     if ranged and type(initial) is Date:
         initial = (initial, initial)
 
+    if min is not None and max is not None and min > max:
+        raise ValueError(f"date({label!r}): min ({min.isoformat()}) must be <= max ({max.isoformat()}).")
+
     def check(v: Any) -> Date:
-        if type(v) is not Date or (min and v < min) or (max and v > max):
-            raise ValueError("Date outside its domain.")
+        if type(v) is not Date:
+            raise ValueError(f"date({label!r}): Date outside its domain (expected datetime.date, got {type(v).__name__}).")
+        if (min and v < min) or (max and v > max):
+            if min and max:
+                bounds = f"[{min.isoformat()}, {max.isoformat()}]"
+            elif min:
+                bounds = f">= {min.isoformat()}"
+            else:
+                bounds = f"<= {max.isoformat()}"
+            raise ValueError(f"date({label!r}): Date outside its domain: {v.isoformat()} (expected {bounds}).")
         return v
 
     def encode(v: Any) -> Any:

@@ -61,6 +61,16 @@ class _Sidebar:
     def __exit__(self, *exc: object) -> None:
         current().parents.pop()
 
+    def __call__(self, *args: object, **kwargs: object) -> None:
+        raise TypeError("p.sidebar is a context manager, not a function. Use 'with p.sidebar:'.")
+
+
+def _format_choices(names: Sequence[str], limit: int = 8) -> str:
+    shown = ", ".join(repr(name) for name in names[:limit])
+    if len(names) > limit:
+        shown += f", ... ({len(names)} total)"
+    return shown
+
 
 sidebar = _Sidebar()
 
@@ -224,7 +234,9 @@ def navigation(
     if not isinstance(pages, Mapping) or not pages:
         raise TypeError("navigation expects a mapping of page names to synchronous functions.")
     if default is not None and default not in pages:
-        raise ValueError(f"Unknown default page: {default!r}.")
+        raise ValueError(
+            f"Unknown default page: {default!r}. Expected one of: {_format_choices(list(pages))}."
+        )
     if type(keep_alive) is not bool:
         raise TypeError("keep_alive must be a boolean.")
     # URL fragments, recovery records and exports always identify pages by key.
@@ -244,7 +256,12 @@ def page_link(page: str, *, label: str | Signal[str] | None = None, span: int | 
         raise ValueError("A chat block cannot navigate the dashboard.")
     screen = current()
     if page not in screen.pages:
-        raise ValueError(f"Unknown page: {page!r}. Declare it in p.navigation first.")
+        available = (
+            f" Available pages: {_format_choices(screen.pages)}."
+            if screen.pages
+            else " Declare it in p.navigation first."
+        )
+        raise ValueError(f"Unknown page: {page!r}.{available}")
     if label is None:
         label = screen.page_labels.get(page, page)
     screen.element("page_link", {"target": page, "label": label}, span=span)
@@ -269,12 +286,23 @@ def _panels(
     ):
         raise ValueError("Expected distinct, non-empty tab labels.")
 
+    kind_name = "page" if pages else "tab"
+
     def index(value: Any) -> int:
         if type(value) is not int or not 0 <= value < len(names):
-            raise ValueError("Invalid tab index.")
+            raise ValueError(
+                f"Invalid {kind_name} index: {value!r} (expected an integer from 0 to {len(names) - 1})."
+            )
         return value
 
-    start = names.index(default) if isinstance(default, str) else index(default)
+    if isinstance(default, str):
+        if default not in names:
+            raise ValueError(
+                f"Unknown default {kind_name}: {default!r}. Expected one of: {_format_choices(names)}."
+            )
+        start = names.index(default)
+    else:
+        start = index(default)
     screen = current()
     props: dict[str, Any] = {"labels": names, "default_index": start}
     if pages:

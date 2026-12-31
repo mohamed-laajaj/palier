@@ -36,6 +36,14 @@ from test_server_boundaries import SERVER
             ("ValueError:", "number('Price')", "not a number", "Decimal", "Python int or float"),
         ),
         (
+            'p.scatter(p.data([{"x": 1, "y": 2}]), x="x", y="y", size=0)',
+            ("PalierError:", "p.scatter() size", "positive finite number"),
+        ),
+        (
+            'p.scatter(p.data([{"x": 1, "y": 2, "tag": "ABC"}]), x="x", y="y", size="tag")',
+            ("PalierError:", "p.scatter()", 'size column "tag"', "numeric"),
+        ),
+        (
             'p.select("Mix", [1, "1"])',
             ("PalierError:", "select('Mix')", "'1'", "int", "str"),
         ),
@@ -135,3 +143,5 @@ def test_cli_run_busy_port_reports_port_and_remedy(tmp_path):
     assert proc.returncode == 1
     assert f"port {busy_port} on 127.0.0.1 is already in use" in proc.stderr
     assert "--port" in proc.stderr
+    assert proc.stderr.count("AddrInUse") == 1
+    assert "Error: Os {" not in proc.stderr

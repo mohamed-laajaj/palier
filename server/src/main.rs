@@ -451,7 +451,18 @@ async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     };
     let address: IpAddr = host.parse()?;
     let startup = load_server_config(address.is_loopback())?;
-    let listener = TcpListener::bind((address, port.parse()?)).await?;
+    let port: u16 = port.parse()?;
+    let listener = match TcpListener::bind((address, port)).await {
+        Ok(listener) => listener,
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            return Err(format!(
+                "port {port} on {address} is already in use (AddrInUse). \
+                 Stop the process using this port or pass --port <other> to palier run."
+            )
+            .into());
+        }
+        Err(err) => return Err(err.into()),
+    };
     let worker_count = startup.worker_count;
     let worker_checkpoint = startup.worker_checkpoint;
     let shutdown_grace = startup.server.shutdown_grace;

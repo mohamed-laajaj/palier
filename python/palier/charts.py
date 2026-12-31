@@ -246,19 +246,19 @@ def chart_props(
     if mark == "scatter" and size is not None:
         if isinstance(size, (int, float)) and not isinstance(size, bool):
             if not math.isfinite(size) or size <= 0:
-                raise PalierError("scatter_chart() size must be a positive finite number or a numeric column name.")
+                raise PalierError("p.scatter() size must be a positive finite number or a numeric column name.")
             point_size = float(size)
         elif isinstance(size, str):
             size_col = size
         else:
-            raise PalierError("scatter_chart() size must be a positive finite number or a numeric column name.")
+            raise PalierError("p.scatter() size must be a positive finite number or a numeric column name.")
     if y is None:
         y = [n for n in table.column_names if n not in (x, color_col, size_col) and _numeric(table, n)]
     names = [y] if isinstance(y, str) else [str(n) for n in y]
     fields = [*names, *(name for name in (x, color_col, size_col, point_key) if name is not None)]
     _check(table, fields)
     if size_col is not None and not _numeric(table, size_col):
-        raise PalierError(f'scatter_chart() size column "{size_col}" must be numeric.')
+        raise PalierError(f'p.scatter() size column "{size_col}" must be numeric.')
     if table.num_rows == 0:
         empty_props: dict[str, Any] = {
             "mark": mark,

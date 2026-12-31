@@ -42,7 +42,7 @@ class Owner:
         self.disposed = False
         self._mounting = True
         self._suspended = False
-        self._pause_count = parent._pause_count if parent is not None else 0
+        self._pause_count: int = parent._pause_count if parent is not None else 0
         self._children: dict[int, Owner] = {}
         self._bindings = ExitStack()
         self._cleanup = ExitStack()

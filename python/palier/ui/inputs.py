@@ -270,7 +270,8 @@ class _Choices:
             self.labels[encoded.index("~")] = self.null_predicate_label
             taken.add(self.null_predicate_label)
         self.values = dict(zip(self.labels, self.items, strict=True))
-        self.multiple, self.empty = multiple, empty
+        self.multiple: bool = multiple
+        self.empty: Literal["all", "none"] = empty
 
     def _decode(self, raw: Any) -> Any:
         if not isinstance(raw, str) or raw not in self.values:
@@ -431,6 +432,16 @@ def _live_select(
     )
     saved = screen.recovery.identity(kind, props["label"], key)
     restoring = saved in screen.recovery.pending
+    def snapshot() -> tuple[_Choices, Any] | None:
+        if domain.status == selected.status == "ready":
+            if domain.owner.suspended and (domain._dirty or selected._dirty):
+                menu, chosen = domain._result(), selected._result()
+            else:
+                menu, chosen = domain.peek(), selected.peek()
+            if menu.items:
+                return menu, chosen
+        return None
+
     if url is not None or restoring:
         # A URL names a label, not a Python value. Resolve it once against the
         # *new* domain (which may itself be waiting for SQL or another filter).
@@ -453,13 +464,9 @@ def _live_select(
             return normalize(menu, wanted) if bind is not None else wanted
 
         def encode_url(request: list[Any] | None) -> Any:
-            if domain.status == selected.status == "ready":
-                if domain.owner.suspended and (domain._dirty or selected._dirty):
-                    menu, chosen = domain._value, selected._value
-                else:
-                    menu, chosen = domain.peek(), selected.peek()
-                if menu.items:
-                    return menu.encode(chosen)
+            if (ready := snapshot()) is not None:
+                menu, chosen = ready
+                return menu.encode(chosen)
             return request[0] if request else [] if multiple else None
 
         transfer = Control(incoming, lambda raw: [raw], encode_url, disabled, False)
@@ -469,13 +476,9 @@ def _live_select(
         screen.runtime.constrain(requested, Derived(lambda: (domain(), incoming())), from_url)
     else:
         def checkpoint(_: Any) -> Any:
-            if selected.status == "ready" and domain.status == "ready":
-                if domain.owner.suspended and (domain._dirty or selected._dirty):
-                    menu, chosen = domain._value, selected._value
-                else:
-                    menu, chosen = domain.peek(), selected.peek()
-                if menu.items:
-                    return menu.encode(chosen)
+            if (ready := snapshot()) is not None:
+                menu, chosen = ready
+                return menu.encode(chosen)
             return None
 
         screen.recovery.field(saved, kind, Control(requested, control.decode, checkpoint, disabled, False))

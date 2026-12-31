@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -159,6 +160,13 @@ def check(wheel: Path, folder: Path, *, browser: bool = False) -> dict:
         return subprocess.check_output([palier, *args], cwd=folder, env=runtime_env, encoding="utf-8", timeout=45)
 
     install(str(wheel))
+    with zipfile.ZipFile(wheel) as archive:
+        assert "palier/py.typed" in archive.namelist(), "Wheel is missing PEP 561 palier/py.typed marker."
+    subprocess.run(
+        [str(python), "-I", "-c",
+         "from pathlib import Path; import palier; assert Path(palier.__file__).with_name('py.typed').is_file()"],
+        cwd=folder, env=runtime_env, check=True, timeout=15,
+    )
     assert "import palier as p" in run("docs", "--llm")
     guide = json.loads(run("docs", "--json"))
     assert run("--version").strip() == "Palier " + guide["version"]
@@ -193,7 +201,7 @@ def check(wheel: Path, folder: Path, *, browser: bool = False) -> dict:
                                      cwd=folder, env=runtime_env, encoding="utf-8").strip()
     assert Path(binary).resolve().is_relative_to(prefix.resolve())
     report = {"version": guide["version"], "build": provenance(Path(binary), wheel), "browser": browser,
-              "minimal_install": True, "chat_restart": True, "numpy_reload": True, "studio": True,
+              "minimal_install": True, "py_typed": True, "chat_restart": True, "numpy_reload": True, "studio": True,
               "strict_html_charts": info["charts"]}
     if browser:
         report.update(line_segments=3, plotly_heights=[620, 280], plots_overlap=False, css_child_selector=True)

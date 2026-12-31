@@ -12,7 +12,8 @@ Palier exige Python 3.11 ou plus récent. Le serveur précompilé cible macOS su
 
 ## Mettre à niveau un environnement existant
 
-- Base et scripts autonomes : utilisez au moins PyArrow 26.0.1 pour exclure les versions visées par [GHSA-9v8h-qqgm-4m35](https://github.com/advisories/GHSA-9v8h-qqgm-4m35). Retirez les contraintes incompatibles des fichiers de verrouillage et commentaires PEP 723. Palier demande à uv de résoudre ensemble le script et le minimum. Avec `--no-uv` ou sans uv, vous gérez vous-même l’environnement.
+- Base et scripts autonomes : utilisez au moins PyArrow 26.0.1 pour exclure les versions visées par [GHSA-9v8h-qqgm-4m35](https://github.com/advisories/GHSA-9v8h-qqgm-4m35). Retirez les contraintes incompatibles des fichiers de verrouillage et commentaires PEP 723. Palier demande à uv de résoudre ensemble le script et le minimum. Avec `--no-uv`, sans uv ou avec une dérogation explicite comme `tool.uv.override-dependencies`, vérifiez vous-même la version installée. Une dérogation peut contourner le minimum.
+- Si NumPy est déjà installé, passez à la version 2.0 ou ultérieure. L’import de PyArrow 26.0.1 échoue avec NumPy 1.x même si l’installateur ne signale aucun conflit. L’installation de base n’exige pas NumPy.
 - BigQuery : utilisez au moins google-cloud-bigquery 3.35. Avec 3.34.0, le client pouvait renvoyer la première page au lieu de celle demandée. L’option de stockage exige toujours au moins 3.47. Les tests de SDK utilisent des réponses locales, pas un projet cloud.
 - Développement : associez NumPy 2 ou plus récent à pandas 2.2.2 ou plus récent pour la compatibilité binaire. Utilisez au moins pytest 9.0.3 (voir [GHSA-6w46-j5rx-g56g](https://github.com/advisories/GHSA-6w46-j5rx-g56g)). Ces paquets ne sont pas requis par la base.
 

@@ -108,10 +108,14 @@ def check_contract(root: Path = ROOT) -> dict[str, str | int]:
             )
 
     bqs_pins = _load_profile(profiles_dir / "bigquery-storage-floor.txt")
-    if bqstorage_floor is None or _norm_version(bqs_pins.get("google-cloud-bigquery[bqstorage]", "0")) != _norm_version(bqstorage_floor):
+    if bqstorage_floor is None:
+        raise ContractError("Missing bigquery-storage floor.")
+    expected = {name: declared_floors[name] for name in ("pyarrow", "polars", "pytest", "websockets")}
+    expected["google-cloud-bigquery[bqstorage]"] = bqstorage_floor
+    if set(bqs_pins) != set(expected) or any(
+        _norm_version(bqs_pins[name]) != _norm_version(version) for name, version in expected.items()
+    ):
         raise ContractError("bigquery-storage-floor.txt does not match pyproject.toml bigquery-storage floor.")
-    if _norm_version(bqs_pins.get("pyarrow", "0")) != _norm_version(base_ver):
-        raise ContractError("bigquery-storage-floor.txt pyarrow pin diverges from base floor.")
 
     return {
         "pyarrow_floor": deps[0],

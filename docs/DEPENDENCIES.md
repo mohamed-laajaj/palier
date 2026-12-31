@@ -12,7 +12,8 @@ Palier requires Python 3.11 or later. The prebuilt server targets macOS on Apple
 
 ## Upgrading an existing environment
 
-- Base and inline scripts: use PyArrow 26.0.1 or later to exclude the affected range of [GHSA-9v8h-qqgm-4m35](https://github.com/advisories/GHSA-9v8h-qqgm-4m35). Remove incompatible pins in lockfiles and PEP 723 comments. Palier asks uv to resolve the script and the minimum together. With `--no-uv` or without uv, you manage the environment yourself.
+- Base and inline scripts: use PyArrow 26.0.1 or later to exclude the affected range of [GHSA-9v8h-qqgm-4m35](https://github.com/advisories/GHSA-9v8h-qqgm-4m35). Remove incompatible pins in lockfiles and PEP 723 comments. Palier asks uv to resolve the script and the minimum together. With `--no-uv`, without uv, or with an explicit override such as `tool.uv.override-dependencies`, check the installed version yourself. An override can bypass the minimum.
+- If NumPy is already installed, upgrade it to 2.0 or later. PyArrow 26.0.1 fails to import with NumPy 1.x even when the installer reports no conflict. A base installation does not need NumPy.
 - BigQuery: use google-cloud-bigquery 3.35 or later. With 3.34.0 the first page could be returned instead of the requested offset. The storage extra still requires 3.47 or later. SDK tests use local responses, not a cloud project.
 - Development: use NumPy 2 or later and pandas 2.2.2 or later together for binary compatibility, and pytest 9.0.3 or later (see [GHSA-6w46-j5rx-g56g](https://github.com/advisories/GHSA-6w46-j5rx-g56g)). These packages are not base requirements.
 

@@ -44,6 +44,7 @@ def test_dependency_contract_passes_and_rejects_drift_or_caps(tmp_path):
         ("defensive_upper_cap", "pyproject.toml", '"polars>=1"', '"polars>=1,<3"'),
         ("floor_drift", "tools/native/profiles/floor.txt", "google-cloud-bigquery==3.35.0", "google-cloud-bigquery==3.0.0"),
         ("bqstorage_drift", "tools/native/profiles/bigquery-storage-floor.txt", "==3.47.0", "==3.35.0"),
+        ("bqstorage_pytest", "tools/native/profiles/bigquery-storage-floor.txt", "pytest==9.0.3", "pytest==8.0.0"),
     ]:
         work = _copy_contract_files(tmp_path / case)
         file_path = work / target

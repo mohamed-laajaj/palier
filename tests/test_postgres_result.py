@@ -512,7 +512,7 @@ def test_postgres_empty_reads_expire_after_root_loss_while_admitted_reader_finis
     short_dsn = dsn + "&idle_in_transaction_session_timeout=800"
     app, ops = mount(f"""
         import palier as p
-        s = p.sql.postgres(dsn={short_dsn!r}, result_ttl=30, target_batch_bytes=512)
+        s = p.sql.postgres(dsn={dsn!r}, result_ttl=30, target_batch_bytes=512)
         p.table(p.sql.query(s, "SELECT id, amount FROM l4_empty_guard WHERE id < 0"), remote=True, row_key="id", key="empty")
         p.table(p.sql.query(s, "SELECT id, amount FROM l4_empty_guard").sort("id"), remote=True, row_key="id", key="live")
     """)
@@ -554,10 +554,10 @@ def test_postgres_empty_reads_expire_after_root_loss_while_admitted_reader_finis
                 "INSERT INTO l4_empty_guard VALUES (999, 9990)"
             )
 
-            # Wait for the DBA idle_in_transaction_session_timeout to close both roots before result_ttl.
-            async with asyncio.timeout(4):
-                while not (empty_res.root.is_closed() and live_res.root.is_closed()):
-                    await asyncio.sleep(0.02)
+            # Close just the roots. A connection-wide idle timeout here would
+            # also kill the admitted reader while it waits for its next credit.
+            await empty_res.root.close()
+            await live_res.root.close()
             assert not empty_res.expired and not live_res.expired
 
             # Empty table: page, CSV export and XLSX export all fail closed as expired.

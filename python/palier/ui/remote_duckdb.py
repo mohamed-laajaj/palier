@@ -32,6 +32,29 @@ from .screen import Props
 from .spool import Snapshot, Spool
 
 
+def _check_excel_temporal(column: Any) -> None:
+    """Compare raw extrema: Python dates cannot even decode the infinite sentinels."""
+    import pyarrow.compute as pc
+
+    kind = column.type
+    bounds = pc.min_max(column)
+    if not bounds["min"].is_valid:
+        return
+    lo, hi = bounds["min"].value, bounds["max"].value
+    if not pa.types.is_date32(kind):
+        unit = "ms" if pa.types.is_date64(kind) else kind.unit
+        day = 86_400 * {"s": 1, "ms": 1000, "us": 10**6, "ns": 10**9}[unit]
+        if pa.types.is_time(kind):
+            if lo < 0 or hi >= day:
+                raise _ExcelLimit
+            return
+        lo, hi = lo // day, hi // day
+    # Arrow Rust's chrono formatter accepts years -262143..262142.
+    # Bounds are Unix epoch days, inclusive below, exclusive above.
+    if lo < -96_465_292 or hi >= 95_026_237:
+        raise _ExcelLimit
+
+
 class File:
     """A stream holds its own lease. Eviction never retargets an in-progress export."""
 
@@ -56,7 +79,7 @@ class File:
 
         if self.rows >= 1_048_576 or len(self.schema) - 1 > 16_384:
             raise _ExcelLimit
-        text = []
+        checked = []
         for field in self.schema:
             if field.name == POSITION:
                 continue
@@ -69,8 +92,11 @@ class File:
                 pa.types.is_string(kind)
                 or pa.types.is_large_string(kind)
                 or str(kind) == "string_view"
+                or pa.types.is_date(kind)
+                or pa.types.is_timestamp(kind)
+                or pa.types.is_time(kind)
             ):
-                text.append(field.name)
+                checked.append(field.name)
             elif not (
                 pa.types.is_boolean(kind)
                 or pa.types.is_integer(kind)
@@ -80,14 +106,19 @@ class File:
                 or pa.types.is_null(kind)
             ):
                 raise _ExcelLimit
-        if not text:
+        if not checked:
             return
         with pq.ParquetFile(self.path) as file:
-            for batch in file.iter_batches(batch_size=TILE, columns=text):
+            for batch in file.iter_batches(batch_size=TILE, columns=checked):
                 if stopped.is_set():
                     raise ValueError("Cancelled")
                 for column in batch.columns:
-                    check_excel_text(column)
+                    if pa.types.is_dictionary(column.type):
+                        column = column.dictionary_decode()
+                    if pa.types.is_temporal(column.type):
+                        _check_excel_temporal(column)
+                    else:
+                        check_excel_text(column)
 
     def read(self, offset: int, limit: int) -> Any:
         end = min(offset + limit, self.rows)

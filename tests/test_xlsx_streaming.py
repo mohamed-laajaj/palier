@@ -118,3 +118,32 @@ def test_xlsx_preflights_only_referenced_dictionary_values_and_invalid_dates(tmp
                     assert len(rows) == 101
                     expected = "ok" if reason == b"32767" else "1970-01-01"
                     assert ["".join(cell.itertext()) for cell in rows[-1]] == ["99", expected]
+
+
+def test_remote_xlsx_rejects_an_invalid_date_even_after_the_first_batch(tmp_path):
+    pytest.importorskip("duckdb")
+    from test_server_protocol import _settled
+
+    source = """
+        import palier as p
+        db = p.sql.duckdb(database=":memory:")
+        for key, n, budget in [("whole", 2, 8192), ("credit", 2, 1), ("tile", 2049, 8192)]:
+            data = p.sql.query(db, f"SELECT i AS id, CASE WHEN i = {n-1} THEN 'infinity'::DATE "
+                                  f"ELSE DATE '1969-07-20' END AS d FROM range({n}) t(i) ORDER BY i")
+            p.table(data, remote=True, target_batch_bytes=budget, key=key)
+    """
+    with _app(tmp_path, source, PALIER_WATCH="0") as url, connect(url.replace("http:", "ws:") + "/ws") as ws:
+        sid = json.loads(ws.recv(timeout=5))["sid"]
+        tables = _settled(ws)
+        for key in ("credit", "tile", "whole"):
+            ref = tables["k:" + key]["props"]["ref"]
+            endpoint = f"{url}/table/{sid}/{ref}/export?format=xlsx"
+            with pytest.raises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(endpoint, timeout=10)
+            assert error.value.code == 400 and b"XLSX" in error.value.read()
+            with urllib.request.urlopen(endpoint + "&filter=0%3A%3D0", timeout=10) as response:
+                with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+                    sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+                    rows = sheet.find(SHEET_NS + "sheetData")
+                    assert len(rows) == 2
+                    assert ["".join(c.itertext()) for c in rows[1]] == ["0", "1969-07-20"]

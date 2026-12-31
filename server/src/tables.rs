@@ -589,6 +589,9 @@ impl TableExport {
                     return Err(mismatch());
                 }
                 writer.start += previous.rows;
+                // A later IPC batch has the same schema, not necessarily
+                // representable values. Never finish a silently corrupt ZIP.
+                XlsxWriter::validate_columns(&view, writer.start)?;
                 writer
             } else {
                 XlsxWriter::new(&view)?
@@ -1234,7 +1237,7 @@ impl std::fmt::Write for CellWidth {
 }
 
 impl XlsxWriter {
-    fn new(view: &TableExport) -> Result<Self, ArrowError> {
+    fn validate_columns(view: &TableExport, start: usize) -> Result<Vec<(String, usize)>, ArrowError> {
         let ncols = view.batch.num_columns();
         if view.rows >= XLSX_MAX_ROWS || ncols > XLSX_MAX_COLS {
             return Err(ArrowError::InvalidArgumentError(format!(
@@ -1293,10 +1296,10 @@ impl XlsxWriter {
                         // Never present Arrow's display error as an exported value.
                         if write!(measured, "{}", fmt.value(row)).is_err() {
                             if measured.0 > XLSX_MAX_TEXT {
-                                return Err(invalid(pos + 2));
+                                return Err(invalid(start + pos + 2));
                             }
                             return Err(ArrowError::InvalidArgumentError(format!(
-                                "XLSX cannot represent cell {letter}{} (unrepresentable value)", pos + 2
+                                "XLSX cannot represent cell {letter}{} (unrepresentable value)", start + pos + 2
                             )));
                         }
                         ""
@@ -1310,7 +1313,7 @@ impl XlsxWriter {
                 // A short UTF-8 string is guaranteed to fit; avoid scanning it
                 // outside the width sample.
                 if pos < sample || text.len() > XLSX_MAX_TEXT {
-                    measured.write_str(text).map_err(|_| invalid(pos + 2))?;
+                    measured.write_str(text).map_err(|_| invalid(start + pos + 2))?;
                 }
                 if pos < sample {
                     width.0 = width.0.max(measured.0);
@@ -1318,6 +1321,12 @@ impl XlsxWriter {
             }
             columns.push((letter, width.0.clamp(8, 50) + 3));
         }
+        Ok(columns)
+    }
+
+    fn new(view: &TableExport) -> Result<Self, ArrowError> {
+        let columns = Self::validate_columns(view, 0)?;
+        let ncols = columns.len();
         Ok(Self {
             archive: WorksheetZip::new(),
             start: 0,
@@ -1693,6 +1702,22 @@ mod tests {
             writer.finish().unwrap();
         }
         Table::from_ipc(bytes).unwrap()
+    }
+
+    #[test]
+    fn remote_xlsx_rejects_an_invalid_date_after_the_first_batch() {
+        let part = |day: i32| {
+            let dates = arrow_array::Date32Array::from(vec![day]);
+            to_table(RecordBatch::try_from_iter([("day", Arc::new(dates) as ArrayRef)]).unwrap())
+        };
+        let mut first = TableExport::remote_part(part(0), None, true, 2, false).unwrap();
+        while !first.finished() {
+            first.next_chunk().unwrap();
+        }
+        let error = TableExport::remote_part(part(i32::MAX), Some(first), true, 2, true)
+            .err()
+            .expect("an invalid second row must not become an empty cell");
+        assert!(error.to_string().contains("A3"), "{error}");
     }
 
     fn sample() -> Table {

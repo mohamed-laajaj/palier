@@ -18,7 +18,7 @@ from struct import pack
 from time import perf_counter_ns
 from typing import Any, Generic, TypeVar, cast
 
-from ..diagnostics import Failure, Refusal, follow, trace
+from ..diagnostics import Failure, Refusal, follow, freeze_failure
 from .owner import Owner, ReactiveError, current_owner, evaluating
 
 T = TypeVar("T")
@@ -165,8 +165,7 @@ class Signal(Generic[T]):
         if error is None:
             self._error = None
         else:
-            self._error = (error, trace(error), error.__cause__)
-            BaseException.with_traceback(error, None)
+            self._error = (error, freeze_failure(error), error.__cause__)
         self.version += 1
         return True
 

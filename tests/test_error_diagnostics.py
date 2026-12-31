@@ -540,6 +540,44 @@ def test_reused_exception_keeps_the_cause_of_the_committed_signal():
         runtime.close()
 
 
+def test_frozen_cause_keeps_diagnostics_but_not_the_providers_locals(monkeypatch):
+    import gc
+    import weakref
+
+    import palier as p
+    from palier.reactive import Runtime
+
+    class Payload:
+        pass
+
+    def provider():
+        payload = Payload()
+        refs.append(weakref.ref(payload))
+        raise LookupError("unavailable")
+
+    monkeypatch.setenv("PALIER_INSPECT", "1")
+    runtime, refs = Runtime(), []
+    try:
+        with runtime.mount():
+            @p.derived
+            def quote():
+                try:
+                    provider()
+                except LookupError as exc:
+                    raise ValueError("failed") from exc
+
+            with pytest.raises(ValueError) as failed:
+                quote.peek()
+            cause = failed.value.__cause__
+            assert isinstance(cause, LookupError) and cause.args == ("unavailable",)
+            assert "in provider" in trace(failed.value).detail
+            gc.collect()
+            assert refs[0]() is None
+            assert cause.__traceback__ is None
+    finally:
+        runtime.close()
+
+
 def test_sync_queries_capture_their_failure_before_thread_handoff(visit, journal):
     _, frames = visit("""
 issue = ValueError("private")

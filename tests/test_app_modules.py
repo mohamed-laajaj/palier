@@ -100,13 +100,12 @@ def test_script_classes_key_a_cached_query_in_their_own_session(mount, twin, see
 
 
 def _wait_collected(refs, timeout: float = 2.0):
-    """Wait briefly for async worker threads to unwind after close(), without masking real leaks."""
+    """Wait briefly for async worker threads to unwind after close(), without retaining strong refs."""
     deadline = time.monotonic() + timeout
     while True:
         gc.collect()
-        alive = [ref() for ref in refs]
-        if all(item is None for item in alive) or time.monotonic() >= deadline:
-            return alive
+        if all(ref() is None for ref in refs) or time.monotonic() >= deadline:
+            return [ref() for ref in refs]
         time.sleep(0.01)
 
 

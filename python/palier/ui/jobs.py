@@ -101,6 +101,7 @@ class _SyncReads:
         loop = asyncio.get_running_loop()
         # Gate the declaration, not the shared adapter that calls or iterates it.
         key = getattr(handler, "__code__", type(handler))
+        del handler
         gate = self.gates.setdefault(key, asyncio.Semaphore(self.per_function))
         await gate.acquire()
         try:
@@ -118,12 +119,16 @@ class _SyncReads:
 
         try:
             future = self.executor.submit(invoke)
+            del invoke
+            # Chain to asyncio before releasing the worker lease so _Loop.close()
+            # cannot tear down the loop's wakeup socket while _call_set_state runs.
+            wrapped = asyncio.wrap_future(future)
         except BaseException:
             release(None)
             raise
 
         future.add_done_callback(release)
-        return await asyncio.wrap_future(future)
+        return await wrapped
 
 
 class _Loop:
@@ -156,6 +161,9 @@ class _Loop:
             self.loop.close()
 
     def start(self, flight: _Flight, compute: Compute) -> None:
+        pending: list[Compute] = [compute]
+        del compute
+
         async def execute() -> None:
             # Several lanes can be offered an unstarted coroutine. Only the
             # first to actually run may invoke it, even for a command.
@@ -165,9 +173,10 @@ class _Loop:
                     self._stop_if_idle()
                     return
                 flight.task = asyncio.current_task()
+            run = pending.pop()
             try:
                 flight.ctx.cancel_token.raise_if_cancelled()
-                value = await compute(flight.ctx, flight.publish)
+                value = await run(flight.ctx, flight.publish)
                 result = Result(value)
             except asyncio.CancelledError as exc:
                 asked = flight.ctx.cancel_token.cancelled
@@ -176,6 +185,9 @@ class _Loop:
                 raise
             except BaseException as exc:  # noqa: BLE001 - even a failing user task must release its flight
                 result = Result(error=contain(exc), uncertain=isinstance(original(exc), (TimeoutError, ConnectionError)))
+            finally:
+                # Drop closure references to session-local app modules before waking the session thread.
+                del run
             try:
                 flight.finish(result)
             finally:
@@ -244,10 +256,13 @@ class WorkerLoop:
         driver = self._loop
         if driver is None or driver.loop is not asyncio.get_running_loop():
             raise asyncio.CancelledError
+        pending: list[Any] = [func, values]
 
         def read() -> Any:
+            fn, kwargs = pending
+            pending.clear()
             try:
-                return func(**values)
+                return fn(**kwargs)
             except (asyncio.CancelledError, GeneratorExit):
                 raise
             except BaseException as exc:
@@ -257,8 +272,12 @@ class WorkerLoop:
                 if error is exc:
                     raise
                 raise error from exc
+            finally:
+                fn = kwargs = None
 
-        return await driver.sync.call(self, func, read, ctx)
+        handler: Any = func
+        del func, values
+        return await driver.sync.call(self, handler, read, ctx)
 
     async def sync_chat(self, handler: Callable[..., Any], produce: Callable[[], None], ctx: Context) -> None:
         driver = self._loop

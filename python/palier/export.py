@@ -13,6 +13,7 @@ import re
 import secrets
 import stat
 import sys
+import time
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 from typing import Any
@@ -1984,7 +1985,18 @@ def _write_text_atomic(
             handle.flush()
         if os.name == "posix" and existing_stat is not None:
             os.chmod(tmp_path, stat.S_IMODE(existing_stat.st_mode) & 0o777)
-        os.replace(tmp_path, target)
+        if os.name == "nt":
+            # Concurrent writers on Windows can hit a brief sharing violation during ReplaceFile/MoveFileEx.
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        else:
+            os.replace(tmp_path, target)
     except BaseException:
         if fd >= 0:
             try:

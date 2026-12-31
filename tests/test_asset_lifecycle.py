@@ -63,7 +63,7 @@ def _send_event(ws, values: dict[str, Any]) -> None:
 
 def test_component_and_plotly_keep_asset_ref_across_wait_and_error_without_retransfer(tmp_path, mount):
     pytest.importorskip("plotly")
-    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
     app, ops = mount("""
         import asyncio
         import palier as p
@@ -130,7 +130,7 @@ def test_component_and_plotly_keep_asset_ref_across_wait_and_error_without_retra
 
 def test_aborted_branch_or_invalid_declaration_never_emits_orphan_asset(tmp_path, mount, error_detail):
     pytest.importorskip("plotly")
-    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
     app, ops = mount("""
         import palier as p
 
@@ -152,7 +152,7 @@ def test_aborted_branch_or_invalid_declaration_never_emits_orphan_asset(tmp_path
 
 def test_normal_navigation_unmounts_and_remounts_assets_cleanly(tmp_path, mount):
     pytest.importorskip("plotly")
-    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
     app, ops = mount("""
         import palier as p
 
@@ -191,7 +191,7 @@ def test_http_assets_survive_refresh_error_and_cold_resume_until_last_owner_unmo
     for pinned in (False, True):
         app_dir = tmp_path / f"async_{pinned}"
         app_dir.mkdir()
-        (app_dir / "module.js").write_text(MODULE_JS, encoding="utf-8")
+        (app_dir / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
         sibling = (
             '        p.component("module.js", props={"label": "Static"}, key="spare")\n'
             '        p.plotly({"data": []}, key="spare_plot")\n'
@@ -232,7 +232,7 @@ def test_http_assets_survive_refresh_error_and_cold_resume_until_last_owner_unmo
     # 2. Recoverable error + multiple holders -> remove sibling -> still 200 -> recover -> remove last -> 404.
     multi_dir = tmp_path / "multi"
     multi_dir.mkdir()
-    (multi_dir / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (multi_dir / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
     multi_script = """
         import palier as p
 
@@ -284,7 +284,7 @@ def test_http_assets_survive_refresh_error_and_cold_resume_until_last_owner_unmo
     # 3. Initial spinner unmounted before first success releases both assets (no leak).
     early_dir = tmp_path / "early"
     early_dir.mkdir()
-    (early_dir / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (early_dir / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
     early_script = """
         import asyncio
         import palier as p
@@ -319,7 +319,7 @@ def test_http_assets_survive_refresh_error_and_cold_resume_until_last_owner_unmo
 @requires_server
 @pytest.mark.parametrize("kind", ["spinner", "error"])
 def test_new_owner_of_same_key_does_not_inherit_the_replaced_asset(tmp_path, kind):
-    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
     source = f"""
         import asyncio
         import palier as p

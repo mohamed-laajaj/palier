@@ -44,8 +44,8 @@ def _asset_ops(ops: list[dict]) -> list[dict]:
 
 def test_retained_pages_and_distinct_modules_deduplicate_intra_session(tmp_path, mount):
     pytest.importorskip("plotly")
-    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
-    (tmp_path / "other.js").write_text(OTHER_JS, encoding="utf-8")
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
+    (tmp_path / "other.js").write_text(OTHER_JS, encoding="utf-8", newline="\n")
     comp_ref = hashlib.sha256(MODULE_JS.encode("utf-8")).hexdigest()
     other_ref = hashlib.sha256(OTHER_JS.encode("utf-8")).hexdigest()
 
@@ -91,7 +91,7 @@ def test_retained_pages_and_distinct_modules_deduplicate_intra_session(tmp_path,
 
 def test_direct_replacement_reuses_while_last_unmount_and_reload_resupply(tmp_path, mount):
     pytest.importorskip("plotly")
-    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
 
     app, ops = mount("""
         import palier as p
@@ -136,7 +136,7 @@ def test_direct_replacement_reuses_while_last_unmount_and_reload_resupply(tmp_pa
 
 def test_second_owner_reuses_asset_while_first_owner_waits_or_errors(tmp_path, mount):
     pytest.importorskip("plotly")
-    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
 
     app, ops = mount("""
         import asyncio
@@ -209,7 +209,7 @@ def test_server_reuses_worker_bytes_handles_error_cold_resume_last_ref_and_new_s
     for keep_alive in (True, False):
         nav_dir = tmp_path / f"nav_{keep_alive}"
         nav_dir.mkdir()
-        (nav_dir / "module.js").write_text(MODULE_JS, encoding="utf-8")
+        (nav_dir / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
         nav_script = f"""
         import palier as p
 
@@ -243,7 +243,7 @@ def test_server_reuses_worker_bytes_handles_error_cold_resume_last_ref_and_new_s
     #    remount re-supply, and independent second session.
     live_dir = tmp_path / "live"
     live_dir.mkdir()
-    (live_dir / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    (live_dir / "module.js").write_text(MODULE_JS, encoding="utf-8", newline="\n")
     live_script = """
         import palier as p
 

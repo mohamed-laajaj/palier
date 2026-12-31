@@ -26,6 +26,8 @@ def _clean_env(tmp_path: Path, extra: dict[str, str | None] | None = None) -> di
     env = {k: v for k, v in os.environ.items() if not k.startswith("PALIER_")}
     env.update(
         TMPDIR=str(tmp_path),
+        TEMP=str(tmp_path),
+        TMP=str(tmp_path),
         PYTHONPATH=str(ROOT / "python"),
         PALIER_SERVER=str(SERVER),
         PALIER_WATCH="0",
@@ -63,7 +65,16 @@ def _wait_ready_or_exit(proc: subprocess.Popen[str], url: str, timeout: float = 
 
 def _stop(proc: subprocess.Popen[str]) -> tuple[int | None, str, str]:
     if proc.poll() is None:
-        proc.terminate()
+        if os.name == "nt":
+            # On Windows, proc.terminate() kills only `python -m palier run`,
+            # leaving the child `palier-server.exe` holding stdout/stderr pipes open.
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            proc.terminate()
         try:
             proc.wait(timeout=6)
         except subprocess.TimeoutExpired:

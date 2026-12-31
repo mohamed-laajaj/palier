@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 from test_server_boundaries import SERVER
 
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX permissions, symlinks, and SIGKILL")
+
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools/operations/instance_tmp.py"
 requires_server = pytest.mark.skipif(not SERVER.is_file(), reason="build palier-server first")

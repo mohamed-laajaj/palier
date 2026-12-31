@@ -426,7 +426,11 @@ def test_real_chmod_and_zero_inode_preserve_idle_silence_and_detect_edit(
         def do_chmod() -> None:
             assert reads == []
             for path in (entry, helper):
-                path.chmod((path.stat().st_mode & 0o777) ^ 0o100)
+                if os.name == "posix":
+                    path.chmod((path.stat().st_mode & 0o777) ^ 0o100)
+                else:
+                    st = path.stat()
+                    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
 
         def do_edit() -> None:
             seen_after_chmod.extend(reads)

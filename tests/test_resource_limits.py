@@ -127,7 +127,15 @@ def test_spool_budget_shared_worker_vs_isolated_sessions_and_child_cleanup(tmp_p
     cal_dir, cal_app = subdir("cal"), subdir("cal_app")
     (cal_app / "value.txt").write_text("1", encoding="utf-8")
     with (
-        _app(cal_app, script, TMPDIR=str(cal_dir), PALIER_ISOLATE_SESSIONS="0", PALIER_WATCH="0") as url,
+        _app(
+            cal_app,
+            script,
+            TMPDIR=str(cal_dir),
+            TEMP=str(cal_dir),
+            TMP=str(cal_dir),
+            PALIER_ISOLATE_SESSIONS="0",
+            PALIER_WATCH="0",
+        ) as url,
         connect(url.replace("http:", "ws:") + "/ws") as ws,
     ):
         _, kind, _ = _settle_table(ws)
@@ -146,6 +154,8 @@ def test_spool_budget_shared_worker_vs_isolated_sessions_and_child_cleanup(tmp_p
         script,
         workers=1,
         TMPDIR=str(shared_dir),
+        TEMP=str(shared_dir),
+        TMP=str(shared_dir),
         PALIER_ISOLATE_SESSIONS="0",
         PALIER_RESULT_MAX_BYTES=str(budget),
         PALIER_SESSION_TTL_S="1",
@@ -172,6 +182,8 @@ def test_spool_budget_shared_worker_vs_isolated_sessions_and_child_cleanup(tmp_p
         script,
         workers=1,
         TMPDIR=str(iso_dir),
+        TEMP=str(iso_dir),
+        TMP=str(iso_dir),
         PALIER_ISOLATE_SESSIONS="1",
         PALIER_RESULT_MAX_BYTES=str(budget),
         PALIER_SESSION_TTL_S="1",

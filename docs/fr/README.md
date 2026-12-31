@@ -1,6 +1,6 @@
 # Palier
 
-[English](../../README.md) · [Historique](CHANGELOG.md) · [Migration](MIGRATION.md)
+[English](../../README.md) · [Historique](CHANGELOG.md) · [Migration](MIGRATION.md) · [Conteneur et notices](DEPLOYMENT.md)
 
 Créez une application de données en Python. Palier monte un graphe réactif par session. Quand une valeur change, seuls les résultats qui en dépendent sont actualisés. Le serveur Rust fournit les vues, les tableaux et les téléchargements.
 
@@ -30,12 +30,14 @@ python -m pip install palier
 Les paquets binaires pour macOS (Apple silicon), Windows (x86-64) et Linux (manylinux x86-64) incluent le serveur Rust. Pour compiler depuis les sources, installez Rust puis lancez :
 
 ```sh
-git clone --branch v1.0.1 --depth 1 https://github.com/mohamed-laajaj/palier.git
+git clone --branch v1.1.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
 cd palier
 python -m pip install ".[data,duckdb,plotly]"
 ```
 
 Arrow est fourni avec le paquet de base. Ajoutez `data` pour Polars, `duckdb` pour le SQL local, `postgres` ou `bigquery` pour l’entrepôt correspondant, `bigquery-storage` pour Storage Read et `plotly` pour les figures Plotly. `remote` reste un alias des dépendances DuckDB.
+
+Consultez les [dépendances des modèles et de Plotly](EXAMPLES.md) pour lancer `palier init --template sales`, créer des figures ou utiliser Plotly Express.
 
 ## Langue et présentation
 
@@ -53,7 +55,7 @@ La page est prioritaire. Utilisez `p.locale()` pour vos libellés. Les valeurs d
 
 - Lisez les signaux dans `@p.derived` pour un calcul ou `@p.view` pour la structure. Utilisez `p.query` et `p.stream` pour lire, `p.command` pour écrire. [Guide du moteur](REACTIVITY.txt).
 - `p.navigation` et `p.tabs(..., lazy=True)` démontent les panneaux quittés, sauf avec `keep_alive=True`. Dans ce cas, les panneaux visités sont conservés et suspendus.
-- `p.table(..., row_key="id")` donne une sélection stable. `p.download(..., data=table.filtered)` reprend la recherche et le tri du tableau. [Grandes tables SQL](REMOTE_TABLES.md).
+- `p.table(..., row_key="id")` donne une sélection stable. `p.download(..., data=table.filtered)` reprend la recherche et le tri du tableau. [Grandes tables SQL](REMOTE_TABLES.md). [Types de cellules XLSX](REPORTS.md).
 - `p.chat` délègue les réponses à votre fonction. Les démos utilisent des calculs et des flux simulés, sans fournisseur requis. [Guide du chat](CHAT.md).
 
 ```sh
@@ -84,3 +86,5 @@ Dans le dépôt, lancez `palier run examples/reactive/<fichier>`. La roue n’in
 | `chat_analytics.py`, `chat_integrations.py`, `chat_sales.py` | Tableaux, flux simulés et calcul SQL | `data` ; `duckdb` pour les ventes |
 
 Pour contribuer, installez `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` puis lancez `bash scripts/devloop.sh --full`. Pour construire les distributions : `uv run --no-project tools/native/build_wheel.py`. Les tests de navigateur nécessitent Playwright, Chromium et WebKit.
+
+[Compatibilité](COMPATIBILITY.md) · [Exploitation](OPERATIONS.md) · [Dépendances](DEPENDENCIES.md) · [Erreurs applicatives](ERRORS.md) · [Configuration d’exécution](CONFIGURATION.md)

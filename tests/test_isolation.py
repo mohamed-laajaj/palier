@@ -17,15 +17,29 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_isolation_policy(monkeypatch):
+    monkeypatch.delenv("PALIER_ISOLATED_CHILD", raising=False)
     monkeypatch.delenv("PALIER_ISOLATE_SESSIONS", raising=False)
     monkeypatch.setenv("PALIER_RUN_TIMEOUT_S", "0")
     assert not _isolate_sessions()
     monkeypatch.setenv("PALIER_RUN_TIMEOUT_S", "3")
     assert _isolate_sessions()
+    # Conflicting top-level policy must fail rather than silently disabling isolation.
     monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "0")
-    assert not _isolate_sessions()
+    with pytest.raises(ValueError, match="conflicting configuration"):
+        _isolate_sessions()
+    # A nested launch may inherit a marker, but not the supervisor's role.
+    monkeypatch.setenv("PALIER_ISOLATED_CHILD", "1")
+    with pytest.raises(ValueError, match="conflicting configuration"):
+        _isolate_sessions()
+    monkeypatch.delenv("PALIER_ISOLATED_CHILD", raising=False)
     monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "1")
     assert _isolate_sessions()
+    monkeypatch.setenv("PALIER_RUN_TIMEOUT_S", "0")
+    monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "0")
+    assert not _isolate_sessions()
+    monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "enabled")
+    with pytest.raises(ValueError, match="PALIER_ISOLATE_SESSIONS"):
+        _isolate_sessions()
 
 
 class Client:
@@ -82,6 +96,7 @@ def _worker(tmp_path, source, isolate=True, grace=150, checkpoints=True):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+    assert process.returncode == 0, "worker did not exit cleanly on control EOF"
 
 
 def test_cancel_before_first_busy_frame(tmp_path):

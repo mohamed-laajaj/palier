@@ -7,10 +7,10 @@ from datetime import date as Date
 from math import isclose, isfinite
 from typing import Any, Literal, TypeVar, overload
 
-from ..dataset import Selection
+from ..dataset import ALL, NULL, Selection
 from ..reactive import Derived, Signal, State
 from ..reactive.signal import _Pending
-from ..validation import _between, _number, _options, _string
+from ..validation import _between, _number, _numeric_scalar, _options, _string
 from .screen import Control, Props, current
 
 T = TypeVar("T")
@@ -91,20 +91,24 @@ def _numeric(
         if not isinstance(bind, State):
             raise TypeError("bind requires a writable state.")
         initial = bind.peek()
+    control = f"{'slider' if kind == 'slider' else 'number'}({label!r})"
+    initial, low, high, step = map(_numeric_scalar, (initial, low, high, step))
     dtype = float if any(type(n) is float for n in (initial, low, high, step)) else int
     if low is not None:
-        low = _number(low, dtype)
+        low = _number(low, dtype, name=f"{control} min")
     if high is not None:
-        high = _number(high, dtype)
+        high = _number(high, dtype, name=f"{control} max")
+    if low is not None and high is not None and low > high:
+        raise ValueError(f"{control}: min ({low}) must be <= max ({high}).")
     if step is None:
         step = 1 if dtype is int else 0.01
-    step = _number(step, dtype)
+    step = _number(step, dtype, name=f"{control} step")
     if step <= 0:
-        raise ValueError("step must be positive.")
+        raise ValueError(f"{control}: step must be positive (got {step}).")
 
     def decode(value: Any) -> Number:
-        number: Number = _number(value, dtype)
-        _between(number, low, high)
+        number: Number = _number(value, dtype, name=control)
+        _between(number, low, high, name=control)
         # An HTML range input rounds off-grid values silently. A number field
         # permits manual entries off the +/- step grid.
         if kind == "slider" and low is not None:
@@ -115,7 +119,9 @@ def _numeric(
                 ticks = distance / step
                 aligned = isfinite(ticks) and isclose(ticks, round(ticks), rel_tol=0, abs_tol=1e-8)
             if not aligned:
-                raise ValueError("Value is not on the slider step grid.")
+                raise ValueError(
+                    f"{control}: value {number} is not on the slider step grid (min={low}, step={step})."
+                )
         return number
 
     return _control(
@@ -145,6 +151,17 @@ def slider(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[Number]:
+    """Numeric slider. Returns a state: pass it to outputs, or read n() in p.derived.
+
+    Without value it starts at min. It holds a float if value, min, max or step is a float,
+    otherwise an int. A value outside the bounds, or off the step grid counted from min, is
+    refused. With bind=, the bound state supplies the value.
+
+    Example:
+
+        n = p.slider("Quantity", 1, 100, 4)
+        p.metric("Total", p.derived(lambda: n() * 25))
+    """
     return _numeric(
         "slider", label, min, max, min if value is None else value, step, bind, key, span, disabled, url
     )
@@ -163,6 +180,12 @@ def number(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[Number]:
+    """Numeric field for a typed value. Returns a state.
+
+    Without value it starts at min, else at 0 (at max when max is negative). The int or float
+    rule is the one of p.slider. A typed value need not fall on step, the field's increment,
+    but one outside min and max is refused.
+    """
     if value is None:
         value = min if min is not None else (max if max is not None and max < 0 else 0)
     return _numeric("number_input", label, min, max, value, step, bind, key, span, disabled, url)
@@ -178,6 +201,19 @@ def toggle(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[bool]:
+    """On/off switch. Returns a boolean state.
+
+    To show or hide content, read it inside @p.view: reading it at the top level raises.
+
+    Example:
+
+        details = p.toggle("Details")
+
+        @p.view
+        def panel():
+            if details():
+                p.text("Shown while the switch is on.")
+    """
     def decode(raw: Any) -> bool:
         if type(raw) is not bool:
             raise ValueError("Expected a boolean.")
@@ -198,6 +234,11 @@ def input(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[str]:
+    """Single-line text field. Returns a string state.
+
+    Text longer than max_chars is refused. url= copies the value into the page address,
+    so never use it for private data.
+    """
     return _control(
         "text_input",
         label,
@@ -227,30 +268,77 @@ def _multiple_choice(value: Any, empty: Literal["all", "none"]) -> Selection[Any
 
 
 class _Choices:
-    def __init__(self, options: Iterable[Any], multiple: bool, empty: Literal["all", "none"]) -> None:
-        # Keep the literal "None" selectable alongside SQL NULL. The internal
-        # prefix is stripped before sending labels to the browser.
-        self.items, encoded = _options(options, lambda item: "-" if item is None else "+" + str(item))
+    def __init__(
+        self,
+        options: Iterable[Any],
+        multiple: bool,
+        empty: Literal["all", "none"],
+        *,
+        french: bool = False,
+        name: str = "",
+    ) -> None:
+        # Keep literal "None", "All"/"Tous" and "NULL" selectable alongside
+        # None, p.ALL and p.NULL. Internal prefix markers never reach the browser.
+        def tag(item: Any) -> str:
+            if item is None:
+                return "-"
+            if item is ALL:
+                return "*"
+            if item is NULL:
+                return "~"
+            return "+" + str(item)
+
+        self.name = name
+        self.items, encoded = _options(options, tag, name=name)
+        if multiple and "*" in encoded:
+            raise ValueError("p.ALL is not an option of a multiple select; use an empty selection with empty='all' instead.")
         self.labels = [raw[1:] for raw in encoded]
+        taken = {raw[1:] for raw in encoded if raw.startswith("+")}
         self.null_label = "None"
         if "-" in encoded:
-            taken = set(self.labels)
             while self.null_label in taken:
                 self.null_label = "NULL" if self.null_label == "None" else f"({self.null_label})"
             self.labels[encoded.index("-")] = self.null_label
+            taken.add(self.null_label)
+        self.all_label = "Tous" if french else "All"
+        if "*" in encoded:
+            while self.all_label in taken:
+                self.all_label = f"({self.all_label})"
+            self.labels[encoded.index("*")] = self.all_label
+            taken.add(self.all_label)
+        self.null_predicate_label = "NULL"
+        if "~" in encoded:
+            while self.null_predicate_label in taken:
+                self.null_predicate_label = f"({self.null_predicate_label})"
+            self.labels[encoded.index("~")] = self.null_predicate_label
+            taken.add(self.null_predicate_label)
         self.values = dict(zip(self.labels, self.items, strict=True))
-        self.multiple, self.empty = multiple, empty
+        self.multiple: bool = multiple
+        self.empty: Literal["all", "none"] = empty
 
     def _decode(self, raw: Any) -> Any:
         if not isinstance(raw, str) or raw not in self.values:
-            raise ValueError("Unknown selection.")
+            prefix = f"{self.name}: " if self.name else ""
+            shown = ", ".join(repr(lbl) for lbl in self.labels[:8])
+            if len(self.labels) > 8:
+                shown += f", ... ({len(self.labels)} total)"
+            expected = f" Expected one of: {shown}." if shown else ""
+            raise ValueError(f"{prefix}Unknown selection {raw!r}.{expected}")
         return self.values[raw]
 
     def _encode(self, chosen: Any) -> str:
-        raw = self.null_label if chosen is None else str(chosen)
+        if chosen is None:
+            raw = self.null_label
+        elif chosen is ALL:
+            raw = self.all_label
+        elif chosen is NULL:
+            raw = self.null_predicate_label
+        else:
+            raw = str(chosen)
         candidate = self._decode(raw)
         if candidate is not chosen and (type(candidate) is not type(chosen) or candidate != chosen):
-            raise ValueError("Invalid default selection.")
+            prefix = f"{self.name}: " if self.name else ""
+            raise ValueError(f"{prefix}Invalid default selection {chosen!r}; pass one of the declared options.")
         return raw
 
     def decode(self, raw: Any) -> Any:
@@ -307,7 +395,9 @@ def _live_select(
     requested = bind if bind is not None else State(initial)
     if multiple:
         requested._guard(lambda v: _reset_choice(v, empty))
-    domain = Derived(lambda: _Choices(options(), multiple, empty))
+    domain = Derived(
+        lambda: _Choices(options(), multiple, empty, french=screen.french, name=f"select({props['label']!r})")
+    )
     domain.kind = "options"
     default = unset
 
@@ -393,56 +483,84 @@ def _live_select(
     )
     saved = screen.recovery.identity(kind, props["label"], key)
     restoring = saved in screen.recovery.pending
+    def snapshot() -> tuple[_Choices, Any] | None:
+        if domain.status == selected.status == "ready":
+            if domain.owner.suspended and (domain._dirty or selected._dirty):
+                menu, chosen = domain._result(), selected._result()
+            else:
+                menu, chosen = domain.peek(), selected.peek()
+            if menu.items:
+                return menu, chosen
+        return None
+
     if url is not None or restoring:
         # A URL names a label, not a Python value. Resolve it once against the
         # *new* domain (which may itself be waiting for SQL or another filter).
         # Never put unvalidated labels into the user's bound state.
         incoming = State[list[Any] | None](None)
-        original = requested.peek()
-        applied: list[Any] | None = None
+        handoff = (url, saved, requested) if url is not None and bind is not None else None
+        turn = screen.runtime._turn
+        carried = turn.menu_requests.get(handoff) if turn is not None and handoff is not None else None
+        original = requested.peek() if carried is None else carried[1]
+        applied: object = None if carried is None else unset
 
-        def from_url(pair: tuple[_Choices, list[Any] | None], wanted: Any) -> Any:
+        def from_url(pair: tuple[_Choices, list[Any] | None], wanted: Any, *, commit: bool = True) -> Any:
             nonlocal applied, restoring
             menu, request = pair
             if menu.items and request is not applied:
-                applied = request
                 try:
                     wanted = original if request is None else menu.decode(request[0])
                 except ValueError:
-                    if restoring:
+                    if commit and restoring:
                         screen.recovery.warning = True  # obsolete saved label
-                restoring = False
+                if commit:
+                    applied, restoring = request, False
+                    current_turn = screen.runtime._turn
+                    if current_turn is not None and handoff is not None:
+                        current_turn.menu_requests.pop(handoff, None)
             return normalize(menu, wanted) if bind is not None else wanted
 
+        def carry_request() -> None:
+            current_turn = screen.runtime._turn
+            if handoff is None or current_turn is None or incoming.id not in screen.runtime._tick.changed:
+                return
+            request = incoming._result()
+            if request is not applied:
+                # Only this commit's unapplied input, for the same control and
+                # bound state. A departing rule never writes to the user state.
+                current_turn.menu_requests[handoff] = request, original
+
         def encode_url(request: list[Any] | None) -> Any:
-            if domain.status == selected.status == "ready":
-                if domain.owner.suspended and (domain._dirty or selected._dirty):
-                    menu, chosen = domain._value, selected._value
-                else:
-                    menu, chosen = domain.peek(), selected.peek()
-                if menu.items:
-                    return menu.encode(chosen)
+            if (ready := snapshot()) is not None:
+                menu, chosen = ready
+                return menu.encode(chosen)
             return request[0] if request else [] if multiple else None
 
         transfer = Control(incoming, lambda raw: [raw], encode_url, disabled, False)
         if url is not None:
             screen.urls.add(url, transfer)
+        if carried is not None:
+            # Keep the registered reset default (None); transfer only the
+            # pending event to this new, as-yet unobserved receiver.
+            incoming._replace(carried[0])
+        if handoff is not None:
+            incoming.owner._bindings.callback(carry_request)
         screen.recovery.field(saved, kind, transfer)
-        screen.runtime.constrain(requested, Derived(lambda: (domain(), incoming())), from_url)
+        intent = Derived(lambda: (domain(), incoming()))
+        screen.runtime._bind_domain(
+            requested, intent, from_url,
+            menu=(intent, lambda pair, wanted: from_url(pair, wanted, commit=False)) if bind is not None else None,
+        )
     else:
         def checkpoint(_: Any) -> Any:
-            if selected.status == "ready" and domain.status == "ready":
-                if domain.owner.suspended and (domain._dirty or selected._dirty):
-                    menu, chosen = domain._value, selected._value
-                else:
-                    menu, chosen = domain.peek(), selected.peek()
-                if menu.items:
-                    return menu.encode(chosen)
+            if (ready := snapshot()) is not None:
+                menu, chosen = ready
+                return menu.encode(chosen)
             return None
 
         screen.recovery.field(saved, kind, Control(requested, control.decode, checkpoint, disabled, False))
         if bind is not None:
-            screen.runtime.constrain(requested, domain, normalize)
+            screen.runtime._bind_domain(requested, domain, normalize, menu=(domain, normalize))
     return selected
 
 
@@ -481,6 +599,22 @@ def select(
 @overload
 def select(
     label: str,
+    options: Signal[Iterable[T]] | Callable[[], Iterable[T]],
+    *,
+    multiple: bool,
+    value: None = ...,
+    empty: Literal["all"] = ...,
+    bind: None = ...,
+    key: str | None = ...,
+    span: int | None = ...,
+    disabled: bool = ...,
+    url: str | None = ...,
+) -> Derived[Selection[T]] | Derived[T | None]: ...
+
+
+@overload
+def select(
+    label: str,
     options: Iterable[T],
     *,
     multiple: Literal[True],
@@ -510,6 +644,22 @@ def select(
 ) -> State[T]: ...
 
 
+@overload
+def select(
+    label: str,
+    options: Iterable[T],
+    *,
+    multiple: bool,
+    value: None = ...,
+    empty: Literal["all"] = ...,
+    bind: None = ...,
+    key: str | None = ...,
+    span: int | None = ...,
+    disabled: bool = ...,
+    url: str | None = ...,
+) -> State[T] | State[Selection[T]]: ...
+
+
 def select(
     label: str,
     options: Iterable[T] | Callable[[], Iterable[T]],
@@ -523,6 +673,12 @@ def select(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[T] | State[Selection[T]] | Derived[Any]:
+    """Single or multiple selection control.
+
+    In single-choice mode, omitting ``value`` or passing ``value=None`` selects
+    the first available option (or ``None`` while a live option source is empty).
+    Include ``p.ALL`` first or use ``multiple=True`` to start unfiltered.
+    """
     if bind is not None and not isinstance(bind, State):
         raise TypeError("bind requires a writable state.")
     if not multiple and empty != "all":
@@ -553,7 +709,7 @@ def select(
             disabled=disabled,
             url=url,
         )
-    menu = _Choices(options, multiple, empty)
+    menu = _Choices(options, multiple, empty, french=current().french, name=f"select({label!r})")
     if not menu.items and not multiple:
         raise ValueError("select requires at least one option.")
     return _control(
@@ -574,6 +730,10 @@ def select(
 def textarea(label: str, value: str = "", *, placeholder: str | None = None, height: int = 120,
              max_chars: int | None = None, bind: State[str] | None = None, key: str | None = None,
              span: int | None = None, disabled: bool = False, url: str | None = None) -> State[str]:
+    """Multi-line text field, height in pixels. Returns a string state.
+
+    max_chars and url= behave as in p.input.
+    """
     return _control("text_area", label, value, lambda raw: _string(raw, max_chars),
                     {"placeholder": placeholder, "max_chars": max_chars, "height": height},
                     bind=bind, key=key, span=span, disabled=disabled, url=url)
@@ -583,6 +743,17 @@ def date(label: str, value: Date | tuple[Date, Date] | None = None, *, min: Date
          max: Date | None = None, range: bool = False, bind: State[Any] | None = None,
          key: str | None = None, span: int | None = None, disabled: bool = False,
          url: str | None = None) -> State[Any]:
+    """Date picker; range=True or a pair of dates makes it a range. Returns a state.
+
+    It holds a datetime.date, or a (start, end) tuple for a range. Without value it starts at
+    the server's current date, moved inside min and max. Give a range to p.between to filter
+    a date column.
+
+    Example:
+
+        period = p.date("Period", range=True)
+        p.text(p.derived(lambda: f"{period()[0]} to {period()[1]}"))
+    """
     initial: Any = bind.peek() if bind is not None else value
     ranged = range or isinstance(initial, (tuple, list))
     if initial is None:
@@ -591,9 +762,20 @@ def date(label: str, value: Date | tuple[Date, Date] | None = None, *, min: Date
     if ranged and type(initial) is Date:
         initial = (initial, initial)
 
+    if min is not None and max is not None and min > max:
+        raise ValueError(f"date({label!r}): min ({min.isoformat()}) must be <= max ({max.isoformat()}).")
+
     def check(v: Any) -> Date:
-        if type(v) is not Date or (min and v < min) or (max and v > max):
-            raise ValueError("Date outside its domain.")
+        if type(v) is not Date:
+            raise ValueError(f"date({label!r}): Date outside its domain (expected datetime.date, got {type(v).__name__}).")
+        if (min and v < min) or (max and v > max):
+            if min and max:
+                bounds = f"[{min.isoformat()}, {max.isoformat()}]"
+            elif min:
+                bounds = f">= {min.isoformat()}"
+            else:
+                bounds = f"<= {max}"
+            raise ValueError(f"date({label!r}): Date outside its domain: {v.isoformat()} (expected {bounds}).")
         return v
 
     def encode(v: Any) -> Any:

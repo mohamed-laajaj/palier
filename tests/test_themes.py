@@ -13,7 +13,7 @@ def theme(ops):
     return next(op["design_theme"] for op in ops if op["op"] == "page")
 
 
-def test_brand_is_resolved_once_even_without_page(mount, tmp_path):
+def test_brand_is_resolved_once_even_without_page(mount, error_detail, tmp_path):
     (tmp_path / "palier.toml").write_text('[ui]\ntheme="theme.css"\n')
     css = tmp_path / "theme.css"
     css.write_text(":root { --pal-accent: #1c4552; }")
@@ -31,7 +31,7 @@ def test_brand_is_resolved_once_even_without_page(mount, tmp_path):
         assert theme(ops)["name"] == override
     _, ops = mount("import palier as p\np.title('Test')")
     assert any(
-        op.get("kind") == "error" and "theme.css" in op["props"]["body"] for op in ops
+        op.get("kind") == "error" and "theme.css" in error_detail(op) for op in ops
     )
 
 

@@ -4,6 +4,20 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_check:
+        description: "Qualify the commit; the caller builds and checks the release files"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      tested_sha:
+        description: "Commit SHA qualified by the full cross-platform test matrix"
+        value: ${{ jobs.qualify_verdict.outputs.tested_sha }}
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,7 +40,7 @@ jobs:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v7
-      - run: python -m pip install -e ".[dev,postgres,bigquery,plotly]"
+      - run: python -m pip install -e ".[dev,postgres,bigquery,plotly]" mypy
       - name: Require ephemeral PostgreSQL on Linux
         if: runner.os == 'Linux'
         run: |
@@ -42,6 +56,7 @@ jobs:
         run: |
           python tools/check_debug_only.py --cases
           python tools/check_debug_only.py --check
+          python tools/native/check_profiles.py --check-contract
           python tools/studio/generate_data.py --check
           for file in server/web/*.js assets/studio/*.js; do node --check "$file"; done
           node tests/test_native_views.mjs
@@ -74,8 +89,21 @@ jobs:
             server/target/load.json
             server/target/python.xml
 
+  # A reusable workflow inherits the caller's event (e.g. push), not 'workflow_call'.
+  qualify_verdict:
+    needs: [test, compatibility]
+    if: ${{ inputs.release_check && needs.test.result == 'success' && needs.compatibility.result == 'success' }}
+    runs-on: ubuntu-latest
+    outputs:
+      tested_sha: ${{ steps.record.outputs.tested_sha }}
+    steps:
+      - id: record
+        shell: bash
+        run: echo "tested_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
   wheels:
     needs: test
+    if: ${{ !inputs.release_check }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -92,14 +120,15 @@ jobs:
         shell: bash
         run: |
           uv run --no-project tools/native/build_wheel.py
+          python tools/native/third_party_notices.py --check-wheel dist/*.whl
           python -m pip install "websockets>=14"
-          options=()
+          options=(--report dist/wheel.json)
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             python -m pip install playwright
             python -m playwright install --with-deps chromium
             options+=(--browser)
           fi
-          python tools/native/check_wheel.py dist/*.whl --report dist/wheel.json "${options[@]}"
+          python tools/native/check_wheel.py dist/*.whl "${options[@]}"
       - uses: actions/upload-artifact@v6
         with:
           name: wheel-${{ matrix.os }}
@@ -107,3 +136,37 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
             dist/wheel.json
+
+  compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: floor-3.11
+            python: "3.11"
+            profile: floor
+          - name: current-3.13
+            python: "3.13"
+            profile: current
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify dependency profile (${{ matrix.name }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          py="$(command -v python)"
+          "$py" tools/native/check_profiles.py --check-contract
+          if [[ "${{ matrix.profile }}" == "floor" ]]; then
+            uv pip install --python "$py" --only-binary=:all: -r tools/native/profiles/floor.txt
+            uv pip install --python "$py" --no-deps -e .
+            "$py" tools/native/check_profiles.py --check-wheels
+          else
+            uv pip install --python "$py" -e ".[dev,postgres,bigquery,plotly]"
+          fi
+          uv pip check --python "$py"
+          "$py" tools/native/check_profiles.py --smoke

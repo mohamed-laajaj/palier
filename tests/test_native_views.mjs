@@ -2,6 +2,14 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import { Views, reactiveSteps, reactiveLayout } from "../server/web/native.js";
+import { metricDelta } from "../server/web/dom.js";
+
+for (const delta of ["0", "−0,00 %", "0:00 vs 7", "0E-10", "Stable over 7 days"]) {
+  assert.deepEqual(metricDelta({delta}), {text:delta, tone:"neutral"});
+}
+assert.deepEqual(metricDelta({delta:"-0:15"}), {text:"↓ 0:15", tone:"bad"});
+assert.deepEqual(metricDelta({delta:"+0h30", delta_color:"inverse"}), {text:"↑ 0h30", tone:"bad"});
+assert.deepEqual(metricDelta({delta:"−0 h 45", delta_color:"off"}), {text:"↓ 0 h 45", tone:"neutral"});
 
 const live = {
   nodes: [{id:1,kind:"state"}, {id:2,kind:"derived",inputs:[1],last_ns:50},
@@ -212,6 +220,20 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
   assert.equal(resets, before + 1);
   assert.equal(sent.length, size);
   assert.equal(sent.at(-1).__palier_event__.base, 9);
+}
+
+// A resync hands the queued replayable filter snapshot to the reconnect handler
+// while still resetting outgoing state and never queueing non-replayable actions.
+{
+  const handed = [];
+  const v = new Views(id => id === "k:filter");
+  v.receive({op:"snapshot", run:{busy:false, native:stamp(1)}}, () => {}, () => {});
+  v.send({"k:filter":"A"}, () => {});
+  v.send({"k:filter":"B"}, () => {});
+  assert.equal(v.send({"k:action":true}, () => {}), false);
+  v.receive({op:"run", run:{busy:false, native:{...stamp(9), base:8}}}, () => {}, (_r, queued) => handed.push(queued));
+  assert.deepEqual(handed, [{"k:filter":"B"}]);
+  assert.deepEqual(v.outgoing, []);
 }
 
 // Lot 0: the chat cursor is not a view revision. Feed both possible orderings
@@ -469,4 +491,41 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
   assert.equal(draft.value, "");
   input.disconnect();
   assert.equal(alert.textContent, "");
+
+  // Markdown parity primitives (PAL-063): headings, del, fenced code, scoped tables, split lists, task labels, safe links.
+  globalThis.location = { href: "http://127.0.0.1/" };
+  globalThis.document.documentElement = { dataset: { locale: "en" } };
+  const { markdown } = await import("../server/web/dom.js");
+  const blocks = markdown([
+    "#### Deep",
+    "",
+    "~~old~~ **new** [bad](javascript:alert(1)) <script>x</script>",
+    "",
+    "```py",
+    "a < b",
+    "```",
+    "",
+    "| Col | Val |",
+    "| :--- | ---: |",
+    "| A | 1 |",
+    "",
+    "- [x] Done item",
+    "- [ ] Open item",
+    "3. Third",
+  ].join("\n"));
+  assert.equal(blocks[0].tag, "h4");
+  assert.equal(blocks[1].children.find(n => n?.tag === "del")?.children[0], "old");
+  assert.ok(!blocks[1].children.some(n => n?.tag === "a"));
+  assert.equal(blocks[2].tag, "pre");
+  assert.equal(blocks[2].children[0].children[0], "a < b");
+  assert.equal(blocks[3].tag, "table");
+  assert.deepEqual(
+    blocks[3].children[0].children[0].children.map(th => th.attrs.scope),
+    ["col", "col"],
+  );
+  assert.equal(blocks[4].tag, "ul");
+  assert.equal(blocks[4].children[0].children[0].attrs["aria-label"], "Done");
+  assert.equal(blocks[4].children[1].children[0].attrs["aria-label"], "To do");
+  assert.equal(blocks[5].tag, "ol");
+  assert.equal(blocks[5].attrs.start, "3");
 }

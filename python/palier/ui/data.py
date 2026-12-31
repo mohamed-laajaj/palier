@@ -21,13 +21,45 @@ from ..reactive import Derived, Signal, State
 from ..reactive.owner import Owner, current_owner
 from ..row_ids import RowIds
 from ..tables import ipc_buffer, table_view
+from ..validation import _numeric_scalar
 from .screen import Props, Screen, TableRoot, current
 from .selection import Domain, linked
 from .warehouse import Warehouse, configured
 
+TextSignal = Signal[str] | Signal[str | None]
+NumberSignal = (
+    Signal[float]
+    | Signal[int]
+    | Signal[int | float]
+    | Signal[float | None]
+    | Signal[int | None]
+    | Signal[int | float | None]
+)
+
+
+@overload
+def data(source: Source, **cache: Unpack[CacheOptions]) -> Warehouse: ...
+
+
+@overload
+def data(source: Warehouse) -> Warehouse: ...
+
+
+@overload
+def data(source: str | Path, **cache: Unpack[CacheOptions]) -> Dataset | Warehouse: ...
+
+
+@overload
+def data(source: object) -> Dataset | Warehouse: ...
+
 
 def data(source: Any, **cache: Unpack[CacheOptions]) -> Dataset | Warehouse:
-    """Declare a local table or a remote, SQL-backed source."""
+    """Declare a local table or a remote, SQL-backed source.
+
+    source is a file path relative to the app folder, a [sources] or [warehouses.name] name
+    from palier.toml, a Polars, pandas or Arrow table, a signal returning one, or a p.sql
+    source.
+    """
     if island := current_owner().island:
         from ._chat_run import ChatSnapshot
         if not isinstance(source, ChatSnapshot) or cache:
@@ -129,9 +161,20 @@ def table(
     highlight: Chart | None = None,
     remember_columns: str | None = None,
 ) -> Table:
-    """Optionally link previews to a horizontal bar and remember visible columns in this browser."""
+    """Scrollable table with search and sorting. Returns a Table: give .filtered to p.download.
+
+    With row_key= (unique integers or strings, no null) rows can be checked and .selection
+    holds their keys; without it, reading .selection raises. highlight= links previews to a
+    horizontal bar, remember_columns= keeps the visible columns in this browser and
+    remote=True pages a SQL dataset.
+
+    Example:
+
+        orders = p.table({"id": [1, 2], "city": ["Lyon", "Paris"]}, row_key="id")
+        p.text(p.derived(lambda: f"{len(orders.selection())} checked"))
+    """
     screen = current()
-    display: Props = {"border": border, "height": height, "searchable": searchable}
+    display: Props = {"border": border, "height": _numeric_scalar(height), "searchable": searchable}
     filters = data.filter_inputs if isinstance(data, (Dataset, Warehouse)) else frozenset()
     if remote not in (False, True, "auto"):
         raise ValueError("Expected remote=True, False or 'auto'.")
@@ -160,6 +203,7 @@ def table(
             raise TypeError("remote=True requires a SQL dataset.")
         budget = 0 if remote is True else (16 << 20 if max_local_bytes is None else max_local_bytes)
         target = data.source.target_batch_bytes if target_batch_bytes is None else target_batch_bytes
+        budget, target = _numeric_scalar(budget), _numeric_scalar(target)
         if type(budget) is not int or budget < 0 or type(target) is not int or not 1 <= target <= 2 << 20:
             raise ValueError("Invalid max_local_bytes or target_batch_bytes.")
         ident, selected = remote_table(data, row_key, key, span, display, budget, target)
@@ -172,6 +216,8 @@ def table(
 
     def prepare(rows: Any) -> Domain:
         view = table_view(rows)
+        if isinstance(data, (Dataset, Warehouse)):
+            view = data._restore_schema(view)
         if row_key is not None and row_key not in view.column_names:
             raise ValueError(f"Unknown row_key {row_key!r}.")
         if highlight is not None and highlight._category not in view.column_names:
@@ -231,6 +277,16 @@ def table(
 
 
 def download(label: str, *, data: Filtered, format: str = "xlsx", span: int | None = None) -> None:
+    """Button that downloads a table's rows as CSV or XLSX.
+
+    data is the .filtered cursor of a p.table of this screen, not a frame. The file follows the
+    table's search and sort, not its checked rows.
+
+    Example:
+
+        table = p.table({"city": ["Lyon", "Paris"]})
+        p.download("Export", data=table.filtered, format="csv")
+    """
     if format not in ("csv", "xlsx"):
         raise ValueError("Expected format='csv' or 'xlsx'.")
     if not isinstance(data, Filtered) or data.screen is not current():
@@ -248,6 +304,7 @@ def _chart_style(fmt: str | None, unit: str | None) -> Props:
 
 
 def _target(out: Props, threshold: float | None, label: str | None) -> None:
+    threshold = _numeric_scalar(threshold)
     if threshold is None:
         return
     if type(threshold) not in (int, float) or not math.isfinite(threshold):
@@ -292,7 +349,7 @@ def _chart(
     agg: Operation,
     height: int,
     span: int | None,
-    title: str | Signal[str] | None,
+    title: str | TextSignal | None,
     select: str | None,
     bind: State[Selection[Any]] | None = None,
     key: str | None,
@@ -301,10 +358,10 @@ def _chart(
     horizontal: bool = False,
     cadence: Literal["day"] | None = None,
     zero: bool | None = None,
-    reference: str | Signal[str] | None = None,
+    reference: str | TextSignal | None = None,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     stacked: bool | Literal["percent"] = True,
     points: bool = False,
@@ -413,14 +470,14 @@ def bar(
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     key: str | None = ...,
     order: str = ...,
     zoom_group: str | None = ...,
     horizontal: bool = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     stacked: bool | Literal["percent"] = ...,
 ) -> Chart: ...
@@ -433,18 +490,19 @@ def bar(
     x: str,
     y: str | None = None,
     select: None = ...,
+    bind: None = ...,
     color: str | None = None,
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     key: str | None = ...,
     order: str = ...,
     zoom_group: str | None = ...,
     horizontal: bool = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     stacked: bool | Literal["percent"] = ...,
 ) -> None: ...
@@ -459,7 +517,7 @@ def bar(
     agg: Operation = "sum",
     height: int = 300,
     span: int | None = None,
-    title: str | Signal[str] | None = None,
+    title: str | TextSignal | None = None,
     select: str | None = None,
     bind: State[Selection[Any]] | None = None,
     key: str | None = None,
@@ -468,10 +526,24 @@ def bar(
     horizontal: bool = False,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     stacked: bool | Literal["percent"] = True,
 ) -> Chart | None:
+    """Bar chart of y by x.
+
+    On a p.data dataset, rows are grouped by x (and color) and y is combined with agg, a sum
+    by default; agg="count" without y counts rows. order="value" puts the largest first. With
+    select=x it returns a Chart: .selection holds at most one clicked x value and .filtered
+    the matching source rows, or all of them while nothing is selected. Without select it
+    returns None. agg= and select= need p.data.
+
+    Example:
+
+        sales = p.data({"region": ["North", "South"], "amount": [3, 4]})
+        chart = p.bar(sales, x="region", y="amount", select="region")
+        p.table(chart.filtered)
+    """
     return _chart(
         "bar",
         data,
@@ -501,17 +573,17 @@ def line(
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     cadence: Literal["day"] | None = ...,
     zero: bool | None = ...,
-    reference: str | Signal[str] | None = ...,
+    reference: str | TextSignal | None = ...,
     key: str | None = ...,
     zoom_group: str | None = ...,
     select: str,
     bind: State[Selection[Any]] | None = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     points: bool = ...,
 ) -> Chart: ...
@@ -527,16 +599,17 @@ def line(
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     cadence: Literal["day"] | None = ...,
     zero: bool | None = ...,
-    reference: str | Signal[str] | None = ...,
+    reference: str | TextSignal | None = ...,
     key: str | None = ...,
     zoom_group: str | None = ...,
     select: None = ...,
+    bind: None = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     points: bool = ...,
 ) -> None: ...
@@ -551,21 +624,26 @@ def line(
     agg: Operation = "sum",
     height: int = 300,
     span: int | None = None,
-    title: str | Signal[str] | None = None,
+    title: str | TextSignal | None = None,
     cadence: Literal["day"] | None = None,
     zero: bool | None = None,
-    reference: str | Signal[str] | None = None,
+    reference: str | TextSignal | None = None,
     key: str | None = None,
     zoom_group: str | None = None,
     select: str | None = None,
     bind: State[Selection[Any]] | None = None,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     points: bool = False,
 ) -> Chart | None:
-    """Use zero=True for a common origin, False for a tight axis, None for automatic limits."""
+    """Line chart of y by x.
+
+    A p.data dataset is grouped by x, and select= works, as in p.bar. cadence="day" leaves a
+    gap for each missing day. Use zero=True for a common origin, False for a tight axis, None
+    for automatic limits.
+    """
     return _chart(
         "line",
         data,
@@ -587,18 +665,43 @@ def line(
     )
 
 
+@overload
+def area(
+    data: Dataset | Warehouse, *, x: str, y: str, color: str | None = ..., agg: Operation = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    zoom_group: str | None = ..., span: int | None = ..., select: str,
+    bind: State[Selection[Any]] | None = ..., format: str | None = ..., unit: str | None = ...,
+    y_ref: float | NumberSignal | None = ..., label: str | None = ...,
+    stacked: bool | Literal["percent"] = ..., cadence: Literal["day"] | None = ...,
+) -> Chart: ...
+
+
+@overload
+def area(
+    data: Any, *, x: str, y: str, color: str | None = ..., agg: Operation = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    zoom_group: str | None = ..., span: int | None = ..., select: None = ...,
+    bind: None = ..., format: str | None = ..., unit: str | None = ...,
+    y_ref: float | NumberSignal | None = ..., label: str | None = ...,
+    stacked: bool | Literal["percent"] = ..., cadence: Literal["day"] | None = ...,
+) -> None: ...
+
+
 def area(
     data: Any, *, x: str, y: str, color: str | None = None, agg: Operation = "sum",
-    title: str | Signal[str] | None = None, height: int = 300, key: str | None = None,
+    title: str | TextSignal | None = None, height: int = 300, key: str | None = None,
     zoom_group: str | None = None, span: int | None = None, select: str | None = None,
     bind: State[Selection[Any]] | None = None,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     stacked: bool | Literal["percent"] = True,
     cadence: Literal["day"] | None = None,
 ) -> Chart | None:
+    """Like p.line with the surface filled from zero. Series are stacked unless stacked=False
+    or "percent".
+    """
     return _chart("area", data, x=x, y=y, color=color, agg=agg, title=title, height=height,
                   key=key, zoom_group=zoom_group, span=span, select=select, bind=bind, order="x",
                   stacked=stacked, format=format, unit=unit, y_ref=y_ref, label=label, cadence=cadence)

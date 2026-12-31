@@ -106,14 +106,14 @@ def test_navigation_keep_alive_is_lazy_suspends_hidden_and_revisits_with_zero_wo
     assert log.computes == {"orders": 3, "products": 2, "returns": 0}
 
 
-def test_tabs_keep_alive_contracts_decorators_and_parent_disposal(mount, monkeypatch):
+def test_tabs_keep_alive_contracts_decorators_and_parent_disposal(mount, error_detail, monkeypatch):
     for expr, message in [
         ('p.tabs(["A", "B"], keep_alive=True)', "lazy=True"),
         ('p.tabs(["A", "B"], lazy=True, keep_alive=1)', "booleans"),
         ('p.navigation({"A": lambda: None}, keep_alive="yes")', "boolean"),
     ]:
         _, ops = mount("import palier as p\n" + expr)
-        assert any(op.get("kind") == "error" and message in op["props"]["body"] for op in ops), ops
+        assert any(op.get("kind") == "error" and message in error_detail(op) for op in ops), ops
 
     hits = SimpleNamespace(a=0, b=0)
     monkeypatch.setitem(sys.modules, "_ka_tabs", hits)
@@ -391,6 +391,7 @@ def test_async_query_stream_and_command_with_keep_alive(mount, monkeypatch):
         stream_cancels=0,
         q_release=None,
         q_entered=threading.Event(),
+        stream_restarted=threading.Event(),
         cmd_release=None,
         cmd_entered=threading.Event(),
     )
@@ -412,6 +413,8 @@ def test_async_query_stream_and_command_with_keep_alive(mount, monkeypatch):
             @p.stream(inputs={"n": n})
             async def ticker(n):
                 gate.stream_starts += 1
+                if gate.stream_starts == 2:
+                    gate.stream_restarted.set()
                 try:
                     yield f"tick:{n}"
                     await asyncio.Event().wait()
@@ -469,6 +472,7 @@ def test_async_query_stream_and_command_with_keep_alive(mount, monkeypatch):
     update(app, page=0)
     assert latest(ops, "cmd_out")["value"] == "saved-ok"
     assert gate.q_entered.wait(2)
+    assert gate.stream_restarted.wait(2)
     assert gate.starts == 2 and gate.stream_starts == 2
 
     # Leave P1 while slow_q #2 is still IN FLIGHT -> cancels in-flight query cleanly!
@@ -542,3 +546,126 @@ def test_plotly_keep_alive_and_html_export_stays_single_page(tmp_path, mount, mo
     assert not stats["warnings"]
     assert "ONLY_B" in doc and "ONLY_A" not in doc
     assert doc.count('application/json" data-plotly-figure>') == 1
+
+
+def test_plotly_keep_alive_async_resume_and_parent_unmount_release_asset(mount):
+    pytest.importorskip("plotly")
+    app, ops = mount("""
+        import asyncio
+        import palier as p
+
+        show = p.toggle("Show", True, key="show")
+        zone = p.select("Zone", ["North", "South"], key="zone")
+
+        @p.view
+        def shell():
+            if show():
+                tab_a, tab_b = p.tabs(["A", "B"], lazy=True, keep_alive=True, key="tabs")
+
+                @tab_a
+                def page_a():
+                    @p.query(inputs={"zone": zone})
+                    async def load(zone):
+                        await asyncio.sleep(0.01)
+                        return 10 if zone == "North" else 20
+
+                    p.plotly(
+                        p.derived(lambda: {"data": [{"type": "bar", "x": [zone()], "y": [load()]}]}),
+                        key="plot_a",
+                    )
+
+                @tab_b
+                def page_b():
+                    p.text("Page B")
+    """)
+    asset_ops = [op for op in ops if op["op"] == "asset"]
+    assert len(asset_ops) == 1
+    ref = asset_ops[0]["ref"]
+    app.settle()
+    assert latest(ops, "plot_a")["ref"] == ref
+
+    # Leave A, change shared filter, return to A: transitions through spinner with asset_ref
+    # and never re-transfers the Plotly asset bundle.
+    ops.clear()
+    update(app, tabs=1)
+    update(app, zone="South")
+    update(app, tabs=0)
+    spinner = next(op for op in ops if op.get("id") == "k:plot_a" and op["kind"] == "spinner")
+    assert spinner["props"]["asset_ref"] == ref
+    app.settle()
+    assert latest(ops, "plot_a")["ref"] == ref
+    assert not any(op["op"] == "asset" for op in ops)
+
+    # Unmounting parent view removes the last owner cleanly.
+    ops.clear()
+    update(app, show=False)
+    assert any(op["op"] == "del" and op["id"] == "k:plot_a" for op in ops)
+    assert not app.screen._element_assets
+
+
+def test_stream_completion_is_not_an_extra_data_frame(mount, monkeypatch):
+    spy = SimpleNamespace(seen=[], sent=threading.Event(), release=threading.Event())
+    monkeypatch.setitem(sys.modules, "_feed", spy)
+    app, frames = mount("""
+        import asyncio, palier as p, _feed
+        from palier.reactive import watch
+        @p.stream
+        async def feed():
+            yield {"value": 7}
+            _feed.sent.set()
+            await asyncio.to_thread(_feed.release.wait, 5)
+        watch(feed, _feed.seen.append)
+        p.metric("Loading", feed.loading, key="loading")
+    """)
+    try:
+        assert spy.sent.wait(4)
+        app.run()
+        assert spy.seen == [{"value": 7}]
+        assert latest(frames, "loading")["value"] == "True"
+    finally:
+        spy.release.set()
+    app.settle()
+    assert latest(frames, "loading")["value"] == "False"
+    assert spy.seen == [{"value": 7}]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_unvisited_retained_field_survives_reload_without_overwriting_newer_edit(mount, shared):
+    app, frames = mount(f"""
+        import palier as p
+        draft = p.state("original", key="draft")
+        def first():
+            p.input("A", key="a"{", bind=draft" if shared else ""})
+        def second():
+            p.input("B", key="b", bind=draft)
+        p.navigation({{"A": first, "B": second}}, keep_alive=True)
+    """)
+    update(app, a="old draft")
+    update(app, page=1)
+    app.reload(app.program)
+    app.settle()
+    assert ["text_input", "old draft"] in app.checkpoint().values()
+    update(app, b="new draft")
+    update(app, page=0)
+    assert latest(frames, "a")["value"] == ("new draft" if shared else "old draft")
+
+
+def test_unmatched_retained_field_warns_on_first_visit_not_before(mount):
+    app, frames = mount("""
+        import palier as p
+        def first():
+            p.input("A", key="a")
+        def second():
+            p.text("Other")
+        p.navigation({"A": first, "B": second}, keep_alive=True)
+    """)
+    update(app, a="old draft")
+    update(app, page=1)
+    path = app.program.path
+    path.write_text(path.read_text().replace('key="a"', 'key="new"'))
+    frames.clear()
+    app.reload(type(app.program).load(path))
+    assert not any(op["op"] == "toast" for op in frames)
+    update(app, page=0)
+    assert latest(frames, "new")["value"] != "old draft"
+    assert sum(op["op"] == "toast" for op in frames) == 1

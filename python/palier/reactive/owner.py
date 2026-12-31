@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack
 from contextvars import ContextVar
+from functools import partial
 from typing import TYPE_CHECKING, Any
+
+from .._cleanup import finish_all
 
 if TYPE_CHECKING:
     from .scheduler import Runtime, _Turn
@@ -30,6 +32,22 @@ def current_owner() -> Owner:
     return owner
 
 
+class _Callbacks:
+    """Detach once, then run in reverse registration order."""
+
+    def __init__(self) -> None:
+        self._items: list[Callable[[], Any]] = []
+
+    def callback(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> None:
+        self._items.append(partial(fn, *args, **kwargs))
+
+    def close(self) -> None:
+        items, self._items = self._items, []
+        with finish_all() as step:
+            for fn in reversed(items):
+                step(fn)
+
+
 class Owner:
     """A mounted scope lives until disposal, not just until the end of its block."""
 
@@ -42,10 +60,10 @@ class Owner:
         self.disposed = False
         self._mounting = True
         self._suspended = False
-        self._pause_count = parent._pause_count if parent is not None else 0
+        self._pause_count: int = parent._pause_count if parent is not None else 0
         self._children: dict[int, Owner] = {}
-        self._bindings = ExitStack()
-        self._cleanup = ExitStack()
+        self._bindings = _Callbacks()
+        self._cleanup = _Callbacks()
         self._on_suspend_hooks: list[Callable[[], None]] = []
         self._on_resume_hooks: list[Callable[[], None]] = []
         self._deferred_sinks: dict[int, tuple[Any, ...]] = {}
@@ -156,11 +174,16 @@ class Owner:
 
     def _dispose(self) -> None:
         # A cancellation hook may itself change a still-mounted ancestor.
-        # Detach the entire subtree before calling any application hooks.
-        with ExitStack() as cleanup:
-            self._detach(cleanup)
+        # Detach the entire subtree before calling any bindings or hooks.
+        detached: list[Owner] = []
+        self._detach(detached)
+        with finish_all() as step:
+            for node in reversed(detached):
+                step(node._bindings.close)
+            for node in reversed(detached):
+                step(node._cleanup.close)
 
-    def _detach(self, cleanup: ExitStack) -> None:
+    def _detach(self, detached: list[Owner]) -> None:
         if self.disposed:
             return
         if self.runtime._turn is not None:
@@ -170,12 +193,11 @@ class Owner:
         if self.parent is not None:
             del self.parent._children[self.id]
             self.parent = None
-        cleanup.callback(self._cleanup.close)
+        detached.append(self)
         for child in tuple(self._children.values()):
-            child._detach(cleanup)
+            child._detach(detached)
         self._deferred_sinks.clear()
         self._deferred_structures.clear()
         self._domain_rules.clear()
         self._on_suspend_hooks.clear()
         self._on_resume_hooks.clear()
-        self._bindings.close()

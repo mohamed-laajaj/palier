@@ -17,6 +17,7 @@ from typing import Any
 from . import __version__
 from .config import load_project
 from .export import ExportScriptError, export_script_to_html
+from .knobs import MAX_CANCEL_GRACE_MS, env_bool, validate_runtime_env
 from .pep723 import build_uv_command, parse_pep723, uv_launcher
 
 SERVER = "palier-server.exe" if os.name == "nt" else "palier-server"
@@ -45,7 +46,7 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
     if proc.poll() is not None:
         return
     try:
-        if os.name == "posix":
+        if sys.platform != "win32" and os.name == "posix":
             try:
                 os.killpg(proc.pid, sig)
                 return
@@ -60,22 +61,42 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
 
 
 def _run_managed(command: list[str], env: dict[str, str]) -> int:
-    """Run a child server process in its own process group, forwarding signals cleanly."""
+    """Keep the service in one private process group, even through uv."""
+    # Native argv is [server, host, port, python, script].
+    native = (
+        len(command) == 5 and command[3] == sys.executable and command[2].isdecimal()
+        and (command[0] == env.get("PALIER_SERVER") or Path(command[0]).name == SERVER)
+    )
+    via_uv = sys.platform != "win32" and os.name == "posix" and env.get("_PALIER_UV_GROUP") == "1"
     popen_kwargs: dict[str, Any] = {"env": env}
-    if os.name == "posix":
-        popen_kwargs["start_new_session"] = True
+    if sys.platform != "win32" and os.name == "posix":
+        # A second signal to the outer CLI must reach the server too, not
+        # just uv and the inner CLI. Never join an unrelated caller's group.
+        nested = native and via_uv and os.getpgrp() == os.getppid()
+        if native:
+            env.pop("_PALIER_UV_GROUP", None)
+        popen_kwargs["start_new_session"] = not nested
     proc = subprocess.Popen(command, **popen_kwargs)
     prev_term = signal.getsignal(signal.SIGTERM)
     prev_int = signal.getsignal(signal.SIGINT)
-    terminated = False
+    signals_received = 0
 
     def _forward(_signum: int, _frame: Any) -> None:
-        nonlocal terminated
+        nonlocal signals_received
         if proc.poll() is not None:
             return
-        if not terminated:
-            terminated = True
-            _signal_group(proc, signal.SIGTERM)
+        signals_received += 1
+        if signals_received == 1:
+            if not native and not via_uv:
+                _signal_group(proc, signal.SIGTERM)
+            elif os.name == "posix" or _signum != signal.SIGINT:
+                # uv forwards SIGTERM itself. Signalling the group would
+                # deliver it twice and kill workers before they can drain.
+                # On Windows the console already sent Ctrl+C to Rust.
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
         else:
             _signal_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
 
@@ -85,7 +106,13 @@ def _run_managed(command: list[str], env: dict[str, str]) -> int:
         while True:
             try:
                 rc = proc.wait()
-                return EXIT_OK if terminated and rc in (0, -signal.SIGINT, -signal.SIGTERM) else rc
+                if sys.platform != "win32" and via_uv and not native and rc < 0 and signals_received < 2:
+                    # A killed wrapper can leave its children running.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass  # The group may already have been killed.
+                return EXIT_OK if signals_received and rc in (0, -signal.SIGINT, -signal.SIGTERM) else rc
             except KeyboardInterrupt:
                 _forward(signal.SIGINT, None)
     finally:
@@ -106,16 +133,27 @@ def run(args: argparse.Namespace) -> int:
     package_root = str(Path(__file__).resolve().parents[1])
     paths = [package_root, *filter(None, [os.environ.get("PYTHONPATH")])]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths)}
+    env.pop("PALIER_ISOLATED_CHILD", None)
     if origin := getattr(args, "studio_origin", None):
         env.pop("PALIER_BASE_PATH", None)
         env.update(PALIER_STUDIO_ORIGIN=origin, PALIER_FRAME_ANCESTORS=origin,
                    PALIER_STUDIO_ORIGINAL=load_project(args.script).theme or "default")
+    try:
+        if not getattr(args, "inspect", False):
+            env_bool("PALIER_INSPECT", default=False, environ=env)
+    except ValueError as err:
+        print(f"palier run: {err}", file=sys.stderr)
+        return EXIT_USAGE
     env.pop("PALIER_INSPECT", None)
     if getattr(args, "inspect", False):
         if args.host not in ("127.0.0.1", "::1"):
             print("palier run: --inspect requires loopback.", file=sys.stderr)
             return EXIT_USAGE
         env["PALIER_INSPECT"] = "1"
+    port = getattr(args, "port", 8600)
+    if not isinstance(port, int) or isinstance(port, bool) or port < 0 or port > 65535:
+        print(f"palier run: --port must be between 0 and 65535 (got {port}).", file=sys.stderr)
+        return EXIT_USAGE
     workers = getattr(args, "workers", None)
     if workers is not None:
         if workers < 1 or workers > 32:
@@ -124,13 +162,32 @@ def run(args: argparse.Namespace) -> int:
         env["PALIER_WORKERS"] = str(workers)
     if getattr(args, "isolate_sessions", False):
         env["PALIER_ISOLATE_SESSIONS"] = "1"
-    for name, variable in (("run_timeout", "PALIER_RUN_TIMEOUT_S"), ("cancel_grace_ms", "PALIER_CANCEL_GRACE_MS")):
-        value = getattr(args, name, None)
-        if value is not None:
-            if value < 0:
-                print(f"palier run: --{name.replace('_', '-')} must be non-negative.", file=sys.stderr)
-                return EXIT_USAGE
-            env[variable] = str(value)
+    run_timeout = getattr(args, "run_timeout", None)
+    if run_timeout is not None:
+        if run_timeout < 0:
+            print("palier run: --run-timeout must be non-negative.", file=sys.stderr)
+            return EXIT_USAGE
+        env["PALIER_RUN_TIMEOUT_S"] = str(run_timeout)
+    cancel_grace_ms = getattr(args, "cancel_grace_ms", None)
+    if cancel_grace_ms is not None:
+        if cancel_grace_ms < 0 or cancel_grace_ms > MAX_CANCEL_GRACE_MS:
+            print(
+                f"palier run: --cancel-grace-ms must be between 0 and {MAX_CANCEL_GRACE_MS} (got {cancel_grace_ms}).",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        env["PALIER_CANCEL_GRACE_MS"] = str(cancel_grace_ms)
+    try:
+        _, unknown_vars = validate_runtime_env(env)
+    except ValueError as err:
+        print(f"palier run: {err}", file=sys.stderr)
+        return EXIT_USAGE
+    if unknown_vars:
+        print(
+            "palier: warning: unrecognized environment variable(s) (ignored by Palier): "
+            + ", ".join(unknown_vars),
+            file=sys.stderr,
+        )
     if not getattr(args, "no_uv", False):
         try:
             source = args.script.read_text(encoding="utf-8")
@@ -145,6 +202,8 @@ def run(args: argparse.Namespace) -> int:
             uv_bin = shutil.which("uv")
             if uv_bin:
                 uv_env = env.copy()
+                if os.name == "posix":
+                    uv_env["_PALIER_UV_GROUP"] = "1"
                 try:
                     with ExitStack() as stack:
                         launcher = stack.enter_context(uv_launcher(args.script, source, meta))
@@ -158,7 +217,7 @@ def run(args: argparse.Namespace) -> int:
                         cmd = build_uv_command(args.script, meta, args, uv_bin=uv_bin,
                                                package_root=package_root, launcher=launcher)
                         return _run_managed(cmd, env=uv_env)
-                except OSError as err:
+                except (OSError, ValueError) as err:
                     print(f"palier run: could not launch uv: {err}", file=sys.stderr)
                     return EXIT_USAGE
                 except KeyboardInterrupt:
@@ -170,9 +229,21 @@ def run(args: argparse.Namespace) -> int:
 
     command = [_find_server(), args.host, str(args.port), sys.executable, str(args.script)]
     try:
-        return _run_managed(command, env=env)
+        parent = env.get("TMPDIR") if os.name == "posix" else env.get("TEMP") or env.get("TMP")
+        root = tempfile.mkdtemp(prefix="palier-instance-", dir=parent or None)
+        owned = os.lstat(root)
+        env["_PALIER_UPLOAD_ROOT"] = os.path.abspath(root)
+        try:
+            return _run_managed(command, env=env)
+        finally:
+            if not os.path.samestat(owned, os.lstat(root)):
+                raise OSError("The upload directory was replaced.")
+            shutil.rmtree(root)
     except KeyboardInterrupt:
         return EXIT_OK
+    except OSError as exc:
+        print(f"palier: could not run server or manage upload_dir: {exc}", file=sys.stderr)
+        return EXIT_COULD_NOT_TELL
 
 
 def _parse_query_params(raw_params: list[str] | None) -> dict[str, list[str]]:
@@ -284,12 +355,28 @@ def theme(args: argparse.Namespace) -> int:
 
 
 def init(args: argparse.Namespace) -> int:
-    from .reference import EXAMPLES
+    import importlib.util
+
+    from .reference import EXAMPLES, TEMPLATE_EXTRAS
 
     path = args.directory / "app.py"
     args.directory.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as app:
-        app.write(EXAMPLES[args.template].rstrip() + "\n")
+    try:
+        with path.open("x", encoding="utf-8") as app:
+            app.write(EXAMPLES[args.template].rstrip() + "\n")
+    except FileExistsError:
+        print(
+            f"palier init: {path} already exists; refusing to overwrite existing code. "
+            f"Choose a new directory or run: palier run {path}",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    for extra, module, install_cmd in TEMPLATE_EXTRAS.get(args.template, ()):
+        if importlib.util.find_spec(module) is None:
+            print(
+                f"Template {args.template!r} requires extra {extra!r} "
+                f"({module} is not installed): {install_cmd}"
+            )
     print(f"palier run {path}")
     return EXIT_OK
 
@@ -303,7 +390,12 @@ def main(argv: list[str] | None = None) -> None:
 
     command = commands.add_parser("init", help="create a working app without overwriting existing code")
     command.add_argument("directory", nargs="?", type=Path, default=Path("."))
-    command.add_argument("--template", choices=tuple(EXAMPLES), default="quote")
+    command.add_argument(
+        "--template",
+        choices=tuple(EXAMPLES),
+        default="quote",
+        help="starter template: quote (base), sales (requires palier[data]), async (base)",
+    )
     command.set_defaults(action=init)
 
     command = commands.add_parser("run", help="serve a reactive app")
@@ -311,9 +403,9 @@ def main(argv: list[str] | None = None) -> None:
     command.add_argument("--host", default="127.0.0.1")
     command.add_argument("--port", type=int, default=8600)
     command.add_argument("--workers", type=int, default=None, help="number of Python worker processes (breaks GIL)")
-    command.add_argument("--run-timeout", type=int, help="seconds per run (0 disables, enables process isolation)")
+    command.add_argument("--run-timeout", type=int, help="seconds per run (0 disables; positive values require process isolation)")
     command.add_argument("--isolate-sessions", action="store_true", help="use a separate interpreter per session; no cross-process cache reuse")
-    command.add_argument("--cancel-grace-ms", type=int, help="milliseconds before terminating a blocked isolated interpreter")
+    command.add_argument("--cancel-grace-ms", type=int, help="milliseconds (0..60000) before terminating a blocked isolated interpreter")
     command.add_argument("--no-uv", action="store_true", help="skip PEP 723 uv environment delegation")
     command.add_argument("script", type=Path)
     command.set_defaults(action=run)
@@ -339,7 +431,10 @@ def main(argv: list[str] | None = None) -> None:
     export_html_cmd.add_argument("--param", action="append", default=[], metavar="KEY=VALUE", help="set a keyed control (repeatable)")
     export_html_cmd.add_argument("--timeout", type=float, default=15, help="seconds to wait for async reads (default: 15)")
     export_html_cmd.add_argument("--strict", action="store_true", help="reject partial exports and adapted charts")
-    export_html_cmd.add_argument("--max-table-rows", type=int, default=5000, help="maximum rows embedded per table (default: 5000)")
+    export_html_cmd.add_argument(
+        "--max-table-rows", type=int, default=5000,
+        help="maximum embedded rows per table (default: 5000); does not limit SQL or enable remote=True",
+    )
     export_html_cmd.add_argument("--json", action="store_true", help="emit export stats as JSON")
     export_html_cmd.add_argument("script", type=Path)
     export_html_cmd.set_defaults(action=export_html_cli)

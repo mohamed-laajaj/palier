@@ -62,7 +62,7 @@ def test_existing_columns_replaced_in_place_and_rhs_reads_the_original(mount, ba
 
 
 def test_duckdb_remote_alias_uses_the_same_projection_and_fails_on_case_collision(
-    mount,
+    mount, error_detail,
 ):
     pytest.importorskip("duckdb")
     app, ops = mount("""
@@ -75,7 +75,7 @@ def test_duckdb_remote_alias_uses_the_same_projection_and_fails_on_case_collisio
     handle = next(iter(app.screen.results.values()))
     assert handle.base.read(0, 1)["ca"].to_pylist() == [20]
     assert any(
-        "Ambiguous SQL columns" in o.get("props", {}).get("body", "") for o in ops
+        "Ambiguous SQL columns" in error_detail(o) for o in ops if o.get("kind") == "error"
     )
 
 

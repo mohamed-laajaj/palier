@@ -58,6 +58,14 @@ signatures et trois exemples. Utiliser palier docs --json pour un outil.
   argument au lieu de passer une lambda. Un if au niveau du script ne sert
   qu'au montage ; placer le calcul conditionnel dans @p.derived et les
   changements de structure dans @p.view.
+• Un signal est une référence, pas une valeur : l’utiliser dans if x,
+  f"Bonjour {x}" ou str(x) lève ReactiveError au lieu d’afficher son adresse
+  objet. Passez le signal à une sortie (p.text(nom)), formatez nom() dans
+  @p.derived ou @p.view, ou utilisez repr(nom) pour le débogage :
+
+      nom = p.input("Nom", "Ada", key="nom")
+      p.text(nom)
+      p.text(p.derived(lambda: f"Bonjour {nom()}"))
 • p.select à options fixes, p.slider, p.number, p.toggle et p.input renvoient un état. Un
   bind= permet d'utiliser un p.state existant, un key= de nommer le contrôle.
   Les saisies d'un même événement sont validées puis appliquées ensemble.
@@ -120,10 +128,16 @@ tableau montre les deux ventes de bureaux dans North.
   la branche pour décider de sa structure lève ReactiveError : au clic, le
   remontage aurait réinitialisé ce contrôle. Lire l’état parent de bind=
   ou placer le contrôle dans le parent ; p.text(controle) reste valide.
-• p.select accepte aussi une fonction sans argument ou un signal d’options.
-  Il renvoie alors un signal de lecture : utiliser ce résultat dans where.
-  Pendant une attente initiale, le menu est désactivé et les calculs en aval
-  attendent. Une liste vide désactive le menu et donne None en choix simple.
+• Dans un p.select simple, omettre value ou passer value=None présélectionne
+  la première option disponible (une séquence fixe vide lève ValueError). Pour
+  démarrer sur le total sans filtrer en choix unique, placer p.ALL en tête des
+  options (par exemple [p.ALL, ...]) ou utiliser multiple=True (vide = tous par
+  défaut). p.select accepte aussi une fonction sans argument ou un signal
+  d’options. Il renvoie alors un signal de lecture : utiliser ce résultat dans
+  where. Pendant une attente initiale, le menu est désactivé et les calculs en
+  aval attendent. Une liste dynamique vide désactive le menu et donne None en
+  choix simple ; dès que des options arrivent, le premier élément est choisi
+  sauf si une valeur explicite value= est présente.
   Dans where, None signifie IS NULL et non « aucun résultat ». Pour ne rien
   afficher, transmettre explicitement [] tant qu’aucun choix n’est disponible.
   Si un choix disparaît, le premier disponible est affiché ; en mode multiple,
@@ -140,7 +154,11 @@ tableau montre les deux ventes de bureaux dans North.
   ne contraignent pas le parent, y compris au premier montage. Si les options
   dépendent du choix lui-même, prévoir un choix stable : un menu qui exclut
   sans cesse sa propre valeur affiche une erreur locale au lieu de boucler.
-  La valeur nulle a son propre libellé, distinct des chaînes « None » et
+  Les menus multiples refusent p.ALL dans les options : pour tout sélectionner,
+  laissez la sélection vide et gardez empty="all".
+  En choix unique, p.ALL s’affiche « All » en anglais et « Tous » en français (entre parenthèses
+  si ce texte existe déjà dans les données) tout en décodant la sentinelle p.ALL.
+  None et p.NULL ont leurs propres libellés, distincts des chaînes « None » et
   « NULL ». Le filtre s’applique à la valeur typée et non au libellé.
 • Par défaut, les panneaux sont montés ensemble et le navigateur change
   d’onglet sans requête :
@@ -171,8 +189,8 @@ Réserver la même place dans deux sessions
 Ouvrir la page dans deux fenêtres indépendantes, par exemple une normale et
 une privée. Les deux proposent initialement la place 1 de l’atelier Python.
 Réserver dans la première, puis dans la seconde : la seconde reçoit un
-conflit. Actualiser et réserver à nouveau dans celle-ci pour obtenir la
-place 2. Le fichier reservations.palier.sqlite3 est créé à côté de l’exemple
+conflit. La disponibilité se met à jour automatiquement. Cliquer à nouveau
+dans cette fenêtre pour obtenir la place 2. Le fichier reservations.palier.sqlite3 est créé à côté de l’exemple
 et conserve les réservations entre lancements.
 
 Le navigateur fixe la génération, la révision affichée et l’identifiant
@@ -184,8 +202,11 @@ session retient les 4 096 dernières intentions acceptées.
 
 Cette protection ne remplace pas une transaction en base : deux sessions
 peuvent chacune avoir une vue valide du même siège. L’exemple impose
-l’unicité de (atelier, place) et de ctx.intent_id en SQLite. Pour une
-écriture externe, conserver la clé d’idempotence et vérifier la version
+l’unicité de (atelier, place) et de ctx.intent_id en SQLite. La réservation
+sert aussi de reçu. Rappeler save avec la même intention, le même atelier
+et la même place renvoie le succès initial. Changer l’atelier ou la place
+avec cette intention est refusé. Pour une écriture externe, conserver
+la clé d’idempotence et vérifier la version
 métier dans la même transaction. Une déconnexion ne prouve pas l’annulation
 d’une écriture déjà reçue par le service distant.
 
@@ -252,30 +273,80 @@ Exemple sans service externe :
   des arguments nommés. Le partage d’un appel en cours et le cache concernent un même programme
   dans un même worker, jamais plusieurs processus. Les résultats partagés
   doivent être copiables. Le cache est borné à 256 entrées et 64 Mio estimés.
+  Le poids est estimé, pas mesuré dans le processus. Un objet métier opaque
+  peut masquer un grand tableau. Évitez de cacher ces enveloppes ; renvoyez
+  plutôt les tableaux directement et bornez aussi la mémoire du worker.
+  Une projection inputs= callable peut relire la source même si sa sortie
+  est identique. Pour un paramètre scalaire pur, utilisez une dérivée nommée
+  et demandez explicitement refresh() pour obtenir une nouvelle lecture.
   Si une fonction imbriquée capture un client, un avertissement signale
   que le partage exige la même instance. Pour des clients recréés mais
   strictement équivalents, cache_key="catalogue:v1" remplace l’identité de
   toutes les captures ; la portée, la fonction et les inputs restent dans
   la clé. Ne pas utiliser cette option pour fusionner des accès différents.
+  Une entrée dont la classe est déclarée dans le script est identifiée par
+  l’objet classe : son résultat n’est réutilisé que dans cette session,
+  quelle que soit la portée. Pour le partager, déclarer la classe dans un
+  module importé ; voir MODULES.md.
 • Sans durée, pas de réutilisation après résolution. Les durées sont testées
   à la prochaine demande de cette clé, pas par minuterie. Après ttl, pendant
   stale_while_revalidate, une ancienne réponse de la même clé peut rester
-  visible, atténuée. refresh() invalide le cache de la requête ; les vues
-  déjà ouvertes dans une autre session ne sont pas repoussées en direct.
+  visible, atténuée. refresh() et invalidates=[...] n’invalident que le
+  préfixe de la portée courante dans le worker qui traite la commande (en
+  scope="user", uniquement cette identité, jamais un autre utilisateur) ;
+  aucune invalidation n’est diffusée aux autres processus (--workers > 1 ou
+  --isolate-sessions) et les vues déjà ouvertes dans une autre session ne
+  sont pas repoussées en direct. Dans ce même worker, une lecture déjà en
+  vol avant l’invalidation est détachée afin que sa réponse tardive ne
+  réécrive pas le cache local ; dans un autre worker, une lecture en vol
+  peut encore remplir son propre cache si ttl ou stale_while_revalidate
+  est positif. Stratégie de fraîcheur explicite :
+  - laisser ttl=0 et stale_while_revalidate=0 (valeurs par défaut) pour ne pas
+    réutiliser de réponses terminées. Une nouvelle demande peut encore rejoindre
+    une lecture déjà en vol ; vérifier la version à la source lors de l’écriture ;
+  - un ttl court borne la durée pendant laquelle une nouvelle demande peut
+    réutiliser une réponse comme fraîche, à compter de la fin de la lecture,
+    pas de l’écriture à la source. Si stale_while_revalidate est positif,
+    l’ancienne réponse peut être affichée pendant la relecture ;
+  - utiliser --workers 1 (sans --isolate-sessions) si une invalidation en
+    mémoire doit couvrir toutes les sessions ;
+  - pour conserver plusieurs workers et du cache, intégrer dans inputs une
+    version ou un horodatage lu à la source plutôt que supposer une
+    invalidation distribuée.
 • p.button(..., command=..., args=lambda: (valeur(),)) capture les arguments
   de la version affichée. Tant qu’un argument est en attente ou périmé, le
   bouton reste visible et désactivé. Une commande synchrone peut écrire des p.state :
   en cas d’exception avant publication, les écritures du lot sont abandonnées.
+  Dans @p.command, écrire panier.set([*panier(), article]) plutôt que
+  panier().append(article). Palier peut abandonner le set, mais ne peut pas
+  annuler une modification de la liste déjà publiée.
   Les bornes des nombres s’appliquent aussi à set(). Pour réinitialiser
   un menu multiple, p.Selection() reprend la convention empty= du contrôle.
   Si l’échec survient après un démontage irréversible, la session affiche
   une erreur au lieu de continuer sur un écran incohérent. Une commande
-  async reçoit ses arguments et éventuellement ctx ; sa valeur de retour
-  devient commande.result. pending et error sont aussi des signaux.
+  async ne peut ni lire un signal vivant (x(), x.peek()) ni modifier un état
+  (x.set(...)) : passez les entrées via args=(...), lisez une requête prête
+  par devis(), renvoyez une valeur pour la publier dans commande.result (ou
+  utilisez invalidates=[...]), et réservez une commande synchrone (def) aux
+  écritures sur p.state. pending et error sont aussi des signaux.
   Une commande peut lire une requête prête par devis(). Une commande
   async lit la version disponible au clic, même après un await. Si cette
   donnée est indispensable, préférez args=(devis,) : ce lien désactive
   le bouton tant que la valeur manque ou reste périmée.
+
+      compteur = p.state(0, key="compteur")
+
+      @p.command
+      def incrementer():
+          compteur.set(compteur() + 1)
+
+      @p.command
+      async def enregistrer(valeur):
+          return f"Enregistré : {valeur}"
+
+      p.button("Incrémenter", command=incrementer)
+      p.button("Enregistrer", command=enregistrer, args=(compteur,))
+      p.text(p.derived(lambda: enregistrer.result() or "En attente"))
   invalidates=[...] ne s’applique qu’après un succès (requêtes ou sources SQL).
   Changer de page ne coupe pas une commande acceptée : si sa vue n’existe
   plus, une notification annonce son succès ou son échec. La fermeture
@@ -338,6 +409,16 @@ Avec les colonnes du fichier de démonstration :
   de [sources] dans palier.toml, un DataFrame Pandas/Polars, une LazyFrame
   Polars ou une table Arrow. distinct renvoie une liste pour une source locale
   fixe, un signal pour un plan réactif ou un entrepôt SQL.
+• Déclarez les plans (where, select, sort, limit, group_by et mesures) hors
+  de @p.derived, jamais à l’intérieur d’un calcul dérivé ; dans @p.derived,
+  lisez un plan déjà déclaré via to_polars() ou un signal de mesure.
+• p.data("fichier.csv") lit un CSV séparé par virgules sans deviner les
+  formats de date ambigus. Pour des dates ISO, un séparateur « ; » ou des
+  décimales à virgule, prétypez explicitement avec Polars (par exemple
+  pl.scan_csv("ventes.csv", separator=";", decimal_comma=True, try_parse_dates=True))
+  ou utilisez Parquet. Pour conserver le rechargement automatique d’un CSV
+  prétypé, enveloppez raw = p.data("ventes.csv") dans
+  p.data(p.derived(lambda: raw.to_polars().with_columns(pl.col("date").str.to_date("%Y-%m-%d")))).
 • where accepte des valeurs et des signaux. p.ALL ou une sélection vide
   laisse passer toutes les lignes ; multiple=True, empty="none" permet
   d’inverser cette convention. Une liste, un ensemble ou un tuple Python
@@ -418,67 +499,155 @@ du fichier, sa taille et ses horodatages avant de réutiliser les lignes.
 Un changement détecté en cours de lecture invalide cette lecture. Un
 rechargement du programme repart avec un registre vide.
 
-Requêtes SQL : filtrer et agréger avant le transfert
----------------------------------------------------
-Installer uniquement les pilotes voulus : palier[duckdb], palier[postgres]
-ou palier[bigquery]. Exemple de sources nommées dans palier.toml :
+Sources nommées et droits sur les lignes
+----------------------------------------
+p.data accepte un chemin de fichier relatif au dossier de l’application, un
+nom déclaré dans palier.toml ou une source construite en code. palier.toml se
+place à côté de l’application. [sources] associe un nom à un CSV ou un Parquet
+local. Un fichier n’a pas de règle de lignes : toute personne qui peut ouvrir
+l’application peut le lire en entier. [warehouses.nom] déclare une table
+DuckDB, PostgreSQL ou BigQuery avec driver et table. Un même nom ne peut pas
+figurer des deux côtés.
 
+    [sources]
+    targets = "targets.csv"
 
-    [warehouses.ventes]
+    [warehouses.sales]
     driver = "duckdb"
     database = "demo.duckdb"
-    table = "ventes"
+    table = "sales"
+    user_column = "owner"
+    role_column = "team"
     max_rows = 5000
     scope = "user"
     ttl = "5m"
     swr = "30s"
 
-    [warehouses.commandes]
+    [warehouses.orders]
     driver = "postgres"
     dsn_env = "APP_POSTGRES_DSN"
-    table = "public.commandes"
-    user_column = "responsable"
-    role_column = "equipe"
+    table = "public.orders"
+    role_column = "team"
 
-    [warehouses.factures]
+    [warehouses.invoices]
     driver = "bigquery"
-    table = "mon-projet.finance.factures"
-    project = "mon-projet"
+    table = "my-project.finance.invoices"
+    project = "my-project"
     location = "EU"
     maximum_bytes_billed = 1000000000
 
-Les connexions ne s’ouvrent qu’à la demande. Les fichiers DuckDB configurés
-sont relatifs au dossier du projet. PostgreSQL lit le DSN dans l’environnement.
-BigQuery utilise les identifiants par défaut du SDK. La limite de facturation
-s’applique à chaque requête, pas à l’ensemble des interactions.
+Le chemin database de DuckDB est relatif au dossier de l’application et le
+fichier est ouvert en lecture seule. PostgreSQL lit le DSN dans la variable
+d’environnement nommée par dsn_env ; une clé dsn est refusée. BigQuery utilise
+les identifiants par défaut du SDK et applique maximum_bytes_billed à chaque
+requête, pas à l’ensemble d’une interaction. Les connexions ne s’ouvrent qu’à
+la demande.
+
+user_column garde les lignes dont la valeur est égale à l’identifiant de
+l’utilisateur. role_column garde les lignes dont la valeur est l’un de ses
+rôles. Avec les deux, une ligne doit satisfaire les deux. La comparaison est
+exacte, casse comprise. Un visiteur anonyme ne voit aucune ligne, pas plus
+qu’un utilisateur dont l’identifiant ou les rôles ne correspondent à rien. La
+règle s’applique à toute requête que Palier construit à partir de la source :
+listes de choix, mesures, graphiques, tableaux et téléchargements. where, les
+sélections et les paramètres d’URL s’y ajoutent et ne peuvent que restreindre
+le résultat ; ce ne sont pas des permissions. Une source avec une règle n’est
+jamais partagée publiquement : scope="global" devient "user". orders n’a
+qu’une règle de rôle. invoices n’en a aucune : chaque visiteur y lit ce que sa
+connexion peut lire.
+
+Pour essayer sales, installer palier[duckdb] puis exécuter ceci une fois à
+côté de palier.toml :
+
+    from pathlib import Path
+
+    import duckdb
+
+    Path("targets.csv").write_text("region,target\nNorth,120\nSouth,60\n")
+    with duckdb.connect("demo.duckdb") as db:
+        db.execute(
+            "CREATE OR REPLACE TABLE sales AS SELECT * FROM (VALUES "
+            "(1, 'alice', 'north', 'North', 100), (2, 'alice', 'south', 'South', 40), "
+            "(3, 'bob', 'north', 'North', 7), (4, 'alice', 'north', 'South', 25)"
+            ") AS t(id, owner, team, region, amount)"
+        )
+
+Enregistrer ensuite ceci dans app.py :
 
     import palier as p
 
-    ventes = p.data("ventes")
-    regions = p.bar(ventes, x="region", y="montant", select="region")
-    vue = ventes.where(region=regions.selection)
-    stats = vue.aggregate(total=p.sum("montant"), lignes=p.count())
-    p.metric("Total", stats["total"], format="EUR")
-    p.metric("Lignes", stats["lignes"])
-    details = p.table(vue.sort("id").limit(500), row_key="id")
-    p.download("Exporter ces 500 lignes au plus", data=details.filtered)
+    sales = p.data("sales")
+    region = p.select("Région", sales.distinct("region"), multiple=True, key="region")
+    local = sales.where(region=region)
+    chart = p.bar(local, x="region", y="amount", select="region")
+    view = local.where(region=chart.selection)
+    p.metric("Lignes", view.count())
+    p.metric("CA", view.sum("amount"))
+    table = p.table(view.sort("id").limit(500), row_key="id")
+    p.download("Exporter 500 lignes au plus", data=table.filtered)
+    p.table(p.data("targets"))
 
-Autre écriture : p.data(p.sql.duckdb("ventes", database="demo.duckdb")).
+Sans région sélectionnée, voici ce qu’obtient chaque identité :
+
+    Identité            Régions proposées   Lignes    CA
+    alice, rôle north   North, South             2   125
+    alice, sans rôle    aucune                   0     0
+    carol, rôle north   aucune                   0     0
+    anonyme             aucune                   0     0
+
+De sales, une personne exclue obtient un tableau, un graphique et une liste
+vides, un décompte et une somme à zéro, sans message d’erreur. Avec la valeur
+par défaut PALIER_AUTH_MODE=none, « palier run app.py » n’identifie personne :
+targets affiche quand même ses deux lignes. Identifier les
+utilisateurs en mode headers ou jwt, et mettre dans owner et team les mêmes
+identifiants et rôles que ceux reçus (voir « Identité et proxy » dans
+OPERATIONS.md). « palier export html » est anonyme aussi : il n’embarque
+aucune ligne d’une source soumise à une règle.
+
+En code, p.sql.duckdb, p.sql.postgres et p.sql.bigquery construisent une
+source sans lire palier.toml : aucune règle, limite ou option de cache de
+[warehouses.sales] ne s’y applique. Un chemin database relatif part alors du
+répertoire courant et non du dossier de l’application. Redonner ce qui est
+nécessaire :
+
+    from pathlib import Path
+
+    import palier as p
+
+    own = p.sql.duckdb(
+        "sales",
+        database=Path(__file__).with_name("demo.duckdb"),
+        policy=lambda user: {"owner": user.id},
+    )
+    p.metric("Lignes", p.data(own).count())
+
+Ici alice compte 3 lignes, carol et un visiteur anonyme 0. policy= reçoit
+l’utilisateur identifié et renvoie les valeurs autorisées par colonne. Toutes
+les colonnes doivent correspondre ; une liste autorise chacune de ses valeurs
+et une liste vide n’en autorise aucune. Elle n’est pas appelée pour un
+visiteur anonyme, qui ne voit aucune ligne.
+
+p.sql.query prend une source construite en code, pas un nom de palier.toml.
+Par exemple, p.sql.query(own, "SELECT * FROM sales") conserve la règle et
+l’applique aux lignes renvoyées par la requête : celle-ci doit renvoyer les
+colonnes de la règle, sinon la lecture échoue. La règle ne filtre pas les
+tables lues par la requête : une fenêtre, une sous-requête ou un agrégat
+calculé à ce niveau peut inclure les valeurs d’autres personnes. Limiter les
+droits du compte SQL et imposer aussi les règles de lignes côté entrepôt.
+
+Requêtes SQL : filtrer et agréger avant le transfert
+---------------------------------------------------
+Installer uniquement les pilotes voulus : palier[duckdb], palier[postgres]
+ou palier[bigquery]. Les sources SQL sont p.sql.duckdb, p.sql.postgres,
+p.sql.bigquery et les noms [warehouses.nom] de palier.toml.
+
 Les options de cache sont également acceptées par les constructeurs SQL
-et p.data("ventes", scope="user", ttl="5m", swr="30s"). Par défaut :
+et p.data("sales", scope="user", ttl="5m", swr="30s"). Par défaut :
 scope="session", ttl=0, swr=0. Deux lecteurs d’une même requête en cours
 partagent son exécution dans le périmètre choisi. Sans durée, une lecture
 ultérieure ne réutilise pas la réponse. swr est l’abréviation SQL de
 stale_while_revalidate. refresh() invalide les projections de la source
 dans ce périmètre. Réserver scope="global" aux résultats publics.
-
-Les trois constructeurs acceptent policy=lambda user: {"equipe": user.roles}
-pour ajouter une restriction à la source. user_column et role_column de la
-configuration s’appliquent ensemble. Avec une politique, une identité absente
-ou une liste de rôles autorisés vide ne donne aucune ligne. Une politique
-ramène un cache global au périmètre utilisateur. Sans politique,
-les droits sont ceux de la connexion. Les applications en production doivent
-aussi configurer les droits du compte SQL et les contrôles côté entrepôt.
 
 Les paramètres sont liés par le pilote. where, select, distinct, group_by, sort et
 limit produisent des sous-requêtes SQL. Chaque vue demande sa projection :
@@ -670,7 +839,9 @@ True
 
 • x est une référence. x() lit et enregistre une dépendance directe dans
   un calcul. x.peek() lit le dernier instantané validé hors calcul. Un test
-  « if x » sur une référence est une erreur : écrire « if x() ».
+  « if x » ou une mise en chaîne « f"{x}" » / « str(x) » sur une référence
+  lève ReactiveError : écrire « if x() » ou « f"{x()}" » dans une formule
+  (repr(x) reste disponible pour le débogage).
 • Une fonction dérivée est synchrone et sans effet de bord. Le moteur suit
   les lectures réellement effectuées, y compris dans les fonctions appelées.
   Il ne tente pas de déduire les mutations Python ni les changements de fichiers.
@@ -679,10 +850,14 @@ True
   du batch externe. Une exception dans le bloc abandonne ses écritures. Une
   erreur de calcul ou de publication après validation n'annule pas les entrées.
 • L'invalidation parcourt les dépendants. Seuls les résultats demandés sont
-  recalculés, après validation des versions de leurs entrées. À résultat égal,
-  les lecteurs en aval peuvent être conservés. Comparaison exacte par type
-  pour None, bool, int, float (bits), str et bytes. Les autres objets sont
-  traités comme modifiés, sans appeler leur égalité ni parcourir les données.
+  recalculés, après validation des versions de leurs entrées. Un résultat
+  inchangé arrête la propagation uniquement pour ces types exacts : None,
+  bool, int, str, bytes, date, float (mêmes bits), Decimal (mêmes chiffres,
+  signe et exposant) et datetime (mêmes date et heure locales, même fold
+  et même objet tzinfo). Les tuples de ces valeurs sont comparés jusqu’à
+  8 niveaux et 256 éléments au total. Les autres résultats, dont les listes,
+  les tuples plus grands et les DataFrames, sont propagés même si la formule
+  renvoie le même objet, sans appeler leur égalité ni parcourir les données.
 • watch lie une feuille au périmètre en cours. Les calculs observés se
   stabilisent avant livraison des changements dans l'ordre des abonnements.
   Un observateur ne peut pas écrire dans le graphe pendant cette livraison.
@@ -749,7 +924,10 @@ exportées : vérifier leur périmètre avant diffusion. Tri et recherche sont
 locaux ; ni les boutons de commande ni les téléchargements serveur ne
 s’exécutent hors ligne. Les figures Plotly incluent leur moteur JavaScript
 dans le document. Le mode --strict refuse aussi les avertissements de
-réduction des courbes au-delà de 4 000 positions.
+réduction des courbes au-delà de 4 000 positions, les composants personnalisés
+p.component sans argument fallback= (chaîne ou signal de texte de repli) et les
+images Markdown et les liens relatifs à l’application, dont la destination
+est perdue hors ligne.
 
 Diagnostic
 ----------

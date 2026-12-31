@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..dataset.decimals import portable, storage_schema
+from ..tables import is_duckdb_timestamp
 from ._filters import decimal_key, numeric_text, predicates
 from .jobs import Context
 from .results import (
@@ -30,6 +31,31 @@ from .results import (
 )
 from .screen import Props
 from .spool import Snapshot, Spool
+
+
+def _check_excel_temporal(column: Any, field: pa.Field) -> None:
+    """Compare raw extrema: Python dates cannot even decode the infinite sentinels."""
+    import pyarrow.compute as pc
+
+    kind = column.type
+    bounds = pc.min_max(column)
+    if not bounds["min"].is_valid:
+        return
+    lo, hi = bounds["min"].value, bounds["max"].value
+    if is_duckdb_timestamp(field) and (lo == -(2**63 - 1) or hi == 2**63 - 1):
+        raise _ExcelLimit
+    if not pa.types.is_date32(kind):
+        unit = "ms" if pa.types.is_date64(kind) else kind.unit
+        day = 86_400 * {"s": 1, "ms": 1000, "us": 10**6, "ns": 10**9}[unit]
+        if pa.types.is_time(kind):
+            if lo < 0 or hi >= day:
+                raise _ExcelLimit
+            return
+        lo, hi = lo // day, hi // day
+    # Arrow Rust's chrono formatter accepts years -262143..262142.
+    # Bounds are Unix epoch days, inclusive below, exclusive above.
+    if lo < -96_465_292 or hi >= 95_026_237:
+        raise _ExcelLimit
 
 
 class File:
@@ -56,7 +82,7 @@ class File:
 
         if self.rows >= 1_048_576 or len(self.schema) - 1 > 16_384:
             raise _ExcelLimit
-        text = []
+        checked = []
         for field in self.schema:
             if field.name == POSITION:
                 continue
@@ -69,8 +95,11 @@ class File:
                 pa.types.is_string(kind)
                 or pa.types.is_large_string(kind)
                 or str(kind) == "string_view"
+                or pa.types.is_date(kind)
+                or pa.types.is_timestamp(kind)
+                or pa.types.is_time(kind)
             ):
-                text.append(field.name)
+                checked.append(field.name)
             elif not (
                 pa.types.is_boolean(kind)
                 or pa.types.is_integer(kind)
@@ -80,14 +109,19 @@ class File:
                 or pa.types.is_null(kind)
             ):
                 raise _ExcelLimit
-        if not text:
+        if not checked:
             return
         with pq.ParquetFile(self.path) as file:
-            for batch in file.iter_batches(batch_size=TILE, columns=text):
+            for batch in file.iter_batches(batch_size=TILE, columns=checked):
                 if stopped.is_set():
                     raise ValueError("Cancelled")
-                for column in batch.columns:
-                    check_excel_text(column)
+                for name, column in zip(checked, batch.columns, strict=True):
+                    if pa.types.is_dictionary(column.type):
+                        column = column.dictionary_decode()
+                    if pa.types.is_temporal(column.type):
+                        _check_excel_temporal(column, self.schema.field(name))
+                    else:
+                        check_excel_text(column)
 
     def read(self, offset: int, limit: int) -> Any:
         end = min(offset + limit, self.rows)
@@ -134,7 +168,8 @@ class DuckDBResult(ResultHandle):
                 )
                 writer.write_table(portable(table, storage), row_group_size=TILE)
                 start = end
-        self.base = File(sink.snapshot, indexed if storage != indexed else None)
+        logical = indexed if storage != indexed or any(map(is_duckdb_timestamp, indexed)) else None
+        self.base = File(sink.snapshot, logical)
         if key:
             with import_module("duckdb").connect() as con:
                 checked = con.execute(

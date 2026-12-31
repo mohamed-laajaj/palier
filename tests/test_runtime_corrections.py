@@ -20,7 +20,7 @@ def test_division_does_not_round_each_decimal_or_divide_by_zero(mount, engine):
         import polars as pl
         from decimal import Decimal
         d=p.data(pl.DataFrame({
-            "ca": [Decimal("2.00")]*762 + [Decimal("1259.46"),Decimal("1"),Decimal("1")],
+            "ca": [Decimal("2.00")]*762 + [Decimal("1259.46"),Decimal("1.00"),Decimal("1.00")],
             "nb":[3]*762+[1,0,None], "ok":[True,False]+[None]*763,
         },schema_overrides={"ca":pl.Decimal(12,2)}))
     """

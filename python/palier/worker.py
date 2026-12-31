@@ -2,23 +2,30 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib
+import importlib.machinery
 import json
 import os
 import queue
+import signal
 import struct
 import sys
 import threading
 import time
-import traceback
 import uuid
 from pathlib import Path
+from types import CodeType
 from typing import Any, BinaryIO
+from weakref import WeakSet
 
+from .config import load_project
 from .dataset.parquet import source_revision as _file_revision
+from .diagnostics import Journal, claim, observing, report, without_frames
 from .errors import PalierError
-from .knobs import env_bool, env_int, env_str
+from .knobs import env_bool, env_str, resolve_isolation, validate_worker_env
+from .reactive.identity import APP_MODULE_PREFIX
 from .ui.jobs import WorkerLoop
-from .ui.screen import error_props
 from .ui.session import Program, ReactiveSession
 from .user import UserContext
 from .wire import _clean_utf8, _plain
@@ -70,17 +77,23 @@ class Runner(threading.Thread):
         on_exit=None,
         restore=None,
         query=None,
+        journal: Journal | None = None,
+        stopping: threading.Event | None = None,
     ):
         super().__init__(daemon=True, name=f"session-{sid[:6]}")
         self.sid, self.pipe = sid, pipe
         self._on_exit = on_exit
         self._closed = threading.Event()
+        self._stopping = stopping or threading.Event()
         self._telemetry_log = telemetry_log
         self.trace_id: str | None = trace_id
         self.inbox: queue.Queue = queue.Queue(maxsize=512)
+        self._journal = journal
+        # Loopback alone does not prove development: a proxy can sit in front.
+        self._inspect = env_bool("PALIER_INSPECT")
         self.session = ReactiveSession(
             program, self._emit, user=user, on_watch_file=on_watch_file,
-            wake=self._wake, inspect=env_bool("PALIER_INSPECT"), restore=restore, query=query,
+            wake=self._wake, inspect=self._inspect, restore=restore, query=query,
         )
         self.generation = uuid.uuid4().hex
         self.revision = 0
@@ -89,7 +102,7 @@ class Runner(threading.Thread):
         self._input_floor = 0
         self._event_id: str | None = None
         from .ui.remote import RemoteReads
-        self.reads = RemoteReads(self._emit)
+        self.reads = RemoteReads(self._emit, self._observe)
 
     def _wake(self) -> None:
         self.enqueue("ready", None)
@@ -98,12 +111,26 @@ class Runner(threading.Thread):
         blob = op.get("blob") or b""
         return self.pipe.send({**{k: v for k, v in op.items() if k != "blob"}, "sid": self.sid}, blob)
 
+    def _observe(self, error: BaseException, element: str = "") -> None:
+        """Once per failure, whatever the number of elements that show it."""
+        failure = claim(error)
+        if failure is None:
+            return
+        if self._journal is not None:
+            self._journal.record(**failure.record)
+        if failure.detail:
+            print(failure.detail, end="", file=sys.stderr, flush=True)
+        # The server only counts it. The supervisor of isolated sessions also
+        # writes the line, so that one failure does not fill the journal per visitor.
+        self._emit({"op": "app_error", **failure.record})
+
     def enqueue(self, kind: str, payload: Any) -> bool:
         """Bound queued work. Never merge intents with different revisions."""
         with self.inbox.mutex:
             q = self.inbox.queue
             cap = self.inbox.maxsize
-            if cap <= 0 or len(q) < cap:
+            # One shutdown fence per session, always behind admitted events.
+            if cap <= 0 or len(q) < cap or (len(q) == cap and kind == "drain"):
                 q.append((kind, payload))
                 self.inbox.unfinished_tasks += 1
                 self.inbox.not_empty.notify()
@@ -188,6 +215,14 @@ class Runner(threading.Thread):
                 pass  # ok: runner will observe self._closed on next wakeup
 
     def run(self) -> None:
+        with observing(self._observe):
+            try:
+                self._run()
+            except BaseException as exc:  # noqa: BLE001 - the default thread hook would print the message
+                report(exc)
+
+    def _run(self) -> None:
+        draining = False
         try:
             if not self._closed.is_set():
                 self._timed(self.session.run)
@@ -216,8 +251,15 @@ class Runner(threading.Thread):
                     self.session.pause()
                 elif kind == "resume" and (value is not None or self.session.last_cancelled or self.session.paused):
                     self._timed(self.session.resume, value)
-                elif kind == "reload":
+                elif kind == "reload" and not self._stopping.is_set():
                     self._timed(self.session.reload, value)
+                elif kind == "drain":
+                    draining = True
+                if draining and not self._command_pending():
+                    # The normal ready path delivers async results before this
+                    # acknowledgement. It is not a receipt for a remote effect.
+                    self._emit({"op": "drained"})
+                    draining = False
         finally:
             try:
                 self.session.program.broker.worker.submit(self.reads.close)
@@ -225,6 +267,18 @@ class Runner(threading.Thread):
             finally:
                 if self._on_exit is not None:
                     self._on_exit(self.sid, self)
+
+    def _command_pending(self) -> bool:
+        screen = self.session.screen
+        if screen is None:
+            return False
+        # Only commands launch jobs with an intent. Queries and live streams
+        # must not keep an otherwise idle session alive for the whole grace.
+        with screen.jobs.lock:
+            return any(
+                ticket.flight is not None and ticket.flight.ctx.intent_id is not None
+                for ticket in screen.jobs.active
+            )
 
     def _upload(self, message: dict, blob: bytes) -> None:
         from .ui.extras import UploadedFile
@@ -251,9 +305,9 @@ class Runner(threading.Thread):
         start = time.perf_counter()
         try:
             action(*args)
-        except Exception:  # noqa: BLE001 - contain app failures in this session
+        except Exception as exc:  # noqa: BLE001 - contain app failures in this session
             self.session.last_cancelled = True
-            traceback.print_exc()
+            report(exc)
         finally:
             base = self.revision
             if not self.session.last_cancelled:
@@ -339,16 +393,188 @@ def is_local_project_file(path: Path, project_root: Path) -> bool:
     return path.suffix == ".py" and path.is_file() and _project_path(path, project_root)
 
 
+_DIGEST_MAX_BYTES = 256 * 1024
+_Meta = tuple[int, int, int, int, int]
+_Revision = tuple[_Meta, bytes | None] | None
+_UNSTABLE_META: _Meta = (-1, -1, -1, -1, -1)
+
+
+def _is_local_py(path: Path, project_root: Path) -> bool:
+    return path.suffix == ".py" and _project_path(path, project_root)
+
+
+def _source_meta(path: Path) -> _Meta | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _bytes_digest(data: bytes) -> bytes | None:
+    if len(data) > _DIGEST_MAX_BYTES:
+        return None
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def _source_digest(path: Path, size: int) -> bytes | None:
+    if size > _DIGEST_MAX_BYTES:
+        return None
+    try:
+        with path.open("rb") as source:
+            data = source.read(_DIGEST_MAX_BYTES + 1)
+    except OSError:
+        return None
+    return _bytes_digest(data)
+
+
+def _compiled_revision(
+    size: int,
+    digest: bytes | None,
+    meta_before: _Meta | None,
+    meta_after: _Meta | None,
+) -> _Revision:
+    """Bind the watch baseline to the bytes actually compiled, even across a concurrent save."""
+    if meta_before is not None and meta_before == meta_after:
+        return meta_before, digest
+    meta: _Meta = (-1, -1, size, -1, -1) if digest is not None else _UNSTABLE_META
+    return meta, digest
+
+
+def _source_revision(path: Path) -> _Revision:
+    """Stat metadata plus a bounded initial digest for lazy content checks."""
+    meta = _source_meta(path)
+    if meta is None:
+        return None
+    return meta, _source_digest(path, meta[2])
+
+
+class _LiveSource(importlib.machinery.SourceFileLoader):
+    """Load watched source even when size and mtime match a stale .pyc."""
+
+    def get_code(self, fullname: str) -> CodeType:
+        abs_path = Path(os.path.abspath(self.path))
+        meta_before = _source_meta(abs_path)
+        try:
+            data = self.get_data(self.path)
+        except OSError:
+            _IMPORT_WATCHER.record_missing(abs_path)
+            raise
+        meta_after = _source_meta(abs_path)
+        rev = _compiled_revision(len(data), _bytes_digest(data), meta_before, meta_after)
+        _IMPORT_WATCHER.record_compiled(abs_path, rev)
+        return self.source_to_code(data, self.path)
+
+
+class _ImportWatcher:
+    """Record revisions of the exact local module bytes compiled, before the first poll."""
+
+    def __init__(self) -> None:
+        self._workers: WeakSet[Worker] = WeakSet()
+        self._lock = threading.Lock()
+        self._local = threading.local()
+
+    def register(self, worker: Worker) -> None:
+        with self._lock:
+            self._workers.add(worker)
+            if self not in sys.meta_path:
+                try:
+                    idx = sys.meta_path.index(importlib.machinery.PathFinder)
+                except ValueError:
+                    idx = len(sys.meta_path)
+                sys.meta_path.insert(idx, self)
+
+    def record_compiled(self, abs_path: Path, revision: _Revision) -> None:
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            if worker.watching and _is_local_py(abs_path, worker._watch_root):
+                worker._record_import(abs_path, revision)
+
+    def record_missing(self, abs_path: Path) -> None:
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            if worker.watching and _is_local_py(abs_path, worker._watch_root):
+                worker._record_missing_import(abs_path)
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if getattr(self._local, "active", False):
+            return None
+        with self._lock:
+            if not self._workers:
+                return None
+            workers = list(self._workers)
+        self._local.active = True
+        try:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        finally:
+            self._local.active = False
+        if spec is None or not spec.has_location or not spec.origin or not spec.origin.endswith(".py"):
+            return spec
+        abs_path = Path(os.path.abspath(spec.origin))
+        matched = [w for w in workers if w.watching and is_local_project_file(abs_path, w._watch_root)]
+        if not matched:
+            return spec
+        if type(spec.loader) is importlib.machinery.SourceFileLoader:
+            spec.loader = _LiveSource(fullname, spec.origin)
+        else:
+            rev = _source_revision(abs_path)
+            for worker in matched:
+                worker._record_import(abs_path, rev)
+        return spec
+
+
+_IMPORT_WATCHER = _ImportWatcher()
+
+
 class Worker:
     def __init__(self, path: Path, pipe: Pipe):
         self.path, self.pipe = path, pipe
-        self.watching = "PALIER_WATCH" not in os.environ or env_bool("PALIER_WATCH")
+        self.watching = env_bool("PALIER_WATCH", default=True)
         self.telemetry_log = env_str("PALIER_TELEMETRY_LOG")
+        self.journal = None if env_bool("PALIER_ISOLATED_CHILD") else Journal()
+        self._watch_root = self.path.parent.resolve()
+        self._module_paths: dict[str, tuple[str, Path | None]] = {}
+        self._watch_lock = threading.Lock()
+        self._imported_revisions: dict[Path, _Revision] = {}
+        self._absent_modules: set[Path] = set()
         self._extra_watched: dict[Path, tuple[int, ...] | None] = {}
         self.runners: dict[str, Runner] = {}
+        self._stopping = threading.Event()
         self._restarting = threading.Lock()
         self._async_worker = WorkerLoop()
-        self.program = Program.load(path, worker=self._async_worker)
+        self.program, self._entry_revision = self._load_program()
+        if self.watching:
+            _IMPORT_WATCHER.register(self)
+
+    def _load_program(self) -> tuple[Program, _Revision]:
+        """Compile the entry script once and bind the watch revision to those exact bytes."""
+        revision: _Revision = None
+
+        def read_source(path: Path) -> str:
+            nonlocal revision
+            before = _source_meta(path)
+            raw = path.read_bytes()
+            # Use the exact bytes, including CRLF, not a second disk read.
+            revision = _compiled_revision(len(raw), _bytes_digest(raw), before, _source_meta(path))
+            return raw.decode("utf-8")
+
+        program = Program.load(self.path, worker=self._async_worker, read_source=read_source if self.watching else None)
+        return program, revision
+
+    def _record_import(self, path: Path, revision: _Revision) -> None:
+        with self._watch_lock:
+            self._imported_revisions[path] = revision
+            self._absent_modules.discard(path)
+
+    def _record_missing_import(self, path: Path) -> None:
+        with self._watch_lock:
+            self._absent_modules.add(path)
+
+    def _snapshot_imported(self) -> list[tuple[Path, _Revision]]:
+        with self._watch_lock:
+            return list(self._imported_revisions.items())
 
     def watch_file(self, path: Path) -> None:
         if not self.watching:
@@ -363,12 +589,24 @@ class Worker:
     def _restart(self) -> None:
         """A new revision owns a fresh query broker and a new tree per session."""
         with self._restarting:
+            if self._stopping.is_set():
+                return
             self._evict_local_modules()
+            self._module_paths.clear()
+            with self._watch_lock:
+                self._absent_modules.update(self._imported_revisions)
+                self._absent_modules = {p for p in self._absent_modules if not p.is_file()}
+                self._imported_revisions.clear()
+            # Adopt the current inputs before remounting. Otherwise an edit
+            # to a watched data file would keep triggering the same reload.
+            for path in list(self._extra_watched):
+                self._extra_watched[path] = _file_revision(path)
             try:
-                self.program = Program.load(self.path, worker=self._async_worker)
+                self.program, self._entry_revision = self._load_program()
             except (ValueError, OSError) as exc:
                 # A bad edit must stop serving the old data, not the watcher.
-                self.program = Program(self.path, self.program.project, None, error_props(exc))
+                self.program = Program(self.path, self.program.project, None, without_frames(exc))
+                self._entry_revision = _source_revision(self.path) if self.watching else None
             self.pipe.send({"op": "invalidate", "sid": "*"})
             for runner in list(self.runners.values()):
                 runner.inbox.put(("reload", self.program))
@@ -379,6 +617,10 @@ class Worker:
 
     def handle(self, message: dict, blob: bytes = b"") -> None:
         sid, kind = message["sid"], message["type"]
+        if kind == "drain":
+            # Stop reloads now, including ones already in a session queue.
+            # The FIFO fence below still waits behind all admitted actions.
+            self._stopping.set()
         if kind == "invalidate":
             # A sibling worker already notified Rust. Do not echo the broadcast.
             return
@@ -411,6 +653,8 @@ class Worker:
                 trace_id=message.get("trace_id"),
                 on_exit=self._on_runner_exit,
                 query=message.get("query"),
+                journal=self.journal,
+                stopping=self._stopping,
                 restore=message.get("restore") if env_bool("PALIER_WORKER_CHECKPOINT") else None,
             )
             self.runners[sid].start()
@@ -419,6 +663,9 @@ class Worker:
             if kind == "close":
                 del self.runners[sid]
                 runner.mark_closed()
+                return
+            if kind == "drain":
+                runner.enqueue("drain", None)
                 return
             if kind == "chat_stop":
                 screen = runner.session.screen
@@ -451,16 +698,12 @@ class Worker:
         """Track the project config, script, themes and local imports."""
         # Cache negative lookups too: almost all modules live in the venv.
         # Do not keep module objects alive, or accumulate unloaded names.
-        if not hasattr(self, "_watch_root"):
-            self._watch_root = self.path.parent.resolve()
-            self._module_paths: dict[str, tuple[str, Path | None]] = {}
         root = self._watch_root
         config = root / "palier.toml"
         files: dict[Path, int | tuple[int, ...] | None] = {}
-        try:
-            files[self.path] = self.path.stat().st_mtime_ns
-        except OSError:
-            pass
+        entry_meta = _source_meta(self.path)
+        if entry_meta is not None:
+            files[self.path] = entry_meta
         for candidate in list(self._extra_watched):
             # Same replacement detection as named sources, including a file
             # created after the first unsuccessful mount.
@@ -473,7 +716,6 @@ class Worker:
                 # The Studio frame previews the saved CSS itself. A theme
                 # change must not re-run the script or discard its selection.
                 # Still reload on data changes and invalid configurations.
-                from .config import load_project
                 try:
                     project = load_project(self.path)
                     files[config] = hash((project.sources, project.warehouses))
@@ -487,6 +729,9 @@ class Worker:
         for name in self._module_paths.keys() - modules.keys():
             del self._module_paths[name]
         for name, module in modules.items():
+            if name.startswith(APP_MODULE_PREFIX):
+                # The entry is watched separately and may be absent during an atomic save.
+                continue
             filename = getattr(module, "__file__", None)
             if not isinstance(filename, str) or not filename:
                 self._module_paths.pop(name, None)
@@ -501,19 +746,25 @@ class Worker:
             else:
                 path = cached[1]
             if path is not None:
-                files[path] = _file_revision(path)
+                files[path] = _source_meta(path)
+        # Failed imports are removed from sys.modules, including syntax errors.
+        with self._watch_lock:
+            missing = (self._absent_modules | self._imported_revisions.keys()) - files.keys()
+        for path in missing:
+            files[path] = _source_meta(path)
         return files
 
     def _evict_local_modules(self) -> None:
-        """Remove local project modules/packages from `sys.modules` so reload imports fresh code."""
+        """Evict local modules, but never delete an application-provided cache path."""
         root = self.path.parent.resolve()
         to_drop: list[str] = []
         for name, mod in list(sys.modules.items()):
-            if name in ("__main__", "palier") or name.startswith("palier."):
+            if name in ("__main__", "palier") or name.startswith(("palier.", APP_MODULE_PREFIX)):
                 continue
             mod_file = getattr(mod, "__file__", None)
-            if mod_file:
-                if is_local_project_file(Path(mod_file), root):
+            if isinstance(mod_file, str) and mod_file:
+                abs_path = Path(os.path.abspath(mod_file))
+                if _is_local_py(abs_path, root):
                     to_drop.append(name)
                 continue
             # Only namespace packages lack __file__. Never evict a shared
@@ -523,6 +774,7 @@ class Worker:
                 to_drop.append(name)
         for name in to_drop:
             sys.modules.pop(name, None)
+        importlib.invalidate_caches()
 
     def watch(self) -> None:
         """Reload every session when the script, config, or any imported local module changes on disk."""
@@ -530,30 +782,78 @@ class Worker:
             project = self.program.project
             return tuple(_file_revision(Path(project.root) / file) for _, file in project.sources)
 
-        seen = self._watched_snapshot()
-        seen.update(self._extra_watched)
+        def baseline() -> tuple[
+            dict[Path, int | tuple[int, ...] | None],
+            dict[Path, bytes],
+            dict[Path, _Revision],
+        ]:
+            snap = self._watched_snapshot()
+            digests: dict[Path, bytes] = {}
+            adopted: dict[Path, _Revision] = {}
+            if self._entry_revision is not None:
+                snap[self.path] = self._entry_revision[0]
+                if self._entry_revision[1] is not None:
+                    digests[self.path] = self._entry_revision[1]
+            else:
+                snap.setdefault(self.path, None)
+            snap.update(self._extra_watched)
+            for path, revision in self._snapshot_imported():
+                if path in snap and revision is not None:
+                    adopted[path] = revision
+                    snap[path] = revision[0]
+                    if revision[1] is not None:
+                        digests[path] = revision[1]
+            return snap, digests, adopted
+
+        seen, digests, adopted = baseline()
         inputs = revisions()
         while True:
             time.sleep(WATCH_EVERY)
+            if self._stopping.is_set():
+                return
             try:
                 now = self._watched_snapshot()
                 if not now or self.path not in now:
                     continue  # editors replace files atomically: wait for it to return
-                # A session can open and its file be replaced between two
-                # polls. Compare first sightings with the pre-read revision.
+                # Compare newly observed files and newly imported local modules
+                # against the revision actually read/imported rather than this poll's stat.
                 for path, revision in list(self._extra_watched.items()):
                     if path in now:
                         seen.setdefault(path, revision)
-                # Detect modified mtimes OR removed watched files (newly imported files just join `seen`).
-                changed = any(
-                    (p not in now) or (now[p] != mtime)
-                    for p, mtime in seen.items()
-                )
+                for path, imported_rev in self._snapshot_imported():
+                    if path in now and imported_rev is not None and adopted.get(path) != imported_rev:
+                        adopted[path] = imported_rev
+                        seen[path] = imported_rev[0]
+                        if imported_rev[1] is not None:
+                            digests[path] = imported_rev[1]
+                        else:
+                            digests.pop(path, None)
+                changed = False
+                for path, rev in list(seen.items()):
+                    if path not in now:
+                        changed = True
+                        break
+                    cur = now[path]
+                    if cur == rev:
+                        continue
+                    old_digest = digests.get(path)
+                    if old_digest is not None and isinstance(cur, tuple) and len(cur) == 5:
+                        if isinstance(rev, tuple) and len(rev) == 5 and cur[2] != rev[2]:
+                            changed = True
+                            break
+                        new_digest = _source_digest(path, cur[2])
+                        if new_digest == old_digest:
+                            seen[path] = cur
+                            continue
+                    changed = True
+                    break
                 latest = revisions()
-                seen = now
                 if changed or inputs != latest:
                     self._restart()
+                    seen, digests, adopted = baseline()
                     inputs = revisions()
+                else:
+                    seen = now
             except OSError:
                 continue  # editors replace files: it will be back
 
@@ -597,19 +897,44 @@ def read_frame(source: BinaryIO) -> tuple[dict, bytes] | None:
 
 
 def _isolate_sessions() -> bool:
-    if os.environ.get("PALIER_ISOLATE_SESSIONS", "").strip():
-        return env_bool("PALIER_ISOLATE_SESSIONS")
-    return env_int("PALIER_RUN_TIMEOUT_S") > 0
+    return resolve_isolation()
 
 
 def main() -> None:
     os.environ.setdefault("MPLBACKEND", "Agg")
     path = Path(sys.argv[1]).resolve()
-    # Frames own the real stdout. Whatever the app prints goes to the console.
-    pipe = Pipe(os.fdopen(os.dup(1), "wb"))
-    os.dup2(2, 1)
+    # Only this invocation belongs to a supervisor. An app may launch another
+    # Palier process with the very same environment; it needs its own policy.
+    supervised = sys.argv[2:] == ["--isolated-child"]
+    if supervised:
+        sys.argv.pop()
+    else:
+        os.environ.pop("PALIER_ISOLATED_CHILD", None)
+    # Keep both frame streams private before loading any application code.
+    # Redirect fd 0 itself so input() gets EOF and subprocesses do too.
+    # Daemon session threads can still own the writer when control ends. Closing
+    # it here would wait for them, or flush to a peer that is already gone.
+    target = os.fdopen(os.dup(1), "wb")
+    with os.fdopen(os.dup(0), "rb") as source:
+        # Duplicates of standard handles can be inheritable on Windows.
+        os.set_inheritable(source.fileno(), False)
+        os.set_inheritable(target.fileno(), False)
+        with open(os.devnull, "rb") as empty:
+            os.dup2(empty.fileno(), 0)
+        os.dup2(2, 1)  # Whatever the app prints goes to the console.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(line_buffering=True)
+        _serve(path, source, Pipe(target), supervised=supervised)
+
+
+def _serve(path: Path, source: BinaryIO, pipe: Pipe, *, supervised: bool) -> None:
+    try:
+        isolated = validate_worker_env()
+    except ValueError as err:
+        print(f"palier worker: {err}", file=sys.stderr, flush=True)
+        sys.exit(2)
     sys.path.insert(0, str(path.parent))
-    if _isolate_sessions():
+    if isolated and not supervised:
         from .isolation import Supervisor
 
         supervisor = Supervisor(path, pipe)
@@ -620,10 +945,15 @@ def main() -> None:
         handle = worker.handle
         if worker.watching:
             threading.Thread(target=worker.watch, daemon=True, name="watch").start()
-    if env_bool("PALIER_WORKER_HELLO"):
+    hello = env_bool("PALIER_WORKER_HELLO")
+    if hello or supervised:
+        # A foreground server and its workers may receive the same console
+        # interrupt. Let the server order shutdown through the control pipe.
+        signal.signal(signal.SIGINT, lambda *_: None)
+    if hello:
         pipe.send({"op": "ready", "sid": "*"})
     try:
-        while (frame := read_frame(sys.stdin.buffer)) is not None:
+        while (frame := read_frame(source)) is not None:
             handle(*frame)
     finally:
         if supervisor is not None:

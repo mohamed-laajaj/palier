@@ -4,7 +4,7 @@ import { Conversations } from "./chat.js";
 import { Views, filterFeedback, inspectExecution } from "./native.js";
 import { plotAdapter } from "./plot_adapter.js";
 import { chart, sparkline } from "./chart.js";
-import { french, h, inline, markdown, metricNumber } from "./dom.js";
+import { french, h, inline, markdown, metricDelta, metricNumber } from "./dom.js";
 import { sidebarMode } from "./layout.js";
 import { table } from "./table.js";
 import { widgets } from "./widgets.js";
@@ -13,34 +13,211 @@ const roots = { main: document.getElementById("main"), sidebar: document.getElem
 const elements = new Map(); // id -> { data, view: { node, body?, update?, arrange? } }
 let socket = null;
 let sid = null;
-try { sid = sessionStorage.getItem("palier-session:" + location.pathname); } catch { /* storage disabled */ }
-let retry = 0;
-let needsStateReplay = false;
-const unsent = {};
+let replayContext = null;
+let contextVerified = false;
+let memoryOnly = false;
+let contextEpoch = 0;
+const SESSION_KEY = "palier-session:" + location.pathname;
 const WIDGET_CACHE_KEY = `palier-widget-state:${location.pathname}`;
+const REPLAY_CONTEXT_KEY = `palier-replay-context:${location.pathname}`;
+const REPLAY_CONTEXT_RE = /^[0-9a-f]{64}$/;
+try { sid = sessionStorage.getItem(SESSION_KEY); } catch { /* storage disabled */ }
+try { replayContext = sessionStorage.getItem(REPLAY_CONTEXT_KEY); } catch { /* storage disabled */ }
+let retry = 0;
+let connectEpoch = 0;
+let reconnectTimer = null;
+let needsStateReplay = false;
+let restoreUnsent = false;
+const unsent = {};
+const offlineContracts = new Map();
 const REPLAYABLE = new Set(["selectbox", "multiselect", "slider", "number_input", "toggle", "text_input", "date_input", "text_area", "date_range"]);
+
+function validReplayContext(value) {
+  return typeof value === "string" && REPLAY_CONTEXT_RE.test(value);
+}
+
+function readStoredReplayContext() {
+  try {
+    return { ok: true, value: sessionStorage.getItem(REPLAY_CONTEXT_KEY) };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
 
 function canReplay(entry) {
   const data = entry?.data;
-  return data?.widget && REPLAYABLE.has(data.kind) && data.props.replayable !== false && !data.props.disabled;
+  return data?.widget && REPLAYABLE.has(data.kind) && data.props.replayable !== false &&
+    !data.props.disabled && !data.props.form && !data.props.submit;
 }
 
 function savedWidgetState() {
-  try { return JSON.parse(sessionStorage.getItem(WIDGET_CACHE_KEY) || "{}"); } catch { return {}; }
+  try {
+    if (!contextVerified || sessionStorage.getItem(REPLAY_CONTEXT_KEY) !== replayContext) return {};
+    const saved = JSON.parse(sessionStorage.getItem(WIDGET_CACHE_KEY) || "{}");
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  } catch { return {}; }
 }
 
 function canRestore(entry) {
-  // URL fields are restored by the server from the current link.
+  // URL fields may be queued in memory, but must never override a link on page load.
   return canReplay(entry) && !entry.data.props.url_bound;
 }
 
-function rememberWidgetValue(id, value) {
-  if (!canRestore(elements.get(id))) return;
+function rememberOfflineContract(id) {
+  const {data} = elements.get(id);
+  offlineContracts.set(id, {contract: editContract(data), url: data.props.url_bound});
+}
+
+function discardPreviousLink() {
+  // An edit may also be waiting in the view queue, behind a running calculation.
+  const discarded = new Set();
+  for (const values of [unsent, views.outgoing[0] || {}]) for (const id of Object.keys(values)) {
+    if (!offlineContracts.get(id)?.url && !elements.get(id)?.data.props.url_bound) continue;
+    delete values[id];
+    offlineContracts.delete(id);
+    discarded.add(id);
+  }
+  for (const id of discarded) {
+    const entry = elements.get(id);
+    // A link back to the committed value changes nothing on the server, so no echo would correct the field.
+    entry?.view.update?.(entry.data.props, true);
+  }
+  // A URL-bound slider whose first tick already left may still hold a delayed
+  // tick in throttled(); cancel it so it cannot override this navigation.
+  for (const [id, entry] of elements) {
+    if (!discarded.has(id) && entry.data.props.url_bound) entry.view.cancelPending?.();
+  }
+}
+
+function preserveReplayable(values) {
+  if (!contextVerified || !values) return;
+  for (const [id, value] of Object.entries(values)) {
+    if (canReplay(elements.get(id)) && !Object.hasOwn(unsent, id)) {
+      unsent[id] = value;
+      rememberOfflineContract(id);
+    }
+  }
+}
+
+// A reload loses the in-memory queue, but a live session must not be
+// overwritten with already transmitted edits. Store only pending IDs and
+// their input contracts next to the values, in the same atomic storage write.
+const PENDING_EDITS = "__palier_unsent__";
+function editContract({kind, props}) {
+  return JSON.stringify([kind, Array.isArray(props.value), ...VALUE_CONSTRAINTS
+    .filter(key => key !== "options").map(key => props[key])]);
+}
+
+function acceptsOptions(entry, value) {
+  const options = entry?.data.props.options;
+  return !Array.isArray(options) || [value].flat().every(item => options.includes(item));
+}
+
+function acceptsPending(entry, value, contract) {
+  return canReplay(entry) && editContract(entry.data) === contract && acceptsOptions(entry, value);
+}
+
+function warnUnrestored() {
+  showToast(french() ? "Certains filtres n’ont pas pu être restaurés. Vérifiez vos valeurs."
+    : "Some filters could not be restored. Check your values.", "⚠");
+}
+
+function dropObsoleteEdits() {
+  let dropped = false;
+  for (const [id, value] of Object.entries(unsent)) {
+    if (id === "__palier_popstate__") continue;
+    const entry = elements.get(id);
+    // A subsequent edit can intentionally override the navigation even
+    // when it happens to match the old screen.
+    const overridesLink = unsent.__palier_popstate__ && entry?.data.props.url_bound;
+    if (!acceptsPending(entry, value, offlineContracts.get(id)?.contract)) {
+      delete unsent[id];
+      dropped = true;
+    } else if (!overridesLink && JSON.stringify(entry.data.props.value) === JSON.stringify(value)) {
+      delete unsent[id];
+    }
+  }
+  offlineContracts.clear();
+  return dropped;
+}
+
+function storeWidgetState(saved) {
   try {
-    const cur = savedWidgetState();
-    cur[id] = value;
-    sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(cur));
-  } catch { /* ignore storage quota */ }
+    if (!contextVerified || sessionStorage.getItem(REPLAY_CONTEXT_KEY) !== replayContext) return;
+    sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(saved));
+  } catch { /* quota or storage disabled */ }
+}
+
+function rememberWidgetValue(id, value) {
+  const entry = elements.get(id);
+  if (!contextVerified || !canRestore(entry)) return;
+  const saved = savedWidgetState();
+  saved[id] = value;
+  if (Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) {
+    saved[PENDING_EDITS] = { ...saved[PENDING_EDITS], [id]: editContract(entry.data) };
+  }
+  storeWidgetState(saved);
+}
+
+function markTransmitted(payload) {
+  if (!contextVerified) return;
+  const saved = savedWidgetState(), pending = saved[PENDING_EDITS];
+  if (!pending || typeof pending !== "object") return;
+  for (const id of Object.keys(payload)) delete pending[id];
+  if (!Object.keys(pending).length) delete saved[PENDING_EDITS];
+  storeWidgetState(saved);
+}
+
+function purgeIdentityState(nextContext = null) {
+  // Advance the epoch and detach/destroy views before blurring so any
+  // synchronous change event from a focused input cannot emit into the next context.
+  contextEpoch++;
+  contextVerified = false;
+  needsStateReplay = restoreUnsent = false;
+  historyIntent = null;
+  offlineContracts.clear();
+  for (const id of Object.keys(unsent)) delete unsent[id];
+  drafts.clear();
+  views.reset(null);
+  feedback.reset();
+  memoryOnly = false;
+  // Do not associate a new identity with stale data if the store fails partway.
+  try {
+    sessionStorage.removeItem(REPLAY_CONTEXT_KEY);
+    sessionStorage.removeItem(WIDGET_CACHE_KEY);
+    if (nextContext) sessionStorage.setItem(REPLAY_CONTEXT_KEY, nextContext);
+  } catch { memoryOnly = true; }
+  const active = document.activeElement;
+  const wasInApp = Boolean(active && (roots.main.contains(active) || roots.sidebar.contains(active)));
+  for (const id of [...elements.keys()]) remove(id);
+  conversations.receive({ op: "chat_snapshot", chats: {} });
+  conversations.waiting = false;
+  roots.main.replaceChildren();
+  roots.sidebar.replaceChildren();
+  roots.sidebar.hidden = fold.hidden = true;
+  waitingForData.clear();
+  refreshing.clear();
+  applying.clear();
+  trackActivity(false);
+  settled = false;
+  mode = "bar";
+  document.getElementById("toasts")?.replaceChildren();
+  document.getElementById("execution-inspector")?.remove();
+  designTheme = null;
+  studioTheme = null;
+  applyDesignTheme();
+  document.body.classList.remove("wide");
+  document.title = appTitle = DEFAULT_TITLE;
+  const runEl = document.getElementById("run");
+  if (runEl) {
+    runEl.textContent = "";
+    runEl.title = "";
+  }
+  if (active && active !== document.body && (wasInApp || !active.isConnected)) {
+    active.blur?.();
+  }
+  replayContext = nextContext;
+  contextVerified = Boolean(nextContext);
 }
 
 // -- elements ----------------------------------------------------------------
@@ -73,14 +250,8 @@ const plain = (create) => (props) => {
 };
 
 function deltaView(props, prefix = "") {
-  const text = props.delta?.trim();
-  if (!text) return null;
-  if (!/^[-+−]?\s*\d/.test(text) || /^[-+−]?\s*0+(?:[.,]0+)?(?:\s*[%€$£])?$/.test(text)) {
-    return h("div", { class: `${prefix}delta neutral` }, text);
-  }
-  const falling = /^[-−]/.test(text);
-  const good = props.delta_color === "off" ? "neutral" : falling === (props.delta_color === "inverse") ? "good" : "bad";
-  return h("div", { class: `${prefix}delta ${good}` }, `${falling ? "↓" : "↑"} ${text.replace(/^[-+−]\s*/, "")}`);
+  const { text, tone } = metricDelta(props);
+  return text ? h("div", { class: `${prefix}delta ${tone}` }, text) : null;
 }
 
 function metric(props, ctx) {
@@ -218,6 +389,7 @@ function placeholder(p) {
 }
 
 let tabSerial = 0;
+const DEFAULT_TITLE = document.title;
 let appTitle = document.title, route = null;
 const pageUrl = name => "#page=" + encodeURIComponent(name);
 
@@ -509,9 +681,21 @@ function sameView(prev, data) {
     (!data.widget || !!prev.props.filter_sources === !!data.props.filter_sources);
   if (!data.widget || !Object.hasOwn(widgets, data.kind)) return true;
   if (data.kind === "slider" && Array.isArray(prev.props.value) !== Array.isArray(data.props.value)) return false;
-  return CONTROL_ATTRIBUTES.every((key) => JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
+  // Relabelling a range input while a key or pointer is down must not detach it.
+  return CONTROL_ATTRIBUTES.every(key =>
+    (data.kind === "slider" && ["label", "min", "max", "step"].includes(key)) ||
+    JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
 }
 
+const VALUE_CONSTRAINTS = [
+  "options", "data_version", "min", "max", "step", "max_chars", "integer",
+  "type", "max_selections", "url_bound", "replayable", "form", "submit",
+];
+function compatibleEdit(previous, next) {
+  return previous.kind === next.kind && !next.props?.disabled &&
+    (next.kind !== "slider" || Array.isArray(previous.props.value) === Array.isArray(next.props.value)) &&
+    VALUE_CONSTRAINTS.every(key => JSON.stringify(previous.props?.[key]) === JSON.stringify(next.props?.[key]));
+}
 function set(data) {
   // A remount may reuse an ID for a different submit action. Unsubmitted
   // fields belong to the previous form, not to the replacement.
@@ -519,8 +703,7 @@ function set(data) {
   const known = elements.get(data.id);
   feedback.invalidate(known?.data);
   feedback.invalidate(data);
-  if (known && (known.data.kind !== data.kind || known.data.props?.data_version !== data.props?.data_version ||
-      data.props?.disabled || JSON.stringify(known.data.props?.options) !== JSON.stringify(data.props?.options))) {
+  if (known && Object.hasOwn(unsent, data.id) && !compatibleEdit(known.data, data)) {
     delete unsent[data.id];
   }
   const props = data.props;
@@ -528,6 +711,7 @@ function set(data) {
     const moved = known.data.parent !== data.parent || compare(known.data.order, data.order);
     const previous = known.data;
     known.data = data;
+    if (data.kind === "slider" && !compatibleEdit(previous, data)) known.view.cancelPending();
     known.view.update?.(props);
     feedback.changed(previous, known.view, data);
     widen(known);
@@ -540,26 +724,31 @@ function set(data) {
   known?.view.node.remove();
   known?.view.destroy?.();
   const create = kinds[data.kind] ?? plain((p) => h("div", { class: "alert warning" }, `Unknown element: ${data.kind}`));
+  const epoch = contextEpoch;
+  const stale = () => epoch !== contextEpoch;
   const ctx = {
     tableHref(id, format) {
-      if (views.sent || views.pending || nativeUnavailable()) return null;
+      if (stale() || views.sent || views.pending || nativeUnavailable()) return null;
       return elements.get(id)?.view.exportHref?.(format);
     },
     id: data.id,
     // Uploading can outlive a view. An accepted chat intent must still
     // refer to the revision visible when Send was pressed.
     captureIntent() {
-      if (nativeUnavailable() || views.sent || views.pending) return null;
+      if (stale() || nativeUnavailable() || views.sent || views.pending) return null;
       const stamp = views.current;
       return value => {
-        if (nativeUnavailable() || views.current !== stamp || views.sent || views.pending) return null;
+        if (stale() || nativeUnavailable() || views.current !== stamp || views.sent || views.pending) return null;
         return send(data.id, value) ? views.sent : null;
       };
     },
-    preview: active => feedback.preview(data.id, active),
+    preview: active => { if (!stale()) feedback.preview(data.id, active); },
     send(value) {
-      const current = elements.get(data.id)?.data;
-      if (!current) return false;
+      if (stale()) return false;
+      const mounted = elements.get(data.id);
+      const current = mounted?.data;
+      // A late slider tick may outlive its node, but not a change of value domain.
+      if (!current || (data.kind === "slider" && (mounted !== entry || current.props.disabled))) return false;
       const {form, submit} = current.props;
       if (form) {
         drafts.set(form, {...drafts.get(form), [data.id]: value});
@@ -570,7 +759,7 @@ function set(data) {
       if (accepted !== false) drafts.delete(submit);
       return accepted;
     },
-    sid: () => sid,
+    sid: () => (stale() ? null : sid),
   };
   const entry = { data, view: create(props, ctx) };
   if (placeholderHeight) entry.view.node.style.minHeight = `${placeholderHeight}px`;
@@ -686,6 +875,16 @@ function applyDesignTheme() {
   let styleEl = document.getElementById("palier-design-theme");
   if (!designTheme) {
     styleEl?.remove();
+    const brandEl = document.getElementById("brand");
+    const customBrand = document.getElementById("brand-custom");
+    if (brandEl) brandEl.hidden = false;
+    if (customBrand) {
+      customBrand.hidden = true;
+      customBrand.textContent = "";
+    }
+    document.body.classList.remove("hide-chrome");
+    delete root.dataset.designTheme;
+    delete root.dataset.numbers;
     return;
   }
   const dark = isDarkMode();
@@ -839,33 +1038,52 @@ function showToast(body, icon) {
 }
 
 function replayWhenReady(info) {
+  if (!contextVerified) return;
   if (info?.busy !== false || info.cancelled || info.rejected) return;
   const saved = savedWidgetState();
-  if (!needsStateReplay) {
-    // Reconcile only previously edited fields. Never persist all server
-    // defaults, commands, uploads, or unsubmitted form values.
-    if (!Object.keys(saved).length) return;
-    for (const id of Object.keys(saved)) {
-      if (Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) continue;
-      const entry = elements.get(id);
-      if (canRestore(entry)) saved[id] = entry.data.props.value;
-      else if (!info.native?.pending || entry?.data.props.url_bound) delete saved[id];
-    }
-    try { sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(saved)); } catch { /* quota */ }
+  const pending = saved[PENDING_EDITS] || {};
+  const restart = needsStateReplay;
+  const reload = restoreUnsent;
+  needsStateReplay = restoreUnsent = false;
+  // A fresh worker can start with an empty, unfinished snapshot. Validate
+  // offline edits only once the real controls and their contracts are back.
+  let dropped = restart ? dropObsoleteEdits() : false;
+  if (!Object.keys(saved).length) {
+    if (dropped) warnUnrestored();
+    if (restart) flush();
     return;
   }
-  needsStateReplay = false;
   for (const [id, value] of Object.entries(saved)) {
+    if (id === PENDING_EDITS || Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) continue;
     const entry = elements.get(id);
-    if (canRestore(entry) && !Object.hasOwn(unsent, id) &&
-        JSON.stringify(entry.data.props.value) !== JSON.stringify(value)) unsent[id] = value;
+    const queued = Object.hasOwn(pending, id);
+    const compatible = acceptsOptions(entry, value) && (!queued || acceptsPending(entry, value, pending[id]));
+    if ((restart || (reload && queued)) && canRestore(entry) &&
+        JSON.stringify(entry.data.props.value) !== JSON.stringify(value)) {
+      if (compatible) {
+        unsent[id] = value;
+        continue;
+      }
+      dropped = true;
+    }
+    // Never cache untouched defaults, commands, uploads, or form values.
+    if (canRestore(entry)) saved[id] = entry.data.props.value;
+    else if (!info.native?.pending || entry?.data.props.url_bound) delete saved[id];
+    if (queued) delete pending[id];
   }
-  flush();
+  if (!Object.keys(pending).length) delete saved[PENDING_EDITS];
+  storeWidgetState(saved);
+  if (dropped) warnUnrestored();
+  if (restart || reload) flush();
 }
 
-let filtersReady = false, filterSearch = location.search;
+let filtersReady = false, filterSearch = location.search, historyIntent = null;
 function syncFilters(params, replace = false) {
-  if (!params) return;
+  // A commit still in flight when Back was pressed no longer owns the address.
+  if (!params || unsent.__palier_popstate__ || views.outgoing[0]?.__palier_popstate__) return;
+  // The browser already selected this entry. Echoing a default from a
+  // later-mounted filter would truncate Forward. A new edit owns its own URL.
+  if (historyIntent && historyIntent === views.sent) return;
   const url = new URL(location.href);
   for (const [name, values] of Object.entries(params)) {
     url.searchParams.delete(name);
@@ -875,38 +1093,57 @@ function syncFilters(params, replace = false) {
   filterSearch = location.search;
   filtersReady = true;
 }
-addEventListener("popstate", () => {
+function followLocation() {
   // Changing just the page fragment must not send a second, competing filter transaction.
-  if (!filtersReady || nativeUnavailable() || filterSearch === location.search) return;
+  if (!filtersReady || filterSearch === location.search) return;
   filterSearch = location.search;
+  discardPreviousLink();
+  if (socket?.readyState !== WebSocket.OPEN) return; // connect() reads the address
   const params = new URLSearchParams(location.search);
   const fields = Object.fromEntries([...params.keys()].map(k => [k, params.getAll(k)]));
-  send("__palier_popstate__", fields);
-});
+  // The handshake used the old link. Keep this explicit navigation until
+  // the first complete view, alongside any unrelated offline edits.
+  if (needsStateReplay || !views.current) unsent.__palier_popstate__ = fields;
+  else send("__palier_popstate__", fields);
+}
+addEventListener("popstate", followLocation);
 
 const receive = {
   query: message => syncFilters(message.params),
   hello(message) {
     const hadPrior = Boolean(sid);
-    if (sid !== message.sid) conversations.receive({op: "chat_snapshot", chats: {}});
-    conversations.waiting = false;
-    sid = message.sid;
-    try { sessionStorage.setItem("palier-session:" + location.pathname, sid); } catch { /* storage disabled */ }
-    // Resilient pod-restart recovery: if the server lost our previous session (`resumed === false`),
-    // replay cached filter widget values once the fresh screen arrives.
-    needsStateReplay = hadPrior && message.resumed === false;
-    if (needsStateReplay) {
-      // Only filter state is meaningful across a worker restart. Never replay actions.
-      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
+    const nextContext = validReplayContext(message.replay_context) ? message.replay_context : null;
+    const stored = readStoredReplayContext();
+    // When the very first write was refused, only the live tab can prove
+    // continuity. An actual disagreement with storage must still purge it.
+    const storedMatches = !stored.ok || stored.value === nextContext ||
+      (contextVerified && memoryOnly && stored.value === null);
+    const sameContext = Boolean(nextContext && replayContext === nextContext && storedMatches);
+    if (!sameContext) {
+      purgeIdentityState(nextContext);
+    } else {
+      // A reconnect can resume the session which is *still mounting*.
+      // Keep the original recovery intent until replayWhenReady consumes it.
+      if (hadPrior && message.resumed === false) needsStateReplay = true;
+      if (hadPrior && !contextVerified && message.resumed === true) restoreUnsent = true;
+      if (sid !== message.sid) conversations.receive({op: "chat_snapshot", chats: {}});
+      conversations.waiting = false;
+      contextVerified = true;
     }
+    sid = message.sid;
+    try { sessionStorage.setItem(SESSION_KEY, sid); } catch { /* storage disabled */ }
   },
   snapshot(message) {
     feedback.reset();
     syncFilters(message.query, true);
     const kept = new Set(message.elements.map((e) => e.id));
-    for (const id of [...elements.keys()]) if (!kept.has(id)) remove(id);
+    for (const id of [...elements.keys()]) if (!kept.has(id)) {
+      if (!needsStateReplay) delete unsent[id];
+      remove(id);
+    }
     page(message.page);
     message.elements.forEach(set);
+    if (!needsStateReplay && dropObsoleteEdits()) warnUnrestored();
     for (const { view } of elements.values()) view.reconnect?.();
     run(message.run);
     replayWhenReady(message.run);
@@ -929,20 +1166,26 @@ function nativeUnavailable() {
 
 function send(id, value) {
   // A click is not a value to be replayed after an offline interval.
-  if (nativeUnavailable() && !canReplay(elements.get(id))) {
+  if ((needsStateReplay || nativeUnavailable()) && !canReplay(elements.get(id))) {
     showToast(french() ? "Connexion interrompue. Vérifiez la vue avant de recommencer." : "Connection lost. Check the view before trying again.", "!");
     return false;
   }
-  rememberWidgetValue(id, value);
   unsent[id] = value;
-  return flush();
+  if (needsStateReplay || nativeUnavailable()) rememberOfflineContract(id);
+  const accepted = flush();
+  if (accepted !== false) rememberWidgetValue(id, value);
+  return accepted;
 }
 
 function flush() {
-  if (socket?.readyState !== WebSocket.OPEN || nativeUnavailable()) return;
+  if (needsStateReplay || socket?.readyState !== WebSocket.OPEN || nativeUnavailable()) return;
   const batch = Object.keys(unsent).length ? { ...unsent } : null;
   const accepted = views.send(batch, payload => {
+    const navigationOnly = payload.__palier_popstate__ &&
+      !Object.keys(payload).some(id => elements.get(id)?.data.props.url_bound);
+    historyIntent = navigationOnly ? payload.__palier_event__.id : null;
     socket.send(JSON.stringify(payload));
+    markTransmitted(payload);
     feedback.sent(payload);
   }) !== false;
   if (!accepted) {
@@ -958,40 +1201,110 @@ function setOffline(offline) {
   if (offline) { trackActivity(false); feedback.reset(); }
 }
 
+function scheduleReconnect(delayMs = Math.min(5000, 250 * 2 ** retry++)) {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, delayMs);
+}
+
+async function checkForeignSession(checkedSid, epoch) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
+  try {
+    const response = await fetch(`${location.pathname}session-check`, {
+      method: "GET",
+      mode: "same-origin",
+      redirect: "error",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "X-Palier-Session": checkedSid },
+      signal: controller?.signal,
+    });
+    if (connectEpoch !== epoch || sid !== checkedSid) return false;
+    // Clear the stored sid only on the server's explicit authenticated mismatch
+    // signal; never infer an identity change from network drops, 401, or 5xx.
+    if (response.status === 403 && response.headers?.get("X-Palier-Session-Mismatch") === "1") {
+      purgeIdentityState(null);
+      sid = null;
+      try { sessionStorage.removeItem(SESSION_KEY); } catch { /* storage disabled */ }
+      retry = 0;
+      return true;
+    }
+  } catch {
+    // Offline proxy, timeout, or transport failure: keep sid for resume.
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+  return false;
+}
+
 function connect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  const epoch = ++connectEpoch;
+  // History.replaceState may also change the address without a popstate.
+  delete unsent.__palier_popstate__; // the new handshake carries the current link
+  if (filterSearch !== location.search) {
+    discardPreviousLink();
+    filterSearch = location.search;
+  }
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   const params = new URLSearchParams(location.search);
   if (sid) params.set("sid", sid);
   const qs = params.toString();
   socket = new WebSocket(`${scheme}://${location.host}${location.pathname}ws${qs ? `?${qs}` : ""}`);
+  const address = location.search;
   socket.onopen = () => {
+    // The handshake commits to the query string captured by connect().
+    if (address !== location.search) {
+      socket.onmessage = null;
+      socket.close();
+      return;
+    }
     retry = 0;
     setOffline(false);
   };
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
+    if (needsStateReplay) followLocation();
     if (conversations.receive(message)) return;
-    views.receive(message, item => receive[item.op]?.(item), reason => {
+    views.receive(message, item => receive[item.op]?.(item), (reason, queued) => {
       if (reason === "protocol_version") {
         socket.onclose = null;
         views.reset(null);
         setOffline(true);
         document.getElementById("offline").textContent = french() ? "Version de Palier incompatible. Rechargez la page." : "Incompatible Palier version. Reload the page.";
+      } else {
+        preserveReplayable(queued);
       }
       socket.close();
     });
     if (message.op === "run" && !message.run?.busy && !message.run?.rejected) flush();
     roots.sidebar.hidden = fold.hidden = !roots.sidebar.childElementCount;
-    if (message.op === "snapshot" && !needsStateReplay) flush();
+    if (message.op === "snapshot" && !needsStateReplay && contextVerified) flush();
   };
-  socket.onclose = () => {
+  socket.onclose = (event) => {
+    if (connectEpoch !== epoch) return;
     conversations.disconnect();
     if (views.current) {
-      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
+      preserveReplayable(views.outgoing[0]);
+      for (const id of Object.keys(unsent)) {
+        // A partial snapshot can be missing an otherwise valid field.
+        // Retain only known edits; never queue an action across a drop.
+        if (needsStateReplay && offlineContracts.has(id)) continue;
+        if (!canReplay(elements.get(id))) delete unsent[id];
+      }
       views.reset(null);
     }
     setOffline(true);
-    setTimeout(connect, Math.min(5000, 250 * 2 ** retry++));
+    if (event?.code === 1006 && !event.wasClean && sid) {
+      const checkedSid = sid;
+      checkForeignSession(checkedSid, epoch).then((replaced) => {
+        if (connectEpoch !== epoch) return;
+        scheduleReconnect(replaced ? 0 : undefined);
+      });
+      return;
+    }
+    scheduleReconnect();
   };
 }
 

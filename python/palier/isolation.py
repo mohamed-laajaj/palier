@@ -13,7 +13,8 @@ import threading
 from collections import deque
 from pathlib import Path
 
-from .knobs import env_bool, env_int
+from .diagnostics import Journal
+from .knobs import DEFAULT_CANCEL_GRACE_MS, MAX_CANCEL_GRACE_MS, env_bool, env_int
 from .worker import Pipe, read_frame
 
 
@@ -23,8 +24,18 @@ class Supervisor:
     def __init__(self, path: Path, pipe: Pipe):
         self.path, self.pipe = path, pipe
         self.checkpointing = env_bool("PALIER_WORKER_CHECKPOINT")
-        self.grace = min(60_000, max(0, env_int("PALIER_CANCEL_GRACE_MS"))) / 1000
+        self.grace = (
+            env_int(
+                "PALIER_CANCEL_GRACE_MS",
+                default=DEFAULT_CANCEL_GRACE_MS,
+                minimum=0,
+                maximum=MAX_CANCEL_GRACE_MS,
+            )
+            / 1000
+        )
         self.children: dict[str, _Child] = {}
+        self._without_events: set[str] = set()
+        self.journal = Journal()  # a child per visitor cannot tell that a failure repeats
         self.lock = threading.Lock()
         atexit.register(self.close)
 
@@ -42,6 +53,10 @@ class Supervisor:
             return
         if kind == "open":
             with self.lock:
+                if "restore" in message:
+                    self._without_events.discard(sid)
+                else:
+                    self._without_events.add(sid)
                 previous = self.children.pop(sid, None)
                 opened = self.children[sid] = _Child(self, message)
             if previous:
@@ -49,8 +64,15 @@ class Supervisor:
             opened.start()
             return
         with self.lock:
+            if kind in ("events", "close"):
+                self._without_events.discard(sid)
             child = self.children.pop(sid, None) if kind == "close" else self.children.get(sid)
-        if child:
+            idle_stop = kind == "drain" and child is None and sid in self._without_events
+        # A failed mount cannot have started a command. After even one
+        # event, neither a missing child nor an idle view proves completion.
+        if idle_stop:
+            self.pipe.send({"op": "drained", "sid": sid})
+        elif child:
             if kind == "close":
                 child.close()
             else:
@@ -60,6 +82,7 @@ class Supervisor:
         with self.lock:
             children = tuple(self.children.values())
             self.children.clear()
+            self._without_events.clear()
         for child in children:
             child.close()
 
@@ -67,7 +90,7 @@ class Supervisor:
 def _terminate(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
         try:
-            if os.name == "posix":
+            if sys.platform != "win32" and os.name == "posix":
                 # Only this session and its own descendants share this group.
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -98,7 +121,9 @@ class _Outbox:
                 if len(self.stops) == 4:
                     del self.stops[next(iter(self.stops))]
                 self.stops[key] = frame
-            elif len(self.regular) < 256:
+            elif len(self.regular) < 256 or (
+                len(self.regular) == 256 and frame and frame[0]["type"] == "drain"
+            ):
                 self.regular.append(frame)
             else:
                 raise queue.Full
@@ -128,6 +153,7 @@ class _Child:
         self.proc: subprocess.Popen | None = None
         self.lock = threading.RLock()
         self.closed = self.busy = self.forced = False
+        self.draining = False
         self.pending = False
         self.cancel: threading.Timer | None = None
         self.outbox: _Outbox | None = None
@@ -136,8 +162,12 @@ class _Child:
         with self.lock:
             if self.closed:
                 return
-            env = dict(os.environ, PALIER_ISOLATE_SESSIONS="0", PALIER_WORKER_HELLO="0",
-                       PALIER_WORKER_CHECKPOINT="1" if self.parent.checkpointing else "0")
+            env = dict(
+                os.environ,
+                PALIER_ISOLATED_CHILD="1",
+                PALIER_WORKER_HELLO="0",
+                PALIER_WORKER_CHECKPOINT="1" if self.parent.checkpointing else "0",
+            )
             results = None
             try:
                 # Own the child's result files outside the killable process.
@@ -148,7 +178,7 @@ class _Child:
                     env["PALIER_RESULT_DIR"] = results.name
                 # A clean interpreter: never fork a live multithreaded worker.
                 proc = subprocess.Popen(
-                    [sys.executable, "-m", "palier.worker", str(self.parent.path)],
+                    [sys.executable, "-m", "palier.worker", str(self.parent.path), "--isolated-child"],
                     env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     start_new_session=(os.name == "posix"),
                 )
@@ -192,6 +222,8 @@ class _Child:
                 return
             if message["type"] == "events":
                 self.busy = True
+            if message["type"] == "drain":
+                self.draining = True
             # A background native read is not a blocked script. Forward
             # cancellation without arming a process-killing run timeout.
             if message["type"] == "cancel" and not (self.pending and not self.busy):
@@ -238,6 +270,8 @@ class _Child:
                     op, blob = frame
                     if op["op"] == "invalidate":
                         self.parent.invalidate(self)
+                    elif op["op"] == "app_error":
+                        self.parent.journal.record(op["reference"], op["line"])
                     with self.lock:
                         if self.closed or self.proc is not proc:
                             return
@@ -274,7 +308,7 @@ class _Child:
                 if self.proc is proc:
                     self.proc = self.outbox = None
                     self._settle()
-                    if not self.closed:
+                    if not self.closed and not self.draining:
                         self.parent.pipe.send({"op": "reset", "sid": self.sid})
                         if self.state is not None:
                             self.start()

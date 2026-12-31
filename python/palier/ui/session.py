@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, get_ident
@@ -10,13 +11,47 @@ from time import monotonic
 from types import CodeType
 from typing import Any
 
+from .._cleanup import finish_all
 from ..config import Project, load_project
+from ..diagnostics import report, with_reference, without_frames
 from ..reactive import State
 from ..user import UserContext
+from ._modules import AppModule
 from .jobs import Broker, WorkerLoop
-from .screen import Props, Screen, error_props
+from .screen import Props, Screen
 
 Changes = dict[State[Any], Any] | Callable[[], None]
+
+
+class _Navigation(dict[State[Any], Any]):
+    """A filter edited after Back owns the address, even if it restores the last commit."""
+
+
+class _HistoryNavigation(dict[State[Any], Any]):
+    """Back/Forward without a URL-linked edit: browser history keeps ownership of the URL."""
+
+    def __init__(self, values: dict[State[Any], Any], raw: Props) -> None:
+        super().__init__(values)
+        self.raw = raw
+
+
+@contextmanager
+def _view_commit(screen: Screen, *, delivering: bool = False) -> Iterator[None]:
+    """Any entry point can wake an application formula, not just an input."""
+    try:
+        yield
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException as exc:
+        if not screen.runtime.failure:
+            if isinstance(exc, Exception):
+                if delivering and screen.chat:
+                    screen.chat.journal.settle(aborted_batch=True)
+                raise
+            # An application abort (e.g. sys.exit) cannot leave an interactive
+            # but unresponsive screen behind. _flush retires it and reports why.
+            screen.runtime.failure = "A view could not be committed. Open a new session."
+        screen.fatal = exc
 
 
 @dataclass(frozen=True)
@@ -24,16 +59,20 @@ class Program:
     path: Path
     project: Project
     code: CodeType | None
-    error: Props | None = None
+    error: BaseException | None = None
     broker: Broker = field(default_factory=Broker, compare=False, repr=False)
 
     @classmethod
-    def load(cls, path: Path, project: Project | None = None, *, worker: WorkerLoop | None = None) -> Program:
+    def load(
+        cls, path: Path, project: Project | None = None, *, worker: WorkerLoop | None = None,
+        read_source: Callable[[Path], str] | None = None,
+    ) -> Program:
         project = project or load_project(path)
         try:
-            code = compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
+            source = read_source(path) if read_source else path.read_text(encoding="utf-8")
+            code = compile(source, str(path), "exec", dont_inherit=True)
         except (OSError, UnicodeError, SyntaxError) as exc:
-            return cls(path, project, None, error_props(exc), Broker(worker))
+            return cls(path, project, None, without_frames(exc), Broker(worker))
         return cls(path, project, code, broker=Broker(worker))
 
 
@@ -68,6 +107,8 @@ class ReactiveSession:
         self._restore = restore if isinstance(restore, dict) else {}
         self._query = query or {}
         self._sent_query: Props = {}
+        self._history_params: Props | None = None
+        self._edited_since_navigation = False
         self._retired: set[str] = set()
         self._intents: dict[str, None] = {}
         self._archives: list[str] = []
@@ -93,19 +134,24 @@ class ReactiveSession:
         try:
             with screen.mount():
                 if program.code is None:
-                    screen.element("error", program.error or {})
+                    screen.failure(program.error or RuntimeError("No source was compiled."))
                 else:
-                    namespace = {"__name__": "__main__", "__file__": str(program.path)}
-                    exec(program.code, namespace)  # noqa: S102 - the local app is the entry point
-                    screen.recovery.names(namespace)
+                    screen.module = AppModule(program.code)
+                    screen.recovery.names(screen.module.execute(program.code))
             if program.code is not None:
                 self._restore = {}
-        except (Exception, SystemExit) as exc:  # noqa: BLE001 - report user errors to this session
+        except (KeyboardInterrupt, GeneratorExit):
+            screen.close()
+            raise
+        except BaseException as exc:  # noqa: BLE001 - report user errors to this session
             # Drop partial output, controls and subscriptions together. A bad
             # script must not kill the worker or prevent a later source reload.
-            screen.close()
+            try:
+                screen.close()
+            except BaseException as close_exc:  # noqa: BLE001 - preserve initial mount failure; report cleanup error
+                report(close_exc)
             screen = self._new_screen()
-            screen.element("error", error_props(exc))
+            screen.failure(exc)
         return screen
 
     def begin_run(self) -> None:
@@ -117,12 +163,14 @@ class ReactiveSession:
             self.screen = self._mount()
             self._previous_work.clear()
         elif self.screen.jobs.paused:
-            self.screen.jobs.resume()
+            with _view_commit(self.screen):
+                self.screen.jobs.resume()
         elif self.ready:
             if self.pump_chat():
                 self.mount_blocks()
             if self.screen.jobs.ready:
-                self._drain_jobs(self.screen)
+                self.drain()
+                return
         self._flush()
 
     @property
@@ -137,7 +185,8 @@ class ReactiveSession:
 
     def mount_blocks(self) -> None:
         if self.screen and self.screen.chat:
-            self.screen.chat.commit()
+            with _view_commit(self.screen):
+                self.screen.chat.commit()
             self._flush()
 
     @property
@@ -160,27 +209,21 @@ class ReactiveSession:
 
     def drain(self) -> None:
         if self.screen:
-            self._drain_jobs(self.screen)
-            self._flush()
+            with finish_all() as step:
+                step(self._drain_jobs, self.screen)
+                step(self._flush)
 
     @staticmethod
     def _drain_jobs(screen: Screen) -> None:
-        try:
+        with _view_commit(screen, delivering=True):
             screen.jobs.drain()
-        except Exception:
-            if not screen.runtime.failure:
-                if screen.chat:
-                    screen.chat.journal.settle(aborted_batch=True)
-                raise
-            # A fatal failure is handled by _flush, including pending cards
-            # and other commands that were not in this particular batch.
 
     def resume(self, query: Props | None) -> None:
         screen = self.screen
         if screen is None or query is None:
             self.run()
             return
-        with screen.runtime.batch():
+        with _view_commit(screen), screen.runtime.batch():
             # A matching URL must not recreate selections and rerun a
             # chargeable SQL query solely because the tab reconnected.
             if any(query.get(k, []) != self._sent_query.get(k, []) for k in screen.urls.fields):
@@ -193,8 +236,13 @@ class ReactiveSession:
             if screen.jobs.paused:
                 screen.jobs.resume()
         # A provisional snapshot deliberately omits the previous URL. Publish
-        # canonical values even when the link needed no changes.
-        self._flush(sync_url=True)
+        # canonical values even when the link needed no changes, unless the
+        # browser is still sitting on the navigated history entry.
+        if query == self._history_params:
+            self._flush(sync_url=False)
+        else:
+            self._history_params = None
+            self._flush(sync_url=True)
 
     def pause(self) -> None:
         if self.screen and self.pending:
@@ -301,27 +349,52 @@ class ReactiveSession:
         for state, value in changes.items():
             for encode in self.screen.active_bindings(state):
                 encode(value)
+        if "__palier_popstate__" not in values:
+            return changes
         # A filter edited just after Back may have been coalesced with it.
-        return {**navigation, **changes}
+        # Back alone must not be answered: a link may omit a field mounted since, and
+        # publishing it again would push a new entry and trap the Back button.
+        merged = {**navigation, **changes}
+        linked = {control.state for control, _ in self.screen.urls.fields.values()}
+        if linked & changes.keys():
+            return _Navigation(merged)
+        return _HistoryNavigation(merged, values["__palier_popstate__"])
 
     def update(self, changes: Changes) -> None:
         if self.screen is None:
             raise RuntimeError("The session is not mounted.")
         screen = self.screen
-        try:
+        sync_url = isinstance(changes, _Navigation)
+        with _view_commit(screen):
+            # A local edit can change a linked menu indirectly via its domain.
+            # Compare encoded parameters, never application objects.
+            before = (
+                screen.urls.params()
+                if self._history_params is not None and not isinstance(changes, _HistoryNavigation)
+                else None
+            )
+            if isinstance(changes, _HistoryNavigation):
+                self._edited_since_navigation = False
+            elif before is not None and (callable(changes) or changes):
+                self._edited_since_navigation = True
             if callable(changes):
                 changes()
             else:
+                if isinstance(changes, _HistoryNavigation):
+                    self._history_params = changes.raw
+                elif sync_url or (self._history_params is not None and any(
+                    control.state in changes for control, _ in screen.urls.fields.values()
+                )):
+                    self._history_params = None
+                    sync_url = True
                 with screen.runtime.batch():
                     if screen.jobs.paused:
                         screen.jobs.resume()
                     for state, value in {**screen.changed_files(), **changes}.items():
                         state.set(value)
-        except Exception:
-            if not screen.runtime.failure:
-                raise
-            # A disposed branch cannot display its own command error.
-        self._flush()
+            if before is not None and screen.urls.params() != before:
+                self._history_params = None
+        self._flush(sync_url=sync_url)
 
     def _flush(self, *, sync_url: bool = False) -> None:
         screen = self.screen
@@ -336,14 +409,15 @@ class ReactiveSession:
             return  # resume publishes the dirty leaves without re-executing the app
         # A file may change before the watcher notices, or even during a
         # scan. Reconcile the entire graph before emitting the first leaf.
-        if not screen.runtime.failure and (changed := screen.changed_files()):
-            if screen._published:
-                with screen.runtime.batch():
-                    for version, stamp in changed.items():
-                        version.set(stamp)
-                changed = screen.changed_files()
-            if changed:
-                screen.runtime.failure = "Source file changed during read. Reload the application."
+        with _view_commit(screen):
+            if not screen.runtime.failure and (changed := screen.changed_files()):
+                if screen._published:
+                    with screen.runtime.batch():
+                        for version, stamp in changed.items():
+                            version.set(stamp)
+                    changed = screen.changed_files()
+                if changed:
+                    screen.runtime.failure = "Source file changed during read. Reload the application."
         if screen.chat:
             screen.chat.journal.settle(failed=bool(screen.runtime.failure))
         if screen.runtime.failure:
@@ -360,7 +434,7 @@ class ReactiveSession:
                                          "read_only": True, "disabled": True})
             self._retired.update(screen.ids)
             self._retired.update(screen._removed)
-            reason, work = screen.runtime.failure, screen.runtime.work
+            reason, work, fatal = screen.runtime.failure, screen.runtime.work, screen.fatal
             locale = screen.locale
             if screen.french:
                 reason = {
@@ -369,7 +443,13 @@ class ReactiveSession:
                     "Source file changed during read. Reload the application.":
                         "Le fichier source a changé pendant la lecture. Rechargez l’application.",
                 }.get(reason, reason)
-            screen.close()
+            if fatal is not None:
+                report(fatal)
+                reason = with_reference(reason, fatal, french=screen.french)
+            try:
+                screen.close()
+            except BaseException as close_exc:  # noqa: BLE001 - keep fatal incident and replace screen; report cleanup error
+                report(close_exc)
             screen = self.screen = self._new_screen()
             screen.locale = locale
             screen.page = {"title": "Palier", "layout": "centered", "locale": locale}
@@ -381,14 +461,30 @@ class ReactiveSession:
             screen.runtime.work.worker_bytes += self._emit({"op": "del", "id": ident}) or 0
         self._retired.clear()
         query = screen.urls.params()
-        if query != self._sent_query or (sync_url and screen.urls.fields):
+        history = self._history_params
+        # A user action may constrain a restored menu asynchronously.
+        # A query started by Back itself must never replace Forward.
+        if history is not None and self._edited_since_navigation and any(
+            key in history and self._sent_query.get(key) == history[key] != value
+            for key, value in query.items()
+        ):
+            self._history_params = history = None
+        if history is not None and not sync_url:
+            # Back/Forward can predate a field, including one mounted by a
+            # later query. Publishing its default would truncate Forward.
+            present = {k: v for k, v in query.items() if k in history}
+            previous = {k: v for k, v in self._sent_query.items() if k in history}
+            if present != previous and all(history[k] == v for k, v in present.items()):
+                self._emit({"op": "query", "params": {**{k: [] for k in previous}, **present}})
+            self._sent_query = self._query = present
+        elif query != self._sent_query or (sync_url and screen.urls.fields):
             self._emit({"op": "query", "params": {**{k: [] for k in self._sent_query}, **query}})
             self._sent_query = query
             self._query = query
-        if not self._restore and (screen.recovery.warning or (screen.recovery.pending and not self.pending)):
+        if not self._restore and not self.pending:
+            screen.recovery.discard_unmatched()
+        if not self._restore and screen.recovery.warning:
             screen.recovery.warning = False
-            if not self.pending:
-                screen.recovery.pending.clear()
             message = ("Certains champs n’ont pas pu être restaurés. Vérifiez leurs valeurs."
                        if screen.french else "Some fields could not be restored. Check their values.")
             self._emit({"op": "toast", "body": message, "icon": "⚠"})
@@ -407,11 +503,15 @@ class ReactiveSession:
         return self.screen.recovery.save() if self.screen else {}
 
     def reload(self, program: Program) -> None:
+        self._history_params = None
         if self.screen is not None:
             self._restore = self.checkpoint()
             self._retired.update(self.screen.ids)
             self._retired.update(self.screen._removed)
-            self.close()
+            try:
+                self.close()
+            except Exception as close_exc:  # noqa: BLE001 - still load repaired program; report old cleanup error
+                report(close_exc)
         self.program = program
         self.run()
 
@@ -421,12 +521,13 @@ class ReactiveSession:
             self.pause()
 
     def close(self) -> None:
-        if self.screen is not None:
-            self.screen.close()
-            self.screen = None
-        for ident in self._archives:
-            self._emit({"op": "chat", "params": {"op": "chat_clear", "conversation": ident}})
-        self._archives.clear()
+        screen, self.screen = self.screen, None
+        archives, self._archives = self._archives, []
+        with finish_all() as step:
+            if screen is not None:
+                step(screen.close)
+            for ident in archives:
+                step(self._emit, {"op": "chat", "params": {"op": "chat_clear", "conversation": ident}})
 
     @property
     def graph_size(self) -> int:

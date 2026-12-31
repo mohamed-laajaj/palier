@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -173,7 +174,7 @@ def reactive(browser):
     with serve(examples / "app.py", inspect=True) as url, client(browser, url) as page:
         slider = page.locator('input[type="range"]')
         slider.wait_for()
-        assert page.locator(".metric-value").inner_text() == "100.00 €"
+        assert page.locator(".metric-value").inner_text() == "100.00\u00a0€"
         page.evaluate("window.originalTitle = document.querySelector('main h1')")
         page.evaluate("""() => {
             history.pushState({}, "", "?x=1");
@@ -181,13 +182,19 @@ def reactive(browser):
         }""")
         page.wait_for_url(url + "/")
         slider.press("ArrowRight")
-        page.locator(".metric-value", has_text="125.00 €").wait_for()
+        page.locator(".metric-value", has_text="125.00\u00a0€").wait_for()
         price = page.locator('input[type="number"]')
+        price.fill("-1")
+        price.blur()
+        assert page.locator(".field-error").inner_text() == "Minimum: 0. Results unchanged."
+        assert page.locator(".metric-value").inner_text() == "125.00\u00a0€"
         price.fill("30")
         price.press("Enter")
-        page.locator(".metric-value", has_text="150.00 €").wait_for()
+        page.locator(".metric-value", has_text="150.00\u00a0€").wait_for()
         assert page.evaluate("window.originalTitle && window.originalTitle === document.querySelector('main h1')")
         page.locator("#execution-inspector summary").click()
+        cost = page.locator("#execution-inspector .execution-cost").inner_text()
+        assert "Python → Rust: " in cost and "Rust → view: " in cost
         graph = page.locator("#execution-inspector .execution-graph")
         graph.locator("button").first.wait_for()
         assert graph.locator("svg path").count() == 2
@@ -203,10 +210,30 @@ def reactive(browser):
         page.locator("select").select_option("South")
         page.locator(".rows .row", has_text="South").nth(3).wait_for()
         assert page.locator(".rows .row").count() == 4
-        assert page.locator(".metric-value").first.inner_text().replace(",", "") == "3250.00 €"
+        assert page.locator(".metric-value").first.inner_text().replace(",", "") == "3250.00\u00a0€"
         assert page.locator(".metric-value").nth(1).inner_text() == "4"
         page.locator(".chart svg").first.wait_for()
         sales_layout = layout(page)
+    # Verify a real keyboard submission, not only the worker's button payload.
+    with tempfile.TemporaryDirectory() as work:
+        form = Path(work) / "form.py"
+        form.write_text("""
+import palier as p
+@p.command
+def save(data):
+    return data["note"]
+with p.form(on_submit=save):
+    p.input("Note", key="note")
+p.text(p.derived(lambda: save.result() or "Waiting"))
+""", encoding="utf-8")
+        with serve(form, inspect=True) as url, client(browser, url) as page:
+            page.get_by_role("button", name="Submit", exact=True).wait_for()
+            field = page.get_by_role("textbox", name="Note")
+            field.fill("Confirmed")
+            field.press("Enter")
+            page.get_by_text("Confirmed", exact=True).wait_for()
+            page.locator("#execution-inspector summary").click()
+            assert page.locator("#execution-inspector strong").first.inner_text().endswith(" · 1 execution")
     return {"quote_layout": quote, "sales_layout": sales_layout}
 
 
@@ -309,6 +336,43 @@ def panel():
         return {"committed_toggle": True, "revision_after_open": trace["revision"], "constraint_links": returns}
 
 
+def controls(browser, folder):
+    """Keep a live slider through a view rebuild and close a multiselect from either focus target."""
+    from playwright.sync_api import expect
+
+    folder.mkdir()
+    script = folder / "app.py"
+    script.write_text(
+        """import palier as p
+level = p.state(4)
+@p.view
+def quantity():
+    p.slider("Quantity", 0, level() + 10, bind=level, key="quantity")
+p.text(p.derived(lambda: f"Selected: {level()}"))
+p.select("Regions", ["North", "South"], multiple=True, key="regions")
+""", encoding="utf-8")
+    with serve(script) as url, client(browser, url) as page:
+        slider = page.get_by_role("slider", name="Quantity")
+        slider.focus()
+        node = slider.element_handle()
+        for value in (5, 6):
+            page.keyboard.press("ArrowRight")
+            expect(slider).to_have_attribute("max", str(value + 10))
+            expect(page.get_by_text(f"Selected: {value}", exact=True)).to_be_visible()
+            assert node.evaluate("el => el.isConnected && document.activeElement === el")
+        summary = page.locator("details.multi > summary")
+        expect(summary).to_have_accessible_name(re.compile("^Regions:"))
+        for trigger in (False, True):
+            summary.press("Enter")
+            expect(page.get_by_role("checkbox", name="North")).to_be_focused()
+            if trigger:
+                summary.focus()
+            page.keyboard.press("Escape")
+            expect(summary).to_be_focused()
+            expect(page.locator("details.multi")).not_to_have_attribute("open", "")
+    return {"slider_focus": True, "multiselect_escape": True}
+
+
 def exploration(browser):
     """Test cascading domains, owned branches, and keyboard navigation over Rust."""
     script = Path(__file__).resolve().parents[2] / "examples" / "reactive" / "exploration.py"
@@ -352,7 +416,7 @@ def offline(browser, folder):
         page.on("request", lambda r: trace.append(r.url) if not r.url.startswith(("file:", "data:")) else None)
         export_script_to_html(script, target, query={**params, "chart": ["true"]}, strict=True)
         page.goto(target.as_uri())
-        assert page.locator(".metric-value").inner_text() == "900.00 €"
+        assert page.locator(".metric-value").inner_text() == "900.00\u00a0€"
         assert page.locator("main svg").count()
         target = folder / "orders.html"
         export_script_to_html(script, target, query={**params, "tab": ["Orders"]}, strict=True)
@@ -420,9 +484,9 @@ def reservations(browser, folder):
         wait(a, 19)
         a.get_by_text("Python · Seat 1 booked").wait_for()
         b.get_by_role("button", name=reserve).click()
-        b.locator(".pal-command [role=alert]", has_text="Seat already booked").wait_for()
+        b.get_by_role("alert").filter(has_text="Seat already booked").wait_for()
+        wait(b, 19)  # The refusal refreshed the availability
         b.get_by_role("button", name="Refresh").click()
-        wait(b, 19)
         b.get_by_role("button", name=reserve).click()
         wait(b, 18)
         b.get_by_text("Python · Seat 2 booked").wait_for()
@@ -507,10 +571,10 @@ async def answer(turn):
         note.wait_for(state="detached")
         with page.expect_download() as downloading:
             section.get_by_role("button", name="Exporter", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert 'href="https://example.invalid/rapport"' in html and "&lt;img src=x&gt;" in html
         assert not any(term in html for term in ("<img", "Rapprochement en cours", "example.invalid/leak"))
-        assert (folder / "starts").read_text().splitlines() == ["started"]
+        assert (folder / "starts").read_text(encoding="utf-8").splitlines() == ["started"]
         section.locator("textarea").fill("freeze")
         section.locator("textarea").press("Enter")
         fields = section.locator('.pal-chat-slot [data-id$=":k:edit"] input')
@@ -589,17 +653,17 @@ def answer(turn, region):
         assert section.locator("strong").inner_text() == "Sud"
         with page.expect_download() as downloading:
             section.get_by_role("button", name="Exporter").click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "note.txt" in html and "<strong>Sud</strong>" in html and "&lt;img" in html
         assert '<ol start="3">' in html and "<hr>" in html and "extra" not in html
         assert not any(word in html for word in ("secret", "<img", "<script", "example.invalid", "javascript:"))
-        assert (folder / "questions").read_text().splitlines() == ["True 1", "True 1"]
+        assert (folder / "questions").read_text(encoding="utf-8").splitlines() == ["True 1", "True 1"]
         page.on("dialog", lambda dialog: dialog.accept())
         section.get_by_role("button", name="Effacer").click()
         section.get_by_role("button", name="Bonjour").click()
         section.get_by_text("Fichiers : 0", exact=True).wait_for()
         assert section.locator("strong").inner_text() == "Nord"
-        assert (folder / "questions").read_text().splitlines()[-1] == "False 0"
+        assert (folder / "questions").read_text(encoding="utf-8").splitlines()[-1] == "False 0"
         return {"stale_attachment": "refused", "export": True, "layout": layout(page)}
 
 
@@ -646,7 +710,7 @@ def chat_analytics(browser):
         assert not progress.count()
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Export", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "Order register" in html and "March 2026 · 6 sample sales" in html
         assert "Frozen analysis" in html and "North leads" in html
         assert not any(word in html for word in ("Regional comparison", "Acacia", "<script", "<img", "chat_slot"))
@@ -697,7 +761,7 @@ def chat_actions(browser, folder):
         assert metrics.all_text_contents() == ["20", "Cancelled", "1"]
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Export", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "Ceramics · Lille" in html and "Declined" in html and "Expired" in html and "Applied" in html
         ids = {json.loads(f)["proposal_id"] for f in frames if isinstance(f, str) and '"chat_proposal"' in f}
         assert len(ids) == 4 and not any(i in html for i in ids)
@@ -764,7 +828,7 @@ def answer(turn):
         assert chat.get_by_role("button").all_text_contents() == ["Exporter"]
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Exporter").click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "Issue indéterminée" in html and "Échec" in html and "&lt;img" in html
         assert all(w not in html for w in ("hidden-secret", "<img", "<button", "<script"))
     return {"redacted_failure": True, "pending_to_unknown": True, "read_only_archive": True}
@@ -774,7 +838,7 @@ def chat_history(browser, folder):
     """Two overlapping replies, one prefix fork, then a different server and browser."""
     folder.mkdir()
     script = folder / "app.py"
-    script.write_text((Path(__file__).resolve().parents[2] / "examples/reactive/chat_history.py").read_text())
+    script.write_text((Path(__file__).resolve().parents[2] / "examples/reactive/chat_history.py").read_text(encoding="utf-8"), encoding="utf-8")
     with serve(script) as url, client(browser, url) as page:
         chat = page.locator(".pal-chat")
         log = chat.locator(".chat-log")
@@ -805,7 +869,7 @@ def chat_history(browser, folder):
         assert "Lille · Question 2" in log.inner_text()
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Export", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "How many seats are left?" in html and "Question 2" in html
         assert not any(word in html for word in ("<button", "<script", "Northern report", "Lyon", "conversation_id"))
         sizes = layout(page)
@@ -876,7 +940,7 @@ def main():
     parser.add_argument("--chart-captures", type=Path, help="save gallery screenshots by browser")
     cases = ("charts", "locales", "studio", "examples", "chat", "chat_analytics", "chat_actions", "chat_history", "chat_ecosystem",
              "reactive", "billing", "reservations", "exploration", "offline",
-             "remount", "large", "upload", "recovery")
+             "remount", "controls", "large", "upload", "recovery")
     parser.add_argument("--cases", nargs="+", choices=cases, default=cases)
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--repeats", type=int, default=3)
@@ -928,6 +992,8 @@ def main():
                             item.update(recovery(browser, folder))
                         elif kind == "remount":
                             item.update(remount(browser, folder))
+                        elif kind == "controls":
+                            item.update(controls(browser, folder))
                         elif kind == "exploration":
                             item.update(exploration(browser))
                         elif kind == "offline":

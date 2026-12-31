@@ -62,6 +62,35 @@ def test_pull_is_lazy_and_equal_intermediate_cuts_off_the_whole_cone():
     assert seen == ["odd", "even"]
 
 
+@pytest.mark.parametrize(
+    ("project", "publications"),
+    [(lambda n: n, 1), (lambda n: (n,), 1), (lambda n: (n,) * 257, 2), (lambda n: [n], 2)],
+)
+def test_equal_derived_results_only_cut_off_safe_comparisons(project, publications):
+    runtime = Runtime()
+    seen = []
+    with runtime.mount():
+        source = p.state(0)
+        result = p.derived(lambda: project(source() % 2))
+        watch(result, seen.append)
+    source.set(2)
+    assert seen == [project(0)] * publications
+
+
+def test_rollback_discards_replacements_not_in_place_changes():
+    runtime = Runtime()
+    with runtime.mount():
+        cart = p.state([])
+    with pytest.raises(ValueError), runtime.batch():
+        cart.set([*cart.peek(), "book"])
+        raise ValueError("cancel")
+    assert cart.peek() == []
+    with pytest.raises(ValueError), runtime.batch():
+        cart.peek().append("book")
+        raise ValueError("cancel")
+    assert cart.peek() == ["book"]
+
+
 def test_branch_rewires_even_on_equal_output_and_does_not_force_old_inputs():
     runtime = Runtime()
     seen = []

@@ -9,6 +9,19 @@ from .errors import PalierError
 _JS_SAFE_INTEGER = 2**53 - 1
 
 
+def _numeric_scalar(value: Any) -> Any:
+    """Normalize only numeric scalars, not arrays, booleans or temporal values."""
+    if type(value).__module__.split(".")[0] == "numpy":
+        import numpy as np
+
+        if isinstance(value, np.generic):
+            if value.dtype.kind in ("i", "u"):
+                return int(value)
+            if value.dtype.kind == "f":
+                return float(value)
+    return value
+
+
 def _unwrap(value: Any) -> Any:
     if hasattr(value, "item") and not isinstance(value, (dict, list, tuple, set)):
         try:
@@ -31,7 +44,7 @@ def _raw_option_items(options: Any) -> list[Any]:
     return [_unwrap(item) for item in raw_items]
 
 
-def _options(options: Any, format_func: Callable[[Any], str]) -> tuple[list, list[str]]:
+def _options(options: Any, format_func: Callable[[Any], str], *, name: str = "") -> tuple[list, list[str]]:
     # A DataFrame supplies options from its first column, not column names.
     raw_items = _raw_option_items(options)
     values: list[Any] = []
@@ -44,7 +57,13 @@ def _options(options: Any, format_func: Callable[[Any], str]) -> tuple[list, lis
             # identical duplicate values (e.g. ['a', 'a', 'b']) deduplicate cleanly.
             if seen[lbl] == v and type(seen[lbl]) is type(v):
                 continue
-            raise PalierError("Widget labels must be distinct. Use format_func to disambiguate options.")
+            shown = str(v) if str(seen[lbl]) == str(v) else lbl
+            prefix = f"{name}: " if name else ""
+            raise PalierError(
+                f"{prefix}Option labels must be distinct: {shown!r} is shared by "
+                f"{type(seen[lbl]).__name__} and {type(v).__name__}. "
+                "Pass values with distinct string representations."
+            )
         seen[lbl] = v
         values.append(v)
         labels.append(lbl)
@@ -56,17 +75,39 @@ def _need(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _number(raw: Any, like: type) -> int | float:
-    if isinstance(raw, int):
-        _need(abs(raw) <= _JS_SAFE_INTEGER, "integer is not representable by the browser")
-    _need(isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw), "not a number")
+def _number(raw: Any, like: type, *, name: str = "") -> int | float:
+    raw = _numeric_scalar(raw)
+    prefix = f"{name}: " if name else ""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        _need(
+            abs(raw) <= _JS_SAFE_INTEGER,
+            f"{prefix}integer is not representable by the browser (must be within ±{_JS_SAFE_INTEGER}).",
+        )
+    expected = "a finite integer" if like is int else "a finite number"
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"{prefix}not a number (expected {expected}, got non-finite float {raw}).")
+    _need(
+        isinstance(raw, (int, float)) and not isinstance(raw, bool),
+        f"{prefix}not a number (expected {expected}, got {type(raw).__name__}; pass a Python int or float).",
+    )
     if like is int:
-        _need(abs(raw) <= _JS_SAFE_INTEGER and raw == int(raw), "not a safe integer")
+        _need(
+            abs(raw) <= _JS_SAFE_INTEGER and raw == int(raw),
+            f"{prefix}not a safe integer (expected a Python int within ±{_JS_SAFE_INTEGER}, got {type(raw).__name__} {raw}).",
+        )
     return int(raw) if like is int else float(raw)
 
 
-def _between(value, low, high):
-    _need((low is None or value >= low) and (high is None or value <= high), "out of range")
+def _between(value, low, high, *, name: str = ""):
+    if (low is not None and value < low) or (high is not None and value > high):
+        if low is not None and high is not None:
+            bounds = f"[{low}, {high}]"
+        elif low is not None:
+            bounds = f">= {low}"
+        else:
+            bounds = f"<= {high}"
+        prefix = f"{name}: " if name else ""
+        raise ValueError(f"{prefix}value {value} is out of range (expected {bounds}).")
     return value
 
 

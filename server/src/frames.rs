@@ -54,7 +54,10 @@ pub enum ToWorker<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         trace_id: Option<String>,
     },
-    Remote { sid: &'a str, request: Value },
+    Remote {
+        sid: &'a str,
+        request: Value,
+    },
     Upload {
         sid: &'a str,
         id: &'a str,
@@ -64,12 +67,29 @@ pub enum ToWorker<'a> {
         path: Option<&'a str>,
     },
     #[serde(rename = "chat_stop")]
-    ChatStop { sid: &'a str, conversation: &'a str, run: &'a str },
-    Cancel { sid: &'a str },
+    ChatStop {
+        sid: &'a str,
+        conversation: &'a str,
+        run: &'a str,
+    },
+    Cancel {
+        sid: &'a str,
+    },
     /// The browser is back: finish a run that was cancelled when it left.
-    Resume { sid: &'a str, values: Option<&'a HashMap<String, Vec<String>>> },
-    Close { sid: &'a str },
-    Invalidate { sid: &'a str },
+    Resume {
+        sid: &'a str,
+        values: Option<&'a HashMap<String, Vec<String>>>,
+    },
+    /// Ordered after the last admitted event. This is not a request to cancel.
+    Drain {
+        sid: &'a str,
+    },
+    Close {
+        sid: &'a str,
+    },
+    Invalidate {
+        sid: &'a str,
+    },
 }
 
 /// Received from the worker.
@@ -84,23 +104,70 @@ pub enum FromWorker {
         widget: bool,
         props: Box<RawValue>,
     },
-    Chat { sid: String, event: Value },
-    Del { sid: String, id: String },
-    Remote { sid: String, id: String, params: Box<RawValue> },
-    Table { sid: String, name: String },
-    TableSlice { sid: String, name: String, previous: String, base: String },
-    Asset { sid: String, name: String, mime: String, filename: Option<String> },
-    Page { sid: String, rest: serde_json::Map<String, Value> },
-    Run { sid: String, rest: serde_json::Map<String, Value> },
-    Checkpoint { sid: String, state: Option<Box<RawValue>> },
-    Reset { sid: String },
-    Query { sid: String, params: Box<RawValue> },
-    Toast { sid: String, body: String, icon: Option<String> },
+    Chat {
+        sid: String,
+        event: Value,
+    },
+    Del {
+        sid: String,
+        id: String,
+    },
+    Remote {
+        sid: String,
+        id: String,
+        params: Box<RawValue>,
+    },
+    Table {
+        sid: String,
+        name: String,
+    },
+    TableSlice {
+        sid: String,
+        name: String,
+        previous: String,
+        base: String,
+    },
+    Asset {
+        sid: String,
+        name: String,
+        mime: String,
+        filename: Option<String>,
+    },
+    Page {
+        sid: String,
+        rest: serde_json::Map<String, Value>,
+    },
+    Run {
+        sid: String,
+        rest: serde_json::Map<String, Value>,
+    },
+    Checkpoint {
+        sid: String,
+        state: Option<Box<RawValue>>,
+    },
+    Reset {
+        sid: String,
+    },
+    Query {
+        sid: String,
+        params: Box<RawValue>,
+    },
+    Toast {
+        sid: String,
+        body: String,
+        icon: Option<String>,
+    },
     UploadFreed {
         sid: String,
         bytes: usize,
         file_id: Option<String>,
         file_ids: Vec<String>,
+    },
+    /// One application failure. The worker already wrote its journal line:
+    /// the reference and the position stay on the private pipe.
+    AppError,
+    Drained {
+        sid: String,
     },
     Ready,
     Invalidate,
@@ -166,7 +233,10 @@ fn parse_worker_frame(bytes: &[u8]) -> io::Result<FromWorker> {
             widget: env.widget.unwrap_or(false),
             props: env.props.ok_or_else(|| missing("props"))?,
         }),
-        "del" => Ok(FromWorker::Del { sid: env.sid, id: env.id.ok_or_else(|| missing("id"))? }),
+        "del" => Ok(FromWorker::Del {
+            sid: env.sid,
+            id: env.id.ok_or_else(|| missing("id"))?,
+        }),
         "chat" => Ok(FromWorker::Chat {
             sid: env.sid,
             event: serde_json::from_str(env.params.ok_or_else(|| missing("params"))?.get())?,
@@ -176,46 +246,90 @@ fn parse_worker_frame(bytes: &[u8]) -> io::Result<FromWorker> {
             id: env.id.ok_or_else(|| missing("id"))?,
             params: env.params.ok_or_else(|| missing("params"))?,
         }),
-        "table" => Ok(FromWorker::Table { sid: env.sid, name: env.ref_name.ok_or_else(|| missing("ref"))? }),
+        "table" => Ok(FromWorker::Table {
+            sid: env.sid,
+            name: env.ref_name.ok_or_else(|| missing("ref"))?,
+        }),
         "table_slice" => Ok(FromWorker::TableSlice {
             sid: env.sid,
             name: env.ref_name.ok_or_else(|| missing("ref"))?,
-            previous: env.previous_table.ok_or_else(|| missing("previous_table"))?,
+            previous: env
+                .previous_table
+                .ok_or_else(|| missing("previous_table"))?,
             base: env.base_table.ok_or_else(|| missing("base_table"))?,
         }),
         "asset" => Ok(FromWorker::Asset {
             sid: env.sid,
             name: env.ref_name.ok_or_else(|| missing("ref"))?,
-            mime: env.mime.unwrap_or_else(|| "application/octet-stream".into()),
+            mime: env
+                .mime
+                .unwrap_or_else(|| "application/octet-stream".into()),
             filename: env.filename,
         }),
         "page" => {
             let mut rest = serde_json::Map::new();
-            if let Some(v) = env.title { rest.insert("title".into(), v); }
-            if let Some(v) = env.icon { rest.insert("icon".into(), Value::String(v)); }
-            if let Some(v) = env.layout { rest.insert("layout".into(), v); }
-            if let Some(v) = env.theme { rest.insert("theme".into(), v); }
-            if let Some(v) = env.design_theme { rest.insert("design_theme".into(), v); }
-            if let Some(v) = env.locale { rest.insert("locale".into(), v); }
+            if let Some(v) = env.title {
+                rest.insert("title".into(), v);
+            }
+            if let Some(v) = env.icon {
+                rest.insert("icon".into(), Value::String(v));
+            }
+            if let Some(v) = env.layout {
+                rest.insert("layout".into(), v);
+            }
+            if let Some(v) = env.theme {
+                rest.insert("theme".into(), v);
+            }
+            if let Some(v) = env.design_theme {
+                rest.insert("design_theme".into(), v);
+            }
+            if let Some(v) = env.locale {
+                rest.insert("locale".into(), v);
+            }
             Ok(FromWorker::Page { sid: env.sid, rest })
         }
         "run" => {
             let mut rest = serde_json::Map::new();
-            if let Some(v) = env.busy { rest.insert("busy".into(), v); }
-            if let Some(v) = env.cancelled { rest.insert("cancelled".into(), Value::Bool(v)); }
-            if let Some(v) = env.forced { rest.insert("forced".into(), Value::Bool(v)); }
-            if let Some(v) = env.restored { rest.insert("restored".into(), Value::Bool(v)); }
-            if let Some(v) = env.ms { rest.insert("ms".into(), v); }
-            if let Some(v) = env.ran { rest.insert("ran".into(), v); }
-            if let Some(v) = env.visited { rest.insert("visited".into(), v); }
-            if let Some(v) = env.total { rest.insert("total".into(), v); }
-            if let Some(v) = env.native { rest.insert("native".into(), v); }
-            if let Some(v) = env.execution { rest.insert("execution".into(), v); }
-            if let Some(v) = env.rejected { rest.insert("rejected".into(), v); }
+            if let Some(v) = env.busy {
+                rest.insert("busy".into(), v);
+            }
+            if let Some(v) = env.cancelled {
+                rest.insert("cancelled".into(), Value::Bool(v));
+            }
+            if let Some(v) = env.forced {
+                rest.insert("forced".into(), Value::Bool(v));
+            }
+            if let Some(v) = env.restored {
+                rest.insert("restored".into(), Value::Bool(v));
+            }
+            if let Some(v) = env.ms {
+                rest.insert("ms".into(), v);
+            }
+            if let Some(v) = env.ran {
+                rest.insert("ran".into(), v);
+            }
+            if let Some(v) = env.visited {
+                rest.insert("visited".into(), v);
+            }
+            if let Some(v) = env.total {
+                rest.insert("total".into(), v);
+            }
+            if let Some(v) = env.native {
+                rest.insert("native".into(), v);
+            }
+            if let Some(v) = env.execution {
+                rest.insert("execution".into(), v);
+            }
+            if let Some(v) = env.rejected {
+                rest.insert("rejected".into(), v);
+            }
             Ok(FromWorker::Run { sid: env.sid, rest })
         }
         "reset" => Ok(FromWorker::Reset { sid: env.sid }),
-        "checkpoint" => Ok(FromWorker::Checkpoint { sid: env.sid, state: env.state }),
+        "checkpoint" => Ok(FromWorker::Checkpoint {
+            sid: env.sid,
+            state: env.state,
+        }),
         "query" => Ok(FromWorker::Query {
             sid: env.sid,
             params: env.params.ok_or_else(|| missing("params"))?,
@@ -231,9 +345,14 @@ fn parse_worker_frame(bytes: &[u8]) -> io::Result<FromWorker> {
             file_id: env.file_id,
             file_ids: env.file_ids,
         }),
+        "app_error" => Ok(FromWorker::AppError),
+        "drained" => Ok(FromWorker::Drained { sid: env.sid }),
         "ready" => Ok(FromWorker::Ready),
         "invalidate" => Ok(FromWorker::Invalidate),
-        other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown op: {other}"))),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown op: {other}"),
+        )),
     }
 }
 
@@ -241,16 +360,33 @@ fn parse_worker_frame(bytes: &[u8]) -> io::Result<FromWorker> {
 struct RefOnly<'a> {
     #[serde(rename = "ref")]
     r: Option<&'a str>,
+    asset_ref: Option<&'a str>,
 }
 
-/// Extract `props.ref` without parsing the rest of `props`.
+/// Extract a table reference without parsing unrelated element props.
 pub fn extract_ref(kind: &str, props: &RawValue) -> Option<String> {
-    if !matches!(kind, "dataframe" | "data_editor" | "component" | "plotly" | "chart" | "download_button" | "image" | "logo") {
+    if !matches!(kind, "dataframe" | "data_editor" | "chart") {
         return None;
     }
     serde_json::from_str::<RefOnly<'_>>(props.get())
         .ok()
         .and_then(|found| found.r.map(str::to_owned))
+}
+
+/// Extract the session asset reference owned by an element, including across
+/// transient `spinner` or `error` placeholders for that same element.
+pub fn extract_asset_ref(kind: &str, props: &RawValue) -> Option<String> {
+    if !matches!(
+        kind,
+        "component" | "plotly" | "download_button" | "image" | "logo" | "spinner" | "error"
+    ) {
+        return None;
+    }
+    let found = serde_json::from_str::<RefOnly<'_>>(props.get()).ok()?;
+    match kind {
+        "spinner" | "error" => found.asset_ref.map(str::to_owned),
+        _ => found.r.or(found.asset_ref).map(str::to_owned),
+    }
 }
 
 pub async fn write<W: AsyncWrite + Unpin>(out: &mut W, message: &ToWorker<'_>) -> io::Result<()> {
@@ -276,7 +412,9 @@ pub async fn write_with_blob<W: AsyncWrite + Unpin>(
 
 /// Reads one frame. `None` means the worker closed the stream cleanly at a frame boundary.
 /// Any truncated header (1..7 bytes before EOF) returns `UnexpectedEof`.
-pub async fn read<R: AsyncRead + Unpin>(input: &mut R) -> io::Result<Option<(FromWorker, Vec<u8>)>> {
+pub async fn read<R: AsyncRead + Unpin>(
+    input: &mut R,
+) -> io::Result<Option<(FromWorker, Vec<u8>)>> {
     let mut first = [0u8; 1];
     match input.read_exact(&mut first).await {
         Ok(_) => {}
@@ -304,12 +442,20 @@ mod tests {
     #[test]
     fn restoration_is_an_open_with_state_and_never_an_event() {
         let message = br#"{"op":"checkpoint","sid":"s1","state":{"count":3}}"#;
-        let FromWorker::Checkpoint { sid, state: Some(state) } = parse_worker_frame(message).unwrap() else {
+        let FromWorker::Checkpoint {
+            sid,
+            state: Some(state),
+        } = parse_worker_frame(message).unwrap()
+        else {
             panic!("expected state")
         };
         let query = HashMap::from([("tag".to_string(), vec!["hello".to_string()])]);
         let restore = ToWorker::Restore {
-            sid: &sid, query: &query, user: None, trace_id: None, restore: &state,
+            sid: &sid,
+            query: &query,
+            user: None,
+            trace_id: None,
+            restore: &state,
         };
         let encoded = serde_json::to_value(restore).unwrap();
         assert_eq!(encoded["type"], "open");
@@ -320,9 +466,23 @@ mod tests {
     }
 
     #[test]
+    fn an_app_error_carries_nothing_to_the_session() {
+        let message = br#"{"op":"app_error","sid":"s1","reference":"E-0A1B2C3D","line":"ValueError at app.py:7 in fail"}"#;
+        assert!(matches!(
+            parse_worker_frame(message).unwrap(),
+            FromWorker::AppError
+        ));
+    }
+
+    #[test]
     fn run_preserves_visited_executed_and_cancelled_as_separate_fields() {
-        let frame = parse_worker_frame(br#"{"op":"run","busy":false,"ran":3,"visited":5,"cancelled":true}"#).unwrap();
-        let FromWorker::Run { rest, .. } = frame else { panic!("expected run") };
+        let frame = parse_worker_frame(
+            br#"{"op":"run","busy":false,"ran":3,"visited":5,"cancelled":true}"#,
+        )
+        .unwrap();
+        let FromWorker::Run { rest, .. } = frame else {
+            panic!("expected run")
+        };
         assert_eq!(rest["ran"], 3);
         assert_eq!(rest["visited"], 5);
         assert_eq!(rest["cancelled"], true);
@@ -363,8 +523,16 @@ mod tests {
     #[tokio::test]
     async fn writes_upload_frame_with_binary_blob() {
         let mut buf = Vec::new();
-        let msg = ToWorker::Upload { sid: "s1", id: "f1", name: "a.csv", mime: "text/csv", path: None };
-        write_with_blob(&mut buf, &msg, b"x,y\n1,2\n").await.unwrap();
+        let msg = ToWorker::Upload {
+            sid: "s1",
+            id: "f1",
+            name: "a.csv",
+            mime: "text/csv",
+            path: None,
+        };
+        write_with_blob(&mut buf, &msg, b"x,y\n1,2\n")
+            .await
+            .unwrap();
         let json_len = u32::from_be_bytes(buf[0..4].try_into().unwrap()) as usize;
         let blob_len = u32::from_be_bytes(buf[4..8].try_into().unwrap()) as usize;
         assert_eq!(blob_len, 8);
@@ -391,7 +559,9 @@ mod tests {
         assert_eq!(parsed["path"], "/tmp/palier/f2.upload");
 
         let mut cancel_buf = Vec::new();
-        write(&mut cancel_buf, &ToWorker::Cancel { sid: "s1" }).await.unwrap();
+        write(&mut cancel_buf, &ToWorker::Cancel { sid: "s1" })
+            .await
+            .unwrap();
         let clen = u32::from_be_bytes(cancel_buf[0..4].try_into().unwrap()) as usize;
         let cparsed: Value = serde_json::from_slice(&cancel_buf[8..8 + clen]).unwrap();
         assert_eq!(cparsed["type"], "cancel");
@@ -408,7 +578,12 @@ mod tests {
         };
         write(
             &mut open_buf,
-            &ToWorker::Open { sid: "s1", query: &query, user: Some(&user), trace_id: None },
+            &ToWorker::Open {
+                sid: "s1",
+                query: &query,
+                user: Some(&user),
+                trace_id: None,
+            },
         )
         .await
         .unwrap();
@@ -499,5 +674,43 @@ mod tests {
             let err = read(&mut truncated.as_slice()).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
+    }
+
+    #[test]
+    fn extracts_asset_ref_for_assets_and_placeholders_only() {
+        let raw = |s: &str| RawValue::from_string(s.into()).unwrap();
+        assert_eq!(
+            extract_asset_ref("component", &raw(r#"{"ref":"a1"}"#)).as_deref(),
+            Some("a1")
+        );
+        assert_eq!(extract_ref("plotly", &raw(r#"{"ref":"p1"}"#)), None);
+        assert_eq!(
+            extract_asset_ref("plotly", &raw(r#"{"ref":"p1"}"#)).as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            extract_asset_ref(
+                "spinner",
+                &raw(r#"{"body":"Loading","target":"plotly","asset_ref":"p1"}"#)
+            )
+            .as_deref(),
+            Some("p1"),
+        );
+        assert_eq!(
+            extract_asset_ref("error", &raw(r#"{"body":"Err","asset_ref":"a1"}"#)).as_deref(),
+            Some("a1"),
+        );
+        assert_eq!(
+            extract_asset_ref("spinner", &raw(r#"{"body":"Loading","ref":"t1"}"#)),
+            None
+        );
+        assert_eq!(
+            extract_asset_ref("error", &raw(r#"{"body":"Err","ref":"t1"}"#)),
+            None
+        );
+        assert_eq!(
+            extract_asset_ref("dataframe", &raw(r#"{"ref":"t1","asset_ref":"a1"}"#)),
+            None
+        );
     }
 }

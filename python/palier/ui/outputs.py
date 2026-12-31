@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from numbers import Integral
 from typing import Any, Literal
 
 from ..dataset import MeasureValue
 from ..reactive import State
+from ..validation import _numeric_scalar
 from .screen import Control, Props, current
 
 
@@ -16,14 +18,24 @@ def _body(fields: Props) -> Props:
 
 
 def title(body: Any, *, level: int = 1, span: int | None = None) -> None:
-    current().element("title", {"body": body, "level": level}, render=_body, span=span)
+    """Heading with inline Markdown; level=1 is the largest. Pass a signal to keep it live."""
+    current().element("title", {"body": body, "level": _numeric_scalar(level)}, render=_body, span=span)
 
 
 def text(body: Any, *, span: int | None = None) -> None:
+    """Literal monospaced text: line breaks are kept and Markdown is not interpreted.
+
+    Pass a signal, p.text(n), or a p.derived formula to follow changes. Reading n() at the
+    top level raises.
+    """
     current().element("text", {"body": body}, render=_body, span=span)
 
 
 def markdown(body: Any, *, span: int | None = None) -> None:
+    """Markdown block: headings, lists, tables, code, quotes and links.
+
+    Raw HTML is shown as text. Pass a signal to keep it live.
+    """
     current().element("markdown", {"body": body}, render=_body, span=span)
 
 
@@ -31,7 +43,9 @@ def _formatted(value: Any, spec: str | None) -> str:
     if value is None:
         return "—"
     if spec == "EUR":
-        # Send a decimal literal; presentation belongs to the active renderer.
+        # The fixed-point format on int otherwise goes through a float.
+        if isinstance(value, Integral):
+            value = Decimal(int(value))
         return format(value, ".2f") + " €"
     return format(value, spec) if spec else str(value)
 
@@ -73,6 +87,7 @@ def metric(
         control = Control(bind, choose, lambda choice: choice == key, False, replayable=False)
 
     def render(fields: Props) -> Props:
+        fields["value"] = _numeric_scalar(fields["value"])
         if "chart_data" in fields:
             import math
 
@@ -80,7 +95,7 @@ def metric(
             fields["chart_data"] = [v if v is not None and math.isfinite(v) else None for v in points]
         if "choice" in fields:
             fields["active"] = fields.pop("choice") == key
-        if (format in (None, "EUR") and isinstance(fields["value"], (int, float, Decimal))
+        if (format in (None, "EUR") and isinstance(fields["value"], (Integral, float, Decimal))
                 and not isinstance(fields["value"], bool)):
             fields["number_kind"] = format or "plain"
         fields["value"] = _formatted(fields["value"], format)
@@ -93,6 +108,7 @@ def metric(
 
 
 def callout(body: Any, *, tone: str = "info", span: int | None = None) -> None:
+    """Message box. tone is info, success, warning or error; the body accepts inline Markdown."""
     if tone not in ("info", "success", "warning", "error"):
         raise ValueError("Expected info, success, warning or error.")
     current().element("callout", {"body": body, "tone": tone}, render=_body, span=span)

@@ -21,7 +21,7 @@ import websockets
 from palier.cli import SERVER as SERVER_NAME
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT / "server" / "target" / "release" / SERVER_NAME
+SERVER = Path(os.environ.get("PALIER_SERVER") or ROOT / "server" / "target" / "release" / SERVER_NAME)
 
 
 @contextmanager

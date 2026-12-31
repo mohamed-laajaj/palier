@@ -72,15 +72,16 @@ export function analysisPlot(svg, grid, axis, marks, width, p, {fmt, axisFmt, ti
     const texts = values.map((v, i) => [v, second[i]].map(t => axisFmt(t, max, p)));
     const col = Math.min(120, Math.max(66, ...texts.flat().map(s => 7 * s.length + 14)));
     const split = width < left + 2 * col + 110;
-    const right = width - (split ? col : col * 2) - 12;
+    const end = width - 6;
+    const right = end - (split ? col : col * 2) - 11;
     const pos = v => left + (v - low) * (right - left) / (high - low);
     height = Math.max(height, n * (split ? 51 : 36) + 32);
     const band = (height - 32) / n;
     const actual = p.series[0].name, target = p.series[1].name;
-    axis.append(caption(width - 1, 15, split ? shortName(actual + " / " + target, width - 18) : shortName(target, col), "end"));
-    if (!split) axis.append(caption(width - col - 1, 15, shortName(actual, col), "end"));
+    axis.append(caption(end, 15, split ? shortName(actual + " / " + target, width - 18) : shortName(target, col), "end"));
+    if (!split) axis.append(caption(end - col, 15, shortName(actual, col), "end"));
     if (!split && target.length * 7 + 20 < col) {
-      const key = width - target.length * 7 - 10;
+      const key = end - target.length * 7 - 9;
       axis.append(h("line", {class:"target-tick", x1:key, x2:key, y1:5, y2:17}));
     }
     values.forEach((v, i) => {
@@ -88,8 +89,8 @@ export function analysisPlot(svg, grid, axis, marks, width, p, {fmt, axisFmt, ti
       boxes[i] = {x: 0, y: y - band / 2, w: width, h: band};
       grid.append(background(left, y - 6, right - left, 12));
       axis.append(caption(0, y + 4, shortName(p.x[i], left - 10), "start"),
-        caption(width - (split ? 0 : col) - 1, y + (split ? -3 : 4), texts[i][0], "end", "strong"),
-        caption(width - 1, y + (split ? 12 : 4), texts[i][1], "end"));
+        caption(end - (split ? 0 : col), y + (split ? -3 : 4), texts[i][0], "end", "strong"),
+        caption(end, y + (split ? 12 : 4), texts[i][1], "end"));
       if (v != null) mark(i, Math.min(pos(0), pos(v)), y - 6, Math.abs(pos(v) - pos(0)), 12, "actual s0");
       if (t != null) marks.append(h("line", {class: "target-tick", x1: pos(t), x2: pos(t), y1: y - 11, y2: y + 11}));
     });

@@ -1,6 +1,7 @@
 """Cross-layer checks: failed commits, session lifetimes and versioned inputs."""
 
 import json
+import re
 import sys
 import threading
 from pathlib import Path
@@ -111,7 +112,7 @@ def test_component_invalid_number_is_a_leaf_error_and_recovers(tmp_path, mount):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_command_survives_navigation_and_announces_completion(mount, monkeypatch, fail):
+def test_command_survives_navigation_and_announces_completion(mount, causes, monkeypatch, fail):
     gate = SimpleNamespace(
         entered=threading.Event(), release=threading.Event(), effects=[], fail=fail
     )
@@ -141,7 +142,11 @@ def test_command_survives_navigation_and_announces_completion(mount, monkeypatch
     app.settle()
     assert gate.effects == ([] if fail else ["payment"])
     (notice,) = [o for o in ops if o["op"] == "toast"]
-    assert ("payment refused" in notice["body"]) == fail
+    if fail:
+        assert re.fullmatch(r"Command failed\. Reference: E-[0-9A-F]{8}", notice["body"])
+    else:
+        assert notice["body"] == "Command completed."
+    assert [str(error) for _, error in causes] == (["payment refused"] if fail else [])
     assert not app.screen.jobs.active
 
 
@@ -216,15 +221,23 @@ def test_watcher_caches_module_paths_but_detects_new_imports(tmp_path, monkeypat
     worker = Worker(source, None)
     worker._watched_snapshot()
     calls = []
+    py_reads = []
     real = Path.resolve
+    real_read = Path.read_bytes
 
     def resolve(path, *args, **kwargs):
         calls.append(path)
         return real(path, *args, **kwargs)
 
+    def read_bytes(path, *args, **kwargs):
+        if path.suffix == ".py":
+            py_reads.append(path)
+        return real_read(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
     worker._watched_snapshot()
-    assert calls == []
+    assert calls == [] and py_reads == []
     local = tmp_path / "panel.py"
     local.write_text("x = 1")
     monkeypatch.setitem(sys.modules, "_panel", SimpleNamespace(__file__=str(local)))

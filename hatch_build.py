@@ -1,4 +1,6 @@
 """Build the Rust runtime only for a distributable wheel, never for editable metadata."""
+import hashlib
+import json
 import os
 import platform
 import re
@@ -105,6 +107,53 @@ def _build_env(root: Path, target: Path) -> dict[str, str]:
     return env
 
 
+def _rust_target_for_tag(tag: str) -> str | None:
+    if tag.startswith("macosx_"):
+        if tag.endswith("_arm64"):
+            return "aarch64-apple-darwin"
+        if tag.endswith("_x86_64"):
+            return "x86_64-apple-darwin"
+    if tag.startswith(("manylinux_", "musllinux_", "linux_")):
+        libc = "musl" if tag.startswith("musllinux_") else "gnu"
+        for arch in ("x86_64", "aarch64"):
+            if tag.endswith("_" + arch):
+                return f"{arch}-unknown-linux-{libc}"
+    if tag == "win_amd64":
+        return "x86_64-pc-windows-msvc"
+    return None
+
+
+def _build_wheel_inventory(root: Path, binary: Path, filename: str, tag: str) -> dict:
+    catalog_path = root / "python/palier/notices/lock-inventory.json"
+    catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    cargo_lock = root / "server/Cargo.lock"
+    if hashlib.sha256(cargo_lock.read_bytes()).hexdigest() != catalog["cargo_lock_sha256"]:
+        raise RuntimeError(
+            "python/palier/notices/lock-inventory.json is out of sync with server/Cargo.lock. "
+            "Run: python tools/native/third_party_notices.py --write"
+        )
+    target = _rust_target_for_tag(tag)
+    if target not in catalog["targets"]:
+        raise RuntimeError(f"Unsupported target triple for third-party wheel inventory: {target!r} (tag={tag!r})")
+    by_id = {entry["id"]: entry for entry in catalog["crates"]}
+    crates = [
+        {k: by_id[cid][k] for k in ("id", "name", "version", "license", "repository", "license_files", "notice_files")}
+        for cid in catalog["targets"][target]
+    ]
+    return {
+        "schema": catalog["schema"],
+        "target": target,
+        "wheel_tag": f"py3-none-{tag}",
+        "binary": f"palier/bin/{filename}",
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+        "cargo_lock_sha256": catalog["cargo_lock_sha256"],
+        "notice_file": "palier/notices/THIRD_PARTY_NOTICES.txt",
+        "bundled_assets": catalog["bundled_assets"],
+        "crate_count": len(crates),
+        "crates": crates,
+    }
+
+
 class PalierBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
         if version == "editable":
@@ -129,14 +178,21 @@ class PalierBuildHook(BuildHookInterface):
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise RuntimeError(f"Missing executable palier-server: {binary}")
         build_data["pure_python"] = False
-        build_data["tag"] = f"py3-none-{platform_tag(binary)}"
+        tag = platform_tag(binary)
+        build_data["tag"] = f"py3-none-{tag}"
         self._assets = tempfile.TemporaryDirectory(prefix="palier-assets-")
         editor = Path(self._assets.name) / "theme.html"
         subprocess.run(
             [sys.executable, str(root / "assets/studio/build.py"), str(editor)], check=True
         )
+        wheel_inventory = Path(self._assets.name) / "third-party-inventory.json"
+        wheel_inventory.write_text(
+            json.dumps(_build_wheel_inventory(root, binary, filename, tag), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
         build_data["force_include"].update({
             str(binary): f"palier/bin/{filename}",
+            str(wheel_inventory): "palier/notices/third-party-inventory.json",
             **{str(root / "server/web" / asset): f"palier/web/{asset}"
                for asset in ("dom.js", "layout.js", "chart.js", "chart_tools.js", "analysis.js", "plot_adapter.js")},
             str(root / "server/web/style.css"): "palier/web/style.css",

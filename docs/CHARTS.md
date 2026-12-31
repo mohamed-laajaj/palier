@@ -20,9 +20,15 @@ Install the `data` extra. Run `palier run examples/reactive/charts.py`, or creat
 | Which categories hit their targets? | `p.bullet` with a target column |
 | How are observations distributed? | `p.histogram` with bins and a quantitative column |
 
+Finite NumPy scalars, including pandas aggregates, work as `y_ref`, `start`, `target` and point `size`. `bins` requires an integer from 1 to 200. Booleans, arrays and durations are not numbers here.
+
 Pass signals or datasets, not a repeatedly reconstructed component tree. `select=` names the logical value; use the returned selection or filtered dataset in the detail view. Hover is not a committed filter. Use a shared selection state when views should stay linked. Do not identify a row by the position of a sampled point. A stale selection must be checked against its data version.
 
 Missing values and gaps in a declared cadence break a line. Sampling preserves gap boundaries and extrema across series. A budget too small for mandatory points must not silently join segments. The inspector and strict export are useful when checking dense charts. A day without records may mean zero in a complete register, but the chart cannot infer that assumption; express it in the source.
+
+## Reading a metric change
+
+For `p.metric(delta=...)`, the arrow follows the sign of the first displayed amount or duration, both live and in HTML. A rounded zero (`−0.00 %`), `0:00` and text without a leading number stay neutral. `-0:15` points down and `+0h30` points up. Colons and the short units `d`, `j`, `h`, `min` can join duration components. A comparison such as `0 vs 120` does not change direction. `delta_color="inverse"` swaps the colors; `"off"` removes color, not the arrow.
 
 ## Link chart selections to a table
 

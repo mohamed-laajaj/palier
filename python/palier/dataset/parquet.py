@@ -109,11 +109,13 @@ class Plan:
     pool: ParquetPool | None = None
     origin: Path | Future[Any] | None = None
     steps: tuple[bytes, ...] = ()
+    duckdb_ns: frozenset[str] = frozenset()
 
-    def step(self, lazy: Any, *operation: Any) -> Plan:
+    def step(self, lazy: Any, *operation: Any, duckdb_ns: frozenset[str] | None = None) -> Plan:
+        marked = self.duckdb_ns if duckdb_ns is None else duckdb_ns
         if self.pool is None or not operation or not _literal(operation):
-            return Plan(lazy, self.scan)
+            return Plan(lazy, self.scan, duckdb_ns=marked)
         # Type-sensitive (e.g. True != 1), bounded per step even for a long
         # permission list. Only plain values are encoded; never unpickled.
         token = hashlib.sha256(pickle.dumps(operation, protocol=5)).digest()
-        return Plan(lazy, self.scan, self.pool, self.origin, (*self.steps, token))
+        return Plan(lazy, self.scan, self.pool, self.origin, (*self.steps, token), marked)

@@ -4,7 +4,7 @@ import sys
 from types import SimpleNamespace
 
 
-def test_aborted_initial_branch_never_constrains_or_observes_parent(mount, monkeypatch):
+def test_aborted_initial_branch_never_constrains_or_observes_parent(mount, error_detail, monkeypatch):
     log = SimpleNamespace(temporary=[], options=[])
     monkeypatch.setitem(sys.modules, "_initial", log)
     app, ops = mount("""
@@ -25,7 +25,7 @@ def test_aborted_initial_branch_never_constrains_or_observes_parent(mount, monke
     assert chosen.peek() == "inconnu" and chosen.version == 0
     assert set(app.screen.controls) == {"k:mirror"}
     assert [op["props"]["value"] for op in ops if op.get("widget")] == ["inconnu"]
-    assert [op["props"]["body"] for op in ops if op.get("kind") == "error"] == [
+    assert [error_detail(op) for op in ops if op.get("kind") == "error"] == [
         "ValueError: aborted on initial mount"
     ]
     assert log.temporary == log.options == []
@@ -134,7 +134,7 @@ def test_nested_menu_can_narrow_a_live_parent_domain_without_feedback(mount):
     assert app.screen.runtime.revision == 0
 
 
-def test_nested_menu_cannot_repeatedly_recreate_its_outer_guard(mount, monkeypatch):
+def test_nested_menu_cannot_repeatedly_recreate_its_outer_guard(mount, error_detail, monkeypatch):
     log = SimpleNamespace(mounts=[])
     monkeypatch.setitem(sys.modules, "_initial", log)
     app, ops = mount("""
@@ -151,12 +151,12 @@ def test_nested_menu_cannot_repeatedly_recreate_its_outer_guard(mount, monkeypat
                 p.select("Live", lambda: ["B" if previous == "A" else "A"], bind=chosen)
     """)
     assert log.mounts == ["A", "B"]
-    errors = [op["props"]["body"] for op in ops if op.get("kind") == "error"]
+    errors = [error_detail(op) for op in ops if op.get("kind") == "error"]
     assert len(errors) == 1 and "No stable selection" in errors[0]
     assert app.screen.runtime.revision == 0
 
 
-def test_invalid_unrelated_binding_still_aborts_its_whole_branch(mount):
+def test_invalid_unrelated_binding_still_aborts_its_whole_branch(mount, error_detail):
     app, ops = mount("""
         import palier as p
         chosen = p.state("inconnu")
@@ -168,7 +168,7 @@ def test_invalid_unrelated_binding_still_aborts_its_whole_branch(mount):
     """)
     assert set(app.screen.controls) == {"k:mirror"}
     assert [op["props"]["value"] for op in ops if op.get("widget")] == ["inconnu"]
-    assert any("not a valid text" in op["props"]["body"] for op in ops if op.get("kind") == "error")
+    assert any("not a valid text" in error_detail(op) for op in ops if op.get("kind") == "error")
 
 
 def test_select_mounted_by_toggle_publishes_both_sources_once(mount):
@@ -254,7 +254,7 @@ def test_remounted_siblings_and_cascaded_guard_publish_only_final_values(mount, 
     }
 
 
-def test_aborted_branch_does_not_constrain_a_surviving_state(mount):
+def test_aborted_branch_does_not_constrain_a_surviving_state(mount, error_detail):
     app, ops = mount("""
         import palier as p
         show = p.toggle("Show",key="show")
@@ -270,7 +270,7 @@ def test_aborted_branch_does_not_constrain_a_surviving_state(mount):
     app.update(app.prepare({"k:show": True}))
     assert "k:temporary" not in app.screen.controls
     assert app.screen.controls["k:mirror"].state.peek() == "inconnu"
-    assert any("aborted" in op["props"]["body"] for op in ops if op.get("kind") == "error")
+    assert any("aborted" in error_detail(op) for op in ops if op.get("kind") == "error")
     assert app.screen.runtime.revision == 1
 
 
@@ -295,7 +295,7 @@ def test_cleanup_write_joins_the_unmount_instead_of_starting_another_tick(mount)
     assert [op["props"]["body"] for op in ops if op.get("kind") == "text"] == ["Closed"]
 
 
-def test_feedback_does_not_keep_remounting_new_constraint_ids(mount):
+def test_feedback_does_not_keep_remounting_new_constraint_ids(mount, error_detail):
     app, ops = mount("""
         import palier as p
         show=p.toggle("Show",key="show")
@@ -312,7 +312,7 @@ def test_feedback_does_not_keep_remounting_new_constraint_ids(mount):
     """)
     ops.clear()
     app.update(app.prepare({"k:show": True}))
-    errors = [op["props"]["body"] for op in ops if op.get("kind") == "error"]
+    errors = [error_detail(op) for op in ops if op.get("kind") == "error"]
     assert len(errors) == 1 and "selection" in errors[0].lower()
     assert app.screen.runtime.revision == 1
     ops.clear()
@@ -321,7 +321,7 @@ def test_feedback_does_not_keep_remounting_new_constraint_ids(mount):
     assert app.screen.runtime.revision == 2
 
 
-def test_new_invalid_multiselect_stays_a_local_error_and_can_unmount(mount):
+def test_new_invalid_multiselect_stays_a_local_error_and_can_unmount(mount, error_detail):
     app, ops = mount("""
         import palier as p
         show=p.toggle("Show",key="show")
@@ -334,7 +334,7 @@ def test_new_invalid_multiselect_stays_a_local_error_and_can_unmount(mount):
     ops.clear()
     app.update(app.prepare({"k:show": True}))
     assert [op["props"]["value"] for op in ops if op.get("id") == "k:show"] == [True]
-    assert any("Selection" in op["props"]["body"] for op in ops if op.get("kind") == "error")
+    assert any("Selection" in error_detail(op) for op in ops if op.get("kind") == "error")
     ops.clear()
     app.update(app.prepare({"k:show": False}))
     assert not app.screen.runtime.inspect()["domains"]

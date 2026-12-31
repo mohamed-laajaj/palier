@@ -11,12 +11,16 @@ from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .._cleanup import finish_all
 from ..config import Project
 from ..dataset.parquet import source_revision
 from ..design import Theme, load_theme, theme_to_payload
+from ..diagnostics import declared, public_message, report
 from ..reactive import Owner, ReactiveError, Runtime, Signal, State, observe
 from ..reactive.owner import current_owner
 from ..user import UserContext
+from ..validation import _numeric_scalar
+from ._modules import AppModule
 from .jobs import Broker, Jobs
 from .recovery import Recovery
 from .urls import UrlBindings
@@ -52,13 +56,6 @@ class TableRoot:
     keys: Sequence[Any]
 
 
-def error_props(error: BaseException) -> Props:
-    props: Props = {"body": f"{type(error).__name__}: {error}"}
-    if isinstance(error, SyntaxError):
-        props["line"] = error.lineno
-    return props
-
-
 class Screen:
     def __init__(
         self,
@@ -73,6 +70,7 @@ class Screen:
     ) -> None:
         self.project, self.inspect, self.watch_file = project, inspect, watch_file
         self.exporting = exporting
+        self.module: AppModule | None = None
         self.studio = None if exporting else os.environ.get("PALIER_STUDIO_ORIGIN")
         self.runtime = Runtime()
         self.jobs = Jobs(self.runtime, user, broker, wake)
@@ -91,6 +89,8 @@ class Screen:
         self.controls: dict[str, Control] = {}
         self.owners: dict[str, Owner] = {}
         self.chart_filters: dict[str, tuple[int, int]] = {}
+        self._filter_views: dict[str, tuple[frozenset[int], Props | None]] = {}
+        self._links_changed = False
         self.kinds: dict[str, str] = {}
         self.urls = UrlBindings(self)
         self.recovery = Recovery()
@@ -99,16 +99,22 @@ class Screen:
         self.submits: dict[str, tuple[str, Any]] = {}
         self.uploads: dict[str, Callable[[str, UploadedFile], None]] = {}
         self.assets: dict[str, bytes] = {}
+        self._element_assets: dict[str, str] = {}
+        self._resident_assets: set[str] = set()
         self.commands: dict[str, Callable[[str], Callable[[], None]]] = {}
         self.bindings: dict[State[Any], list[tuple[Owner, Callable[[Any], Any]]]] = {}
         self.bound_defaults: list[Control] = []
         self._dirty: dict[str, Callable[[], Props]] = {}
+        self._invalidators: dict[str, Callable[[], None]] = {}
+        self._url_states: set[State[Any]] = set()
         self._tables: dict[str, str] = {}
         self.results: dict[str, Any] = {}
         self.renew: dict[str, Callable[[], None]] = {}
         self.sources: dict[State[Any], Path] = {}
         self.notices: list[Props] = []
         self.table_roots: dict[str, TableRoot] = {}
+        self.fatal: BaseException | None = None  # why this screen can no longer be served
+        self._closed = False
 
     @property
     def french(self) -> bool:
@@ -166,8 +172,17 @@ class Screen:
             self.bound_defaults = previous
             _active.reset(token)
 
+    def failure(self, error: BaseException) -> None:
+        """Replace what could not be mounted, without saying why on the visitor's side."""
+        report(error, self.element("error", {"body": public_message(error, french=self.french)}))
+
     def reserve(self) -> tuple[int, ...]:
         return (*self.prefix, next(self._indices))
+
+    def stage_asset(self, ref: str, content: bytes) -> None:
+        """Queue an asset blob unless this session already retains it on the server."""
+        if ref not in self._resident_assets:
+            self.assets[ref] = content
 
     def _retire(self, ref: str) -> None:
         handle = self.results.pop(ref, None)
@@ -178,30 +193,49 @@ class Screen:
         owner = self.owners.get(ident)
         return owner is not None and owner.suspended
 
+    def _invalidate_links(self) -> None:
+        self._links_changed = True
+
+    def _filter_sources(self, ident: str, inputs: frozenset[int]) -> list[str]:
+        # A shared dimension offers one active chart, never the state itself.
+        links = {state: chart for chart, (state, selection) in self.chart_filters.items()
+                 if chart != ident and not self.is_suspended(chart)
+                 and (state in inputs or selection in inputs)}
+        return list(links.values())
+
     def active_bindings(self, state: State[Any]) -> list[Callable[[Any], Any]]:
         return [encode for owner, encode in self.bindings.get(state, ()) if not owner.suspended]
 
     def _remove(self, ident: str) -> None:
         self.ids.discard(ident)
         self._dirty.pop(ident, None)
-        self._retire(self._tables.pop(ident, ""))
+        self._invalidators.pop(ident, None)
+        table_ref = self._tables.pop(ident, "")
         self.renew.pop(ident, None)
         self.table_roots.pop(ident, None)
+        self._element_assets.pop(ident, None)
         self.commands.pop(ident, None)
         self.forms.pop(ident, None)
         self.submits.pop(ident, None)
         self.kinds.pop(ident, None)
-        self.chart_filters.pop(ident, None)
+        if self.chart_filters.pop(ident, None) is not None:
+            self._invalidate_links()
+        self._filter_views.pop(ident, None)
         owner = self.owners.pop(ident, None)
         control = self.controls.pop(ident, None)
         if control is not None and owner is not None:
-            bindings = self.bindings[control.state]
-            bindings.remove((owner, control.encode))
-            if not bindings:
-                del self.bindings[control.state]
+            bindings = self.bindings.get(control.state)
+            if bindings is not None:
+                try:
+                    bindings.remove((owner, control.encode))
+                except ValueError:
+                    pass
+                if not bindings:
+                    self.bindings.pop(control.state, None)
         if ident in self._published:
             self._published.remove(ident)
             self._removed[ident] = None
+        self._retire(table_ref)
 
     def element(
         self,
@@ -214,10 +248,12 @@ class Screen:
         action: bool = False,
         render: Callable[[Props], Props] | None = None,
         filter_inputs: frozenset[int] = frozenset(),
+        asset: str | None = None,
     ) -> str:
         order = self.reserve()
         if key is not None and (not isinstance(key, str) or not key.strip()):
             raise ValueError("Expected a non-empty key.")
+        span = _numeric_scalar(span)
         if span is not None and (type(span) is not int or not 1 <= span <= 12):
             raise ValueError("span must be an integer between 1 and 12.")
         ident = f"k:{key}" if key is not None else f"v:{order[-1]}"
@@ -231,10 +267,19 @@ class Screen:
         if ident in self.ids:
             raise ValueError(f"Duplicate key: {key!r}.")
         self.ids.add(ident)
+        if asset is not None:
+            self._element_assets[ident] = asset
         if owner is not None:
             self.owners[ident] = owner
         if self.prefix and owner is not None:
             owner._bindings.callback(self._remove, ident)
+        if not self.exporting and (filter_inputs or (kind == "chart" and control is not None)):
+            self._invalidate_links()
+            if filter_inputs:
+                self._filter_views[ident] = (filter_inputs, None)
+            if self.prefix and owner is not None:
+                owner.on_suspend(self._invalidate_links)
+                owner.on_resume(self._invalidate_links)
         if control is not None and owner is not None:
             if self.form is not None:
                 if "menu" in props or kind not in ("selectbox", "multiselect", "toggle", "text_input", "text_area", "date_input", "date_range", "number_input", "slider"):
@@ -260,6 +305,7 @@ class Screen:
         }
         sources = {k: v for k, v in props.items() if isinstance(v, Signal)}
         branch = current_owner() if self.inspect and self.prefix else None
+        place = declared() if sources else ""
 
         def materialize() -> Props:
             try:
@@ -270,6 +316,8 @@ class Screen:
                     label = props.get("label", props.get("title"))
                     if isinstance(label, str):
                         result["label"] = label
+                    if asset is not None:
+                        result["asset_ref"] = asset
                     op = {**base, "kind": "spinner", "widget": False, "props": result}
                 else:
                     values = {**props, **{k: signal.peek() for k, signal in sources.items()}}
@@ -277,18 +325,17 @@ class Screen:
                     if island and kind == "chart" and result.get("zoom_group"):
                         result = {**result, "zoom_group": f"b:{island}:{result['zoom_group']}"}
                     if filter_inputs and self.chart_filters and not self.exporting:
-                        # A bound state can drive several charts. Offer only
-                        # one control per dimension, never the state itself.
-                        links = {state: chart for chart, (state, selection) in self.chart_filters.items()
-                                 if chart != ident and not self.is_suspended(chart)
-                                 and (state in filter_inputs or selection in filter_inputs)}
+                        links = self._filter_sources(ident, filter_inputs)
                         if links:
-                            result["filter_sources"] = list(links.values())
+                            result["filter_sources"] = links
                     if any(source._stale for source in sources.values()):
                         result["_stale"] = True
                     op = {**base, "props": result}
             except Exception as exc:  # noqa: BLE001 - a bad formula replaces only its own leaf
-                result = error_props(exc)
+                report(exc, ident, shown=place)
+                result = {"body": public_message(exc, french=self.french)}
+                if asset is not None:
+                    result["asset_ref"] = asset
                 op = {**base, "kind": "error", "widget": False, "props": result}
             if span is not None:
                 result["span"] = span
@@ -305,6 +352,7 @@ class Screen:
         def invalidate() -> None:
             self._dirty[ident] = materialize
 
+        self._invalidators[ident] = invalidate
         invalidate()
         # The scheduler defers the first pull until all siblings have declared
         # their domains and measures, just as on a later remount.
@@ -315,17 +363,32 @@ class Screen:
     def changes(self) -> Iterator[Props]:
         yield from self.notices
         self.notices.clear()
+        live_assets = set(self._element_assets.values())
         for name, content in self.assets.items():
-            yield {"op": "asset", "ref": name, "mime": "text/javascript", "blob": content}
+            if name in live_assets and name not in self._resident_assets:
+                yield {"op": "asset", "ref": name, "mime": "text/javascript", "blob": content}
+                self._resident_assets.add(name)
         self.assets.clear()
+        self._resident_assets &= live_assets
         for ident in self._removed:
+            if ident in self._dirty and self.kinds.get(ident) == "slider" and ident.startswith("k:"):
+                # A keyed slider rebuilt in a view can update its domain in place.
+                continue
             yield {"op": "del", "id": ident}
         self._removed.clear()
         if self.page is not None:
             yield {"op": "page", **self.page}
             self.page = None
         # A leaf bound to several signals is serialized once, after the batch.
+        # Keep url_bound accurate on sibling controls sharing a State when a
+        # URL binding is mounted or removed dynamically.
         url_states = {ctrl.state for ctrl, _ in self.urls.fields.values()}
+        changed_url_states = url_states ^ self._url_states
+        if changed_url_states:
+            for ident, ctrl in self.controls.items():
+                if ctrl.state in changed_url_states and ident in self._published and ident not in self._dirty:
+                    self._invalidators[ident]()
+            self._url_states = url_states
         for ident, materialize in self._dirty.items():
             op = materialize()
             if ident in self.controls and self.controls[ident].state in url_states:
@@ -363,24 +426,64 @@ class Screen:
                     self.table_roots[ident] = root
             else:
                 self._tables.pop(ident, None)
+            if ident in self._filter_views:
+                # Cache only the emitted envelope, after removing any table IPC or handle.
+                self._filter_views[ident] = (self._filter_views[ident][0], op)
             yield op
+        if self._links_changed:
+            self._links_changed = False
+            for ident, (inputs, previous_op) in self._filter_views.items():
+                if ident in self._dirty or previous_op is None or self.is_suspended(ident):
+                    continue
+                if previous_op["kind"] in ("error", "spinner"):
+                    continue
+                links = self._filter_sources(ident, inputs)
+                props = previous_op["props"]
+                if links != props.get("filter_sources", []):
+                    props = props.copy()
+                    if links:
+                        props["filter_sources"] = links
+                    else:
+                        props.pop("filter_sources")
+                    op = {**previous_op, "props": props}
+                    self._filter_views[ident] = (inputs, op)
+                    yield op
         self._dirty.clear()
 
     def close(self) -> None:
-        if self.chat is not None:
-            self.chat.close()
-        self.runtime.close()
-        for result in self.results.values():
-            result.retire()
-        self.jobs.close()
-        self.controls.clear()
-        self.owners.clear()
-        self.commands.clear()
-        self.bindings.clear()
-        self._dirty.clear()
-        self._tables.clear()
-        self.results.clear()
-        self.renew.clear()
-        self._published.clear()
-        self._removed.clear()
-        self.table_roots.clear()
+        if self._closed:
+            return
+        self._closed = True
+        with finish_all() as step:
+            if self.chat is not None:
+                step(self.chat.close)
+            step(self.runtime.close)
+            results = list(self.results.values())
+            self.results.clear()
+            for result in results:
+                step(result.retire)
+            step(self.jobs.close)
+            step(self.jobs._release_lease)
+            if self.chat is not None:
+                step(self.chat.jobs.close)
+                step(self.chat.jobs._release_lease)
+            if self.module is not None:
+                step(self.module.close)
+                self.module = None
+            self.controls.clear()
+            self._invalidators.clear()
+            self._url_states.clear()
+            self.owners.clear()
+            self.commands.clear()
+            self.bindings.clear()
+            self._filter_views.clear()
+            self._dirty.clear()
+            self._tables.clear()
+            self.results.clear()
+            self.renew.clear()
+            self._published.clear()
+            self._removed.clear()
+            self.table_roots.clear()
+            self._element_assets.clear()
+            self._resident_assets.clear()
+            self.assets.clear()

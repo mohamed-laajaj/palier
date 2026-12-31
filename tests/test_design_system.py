@@ -67,6 +67,27 @@ def test_grid_badge_and_chart_in_session_and_snapshot(mount, tmp_path):
     assert '<svg class="metric-trend"' in html
 
 
+@pytest.mark.parametrize(("delta", "mode", "css", "text"), [
+    ("0", "normal", "neutral", "0"),
+    ("−0,00 points", "inverse", "neutral", "−0,00 points"),
+    (f"{0.0001:.2f} pts", "normal", "neutral", "0.00 pts"),
+    ("0E-10", "off", "neutral", "0E-10"),
+    ("0:00 vs 7", "normal", "neutral", "0:00 vs 7"),
+    ("-0:15", "normal", "bad", "↓ 0:15"),
+    ("+0h30", "inverse", "bad", "↑ 0h30"),
+    ("−0 h 45", "normal", "bad", "↓ 0 h 45"),
+    ("0 min 30 s", "normal", "good", "↑ 0 min 30 s"),
+    ("+0.01 €", "inverse", "bad", "↑ 0.01 €"),
+    ("-0,1 %", "off", "neutral", "↓ 0,1 %"),
+    ("−1 234,50 €", "normal", "bad", "↓ 1 234,50 €"),
+    ("Stable over 7 days", "normal", "neutral", "Stable over 7 days"),
+])
+def test_exported_metric_follows_the_displayed_number(tmp_path, delta, mode, css, text):
+    source = f'import palier as p\np.metric("Total", 1, delta={delta!r}, delta_color={mode!r})'
+    html, _ = export_html(source, str(tmp_path / "app.py"), strict=True)
+    assert f'<div class="delta {css}">{text}</div>' in html
+
+
 def test_grouped_series_have_stable_colors_even_when_the_first_period_is_incomplete(mount):
     _, ops = mount("""
         import palier as p

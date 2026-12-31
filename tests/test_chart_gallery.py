@@ -160,6 +160,9 @@ p.plotly(fig)
         assert [op["props"]["height"] for op in ops if op.get("kind") == "plotly"] == [235, 710]
     doc, stats = export_html(code, str(tmp_path / "demo.py"), strict=True)
     assert not stats["warnings"] and doc.count("application/json\" data-plotly-figure>") == 2
+    assert doc.count("<noscript>Enable JavaScript to display this Plotly chart.") == 2
+    for height in (235, 710):
+        assert f'class="pal-extension" style="height:{height}px"' in doc
     assert _plotly_asset.cache_info().misses == 1
     assert doc.count("plotly.js v") == 1 and "</script><img src=x>" not in doc
     assert "<script src=" not in doc and "connect-src" in doc
@@ -199,6 +202,57 @@ p.plotly({"data": [{"type": "bar", "x": ["A"], "y": [3]}], "layout": {"height": 
     assert "template" not in embedded["figure"].get("layout", {})
 
 
+def test_plotly_retains_asset_ref_across_pending_and_error_without_retransfer(mount):
+    pytest.importorskip("plotly")
+    app, ops = mount("""
+        import asyncio
+        import palier as p
+
+        mode = p.select("Mode", ["a", "b", "fail"], key="mode")
+
+        @p.query(inputs={"mode": mode})
+        async def series(mode):
+            await asyncio.sleep(0.01)
+            if mode == "fail":
+                raise ValueError("temporary")
+            return [1, 2] if mode == "a" else [3, 4]
+
+        p.plotly(
+            p.derived(lambda: {"data": [{"type": "bar", "x": ["x", "y"], "y": series()}]}),
+            key="plot",
+        )
+    """)
+    asset_ops = [op for op in ops if op["op"] == "asset"]
+    assert len(asset_ops) == 1
+    ref = asset_ops[0]["ref"]
+    # Initial mount is pending: spinner already carries asset_ref.
+    first_set = next(op for op in ops if op.get("id") == "k:plot" and op["op"] == "set")
+    assert first_set["kind"] == "spinner" and first_set["props"]["asset_ref"] == ref
+
+    app.settle()
+    assert latest(ops, "plot")["ref"] == ref
+
+    # Async refresh: spinner -> plotly without re-emitting the Plotly bundle.
+    ops.clear()
+    app.update(app.prepare({"k:mode": "b"}))
+    waiting = next(op for op in ops if op.get("id") == "k:plot" and op["op"] == "set")
+    assert waiting["kind"] == "spinner" and waiting["props"]["asset_ref"] == ref
+    app.settle()
+    assert latest(ops, "plot")["ref"] == ref
+    assert not any(op["op"] == "asset" for op in ops)
+
+    # Recoverable error: error leaf carries asset_ref, recovery does not re-emit asset.
+    ops.clear()
+    app.update(app.prepare({"k:mode": "fail"}))
+    app.settle()
+    failed = next(op for op in reversed(ops) if op.get("id") == "k:plot" and op["op"] == "set")
+    assert failed["kind"] == "error" and failed["props"]["asset_ref"] == ref
+    app.update(app.prepare({"k:mode": "a"}))
+    app.settle()
+    assert next(op for op in reversed(ops) if op.get("id") == "k:plot")["kind"] == "plotly"
+    assert not any(op["op"] == "asset" for op in ops)
+
+
 def test_raw_bar_totals_and_linked_point_target(mount):
     app, ops = mount("""
         import palier as p
@@ -225,10 +279,10 @@ def test_raw_bar_totals_and_linked_point_target(mount):
     ('p.line(d, x="x", y="v", y_ref=float("nan"))', "finite"),
     ('p.heatmap(d, x="x", y="s", value="v", select="x")', "select="),
 ])
-def test_bad_inputs_fail_explicitly(mount, expr, message):
+def test_bad_inputs_fail_explicitly(mount, error_detail, expr, message):
     app, ops = mount("import palier as p\nd = p.data([dict(x=0,s='a',v=-1),dict(x=0,s='b',v=2)])\n" + expr)
     app.settle()
-    assert any(o.get("kind") == "error" and message in o["props"]["body"] for o in ops)
+    assert any(o.get("kind") == "error" and message in error_detail(o) for o in ops)
 
 
 def test_laboratory_balances_and_strict_snapshot(tmp_path, mount):
@@ -304,8 +358,9 @@ def test_chart_sum_keeps_unobserved_groups_but_not_real_zero(mount):
 
 def test_dense_daily_continuity_and_explicit_gap_overflow():
     from datetime import date, timedelta
+
     from palier.errors import PalierError
-    days = [dict(x=date(2000,1,1)+timedelta(days=i), y=i) for i in range(5000)]
+    days = [{"x": date(2000, 1, 1) + timedelta(days=i), "y": i} for i in range(5000)]
     assert chart_props("line", days, "x","y",None,"","",300,cadence="day")["breaks"] == []
     for row in days[::2]:
         row["y"] = None

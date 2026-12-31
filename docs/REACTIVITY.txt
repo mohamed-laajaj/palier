@@ -17,10 +17,26 @@ signal itself to an output. Read it with signal() in a tracked calculation
 or a view. A top-level if does not subscribe. Do not mutate a published
 container; return a new value when its contents change.
 
+A signal is a reference, not a value. Using it in if signal:, f"{signal}" or
+str(signal) raises ReactiveError instead of silently showing an object
+address. Pass the signal directly to an output, format signal() inside
+@p.derived or @p.view, or use repr(signal) for debugging:
+
+    name = p.input("Name", "Ada", key="name")
+    p.text(name)
+    p.text(p.derived(lambda: f"Hello {name()}"))
+
 A command can write to a state. Derived calculations are pure, synchronous
 and take no arguments. A batch publishes the settled state, not the sequence
-of intermediate writes. Dependencies follow the branch actually read. Equal
-results stop propagation to their consumers.
+of intermediate writes. Dependencies follow the branch actually read.
+
+An unchanged result stops propagation only for these exact types: None,
+bool, int, str, bytes, date, float (same bits), Decimal (same digits, sign
+and exponent) and datetime (same local time, fold and tzinfo object).
+Tuples of these values are compared up to 8 levels and 256 items in total.
+Other results, including lists, larger tuples and data frames, propagate
+even when the same object is returned. Palier does not call their equality
+operators or scan their contents.
 
 Language, widgets and identity
 ------------------------------
@@ -118,9 +134,20 @@ units, not customers. The local Parquet file is not tracked or distributed.
 Datasets, filters and measures
 ------------------------------
 Use p.data with a path, Arrow, Polars, pandas or a signal producing a frame.
-Use where, select, sort, limit and group_by to build a plan. Reuse the same
-plan for multiple measures so the runtime can fuse compatible aggregations.
-Within a derived calculation use to_polars() for custom work.
+Declare dataset plans (where, select, sort, limit, group_by and measures)
+outside @p.derived, never inside a derived calculation. Reuse the same plan
+for multiple measures so the runtime can fuse compatible aggregations, then
+read an already declared plan inside @p.derived with to_polars() for custom work.
+
+p.data("file.csv") reads comma-separated CSVs without guessing ambiguous date
+strings. For ISO dates, semicolon separators or comma decimals, parse types
+explicitly with Polars or use Parquet:
+
+    import polars as pl
+    sales = p.data(pl.scan_csv("sales.csv", separator=";", decimal_comma=True, try_parse_dates=True))
+
+To keep automatic file reload on a typed CSV, wrap a raw p.data("sales.csv")
+in p.data(p.derived(lambda: raw.to_polars().with_columns(pl.col("date").str.to_date("%Y-%m-%d")))).
 
     sales = p.data("sales.csv")
     region = p.select("Region", sales.distinct("region"), key="region")
@@ -133,10 +160,20 @@ Within a derived calculation use to_polars() for custom work.
     p.download("Export XLSX", data=table.filtered, format="xlsx")
 
 An option list may be a sequence, a signal or a zero-argument function.
+In a single-choice p.select, omitting value or passing value=None preselects
+the first available option (an empty fixed sequence raises ValueError; a live
+select stays disabled with None while empty, then selects the first option
+once values arrive unless an explicit value= is present). To start unfiltered
+in a single select, put p.ALL first (for example [p.ALL, ...]) or use
+multiple=True without p.ALL. Multiple controls reject p.ALL as an option:
+use their empty selection with empty="all" instead.
+A single select displays p.ALL as "All" in English and "Tous" in
+French, adding parentheses if that literal exists in the data, while decoding
+back to p.ALL; None and p.NULL remain distinct from literal "None" and "NULL".
 A live select returns the effective signal. Loading or an empty domain
-disables only that control. A single empty choice represents None. A multiple
-selection stores keys; empty means all by default, or none with empty="none".
-p.ALL passes all, p.NULL matches null and a Python [] matches no rows.
+disables only that control. A multiple selection stores keys; empty means all
+by default, or none with empty="none". p.ALL passes all, p.NULL matches null
+and a Python [] matches no rows.
 Lists and tuples are membership filters. Use p.between for inclusive bounds
 and p.gt, p.gte, p.lt, p.lte or p.ne for comparisons. In one with_columns
 call, all expressions read the same original input.
@@ -149,6 +186,132 @@ A chart using cadence="day" breaks at missing dates. All-null grouped chart
 values stay null; sampling must preserve gaps and extrema rather than joining
 unrelated dates. See CHARTS.md for the gallery and Plotly figures.
 
+Named sources and row access
+----------------------------
+p.data accepts a file path relative to the app folder, a name declared in
+palier.toml or a source built in code. palier.toml sits beside the app.
+[sources] maps a name to a local CSV or Parquet file. A file has no row rule:
+everyone who can open the app can read all of it. [warehouses.name] declares a
+DuckDB, PostgreSQL or BigQuery table with driver and table. A name cannot be
+in both.
+
+    [sources]
+    targets = "targets.csv"
+
+    [warehouses.sales]
+    driver = "duckdb"
+    database = "demo.duckdb"
+    table = "sales"
+    user_column = "owner"
+    role_column = "team"
+    max_rows = 5000
+    scope = "user"
+    ttl = "5m"
+    swr = "30s"
+
+    [warehouses.orders]
+    driver = "postgres"
+    dsn_env = "APP_POSTGRES_DSN"
+    table = "public.orders"
+    role_column = "team"
+
+    [warehouses.invoices]
+    driver = "bigquery"
+    table = "my-project.finance.invoices"
+    project = "my-project"
+    location = "EU"
+    maximum_bytes_billed = 1000000000
+
+A DuckDB database path is relative to the app folder and is opened read-only.
+PostgreSQL reads the DSN from the environment variable named by dsn_env; a dsn
+key is refused. BigQuery uses the SDK default credentials and applies
+maximum_bytes_billed to each job, not to a whole interaction. Connections open
+only when used.
+
+user_column keeps the rows whose value equals the user ID. role_column keeps
+the rows whose value is one of the user's roles. With both, a row must match
+both. Matching is exact, including case. An anonymous visitor sees no row, and
+neither does a user whose ID or roles match nothing. The rule applies to every
+query Palier builds from the source: option lists, measures, charts, tables and
+downloads. where, selections and URL parameters are added to it and can only
+narrow the result; they are not permissions. A source with a rule is never
+shared publicly: scope="global" becomes "user". orders has a role rule only.
+invoices has none, so every visitor reads what its connection can read.
+
+To try sales, install palier[duckdb] and run this once beside palier.toml:
+
+    from pathlib import Path
+
+    import duckdb
+
+    Path("targets.csv").write_text("region,target\nNorth,120\nSouth,60\n")
+    with duckdb.connect("demo.duckdb") as db:
+        db.execute(
+            "CREATE OR REPLACE TABLE sales AS SELECT * FROM (VALUES "
+            "(1, 'alice', 'north', 'North', 100), (2, 'alice', 'south', 'South', 40), "
+            "(3, 'bob', 'north', 'North', 7), (4, 'alice', 'north', 'South', 25)"
+            ") AS t(id, owner, team, region, amount)"
+        )
+
+Then save this as app.py:
+
+    import palier as p
+
+    sales = p.data("sales")
+    region = p.select("Region", sales.distinct("region"), multiple=True, key="region")
+    local = sales.where(region=region)
+    chart = p.bar(local, x="region", y="amount", select="region")
+    view = local.where(region=chart.selection)
+    p.metric("Rows", view.count())
+    p.metric("Revenue", view.sum("amount"))
+    table = p.table(view.sort("id").limit(500), row_key="id")
+    p.download("Export up to 500 rows", data=table.filtered)
+    p.table(p.data("targets"))
+
+With no region selected, these identities get:
+
+    Signed in as        Regions offered   Rows   Revenue
+    alice, role north   North, South         2       125
+    alice, no role      none                 0         0
+    carol, role north   none                 0         0
+    anonymous           none                 0         0
+
+From sales, an excluded user gets an empty table, chart and menu, and a count
+and sum of zero, not an error. With the default PALIER_AUTH_MODE=none,
+"palier run app.py" identifies nobody: targets still shows its two rows. Sign
+users in with headers or jwt mode, and make owner and team hold the same IDs
+and roles that arrive there (see "Identity and proxy" in OPERATIONS.md).
+"palier export html" is anonymous too: it embeds no row of a source with a rule.
+
+In code, p.sql.duckdb, p.sql.postgres and p.sql.bigquery build a source without
+reading palier.toml: no rule, limit or cache setting of [warehouses.sales]
+applies to it. A relative database path then starts from the current directory,
+not the app folder. Pass what you need again:
+
+    from pathlib import Path
+
+    import palier as p
+
+    own = p.sql.duckdb(
+        "sales",
+        database=Path(__file__).with_name("demo.duckdb"),
+        policy=lambda user: {"owner": user.id},
+    )
+    p.metric("Rows", p.data(own).count())
+
+Here alice counts 3 rows, carol and an anonymous visitor 0. policy= receives
+the signed-in user and returns the allowed values per column. All columns must
+match; a list allows any of its values and an empty list allows none. It is not
+called for an anonymous visitor, who sees no row.
+
+p.sql.query takes a source built in code, not a palier.toml name. For example,
+p.sql.query(own, "SELECT * FROM sales") keeps the rule and applies it to the
+rows the statement returns: the statement must return the columns of the rule,
+or the read fails. The rule does not filter the tables the statement reads, so
+a window, subquery or aggregate computed there can include other users' values.
+Limit the rights of the database account and enforce row rules in the
+warehouse too.
+
 Workers, queries and sharing
 ----------------------------
 Sessions in one worker may reuse immutable local Parquet row buffers for the
@@ -157,8 +320,10 @@ session-local. A worker restart loses in-process caches. A file revision
 change invalidates dependent reads. Keep sensitive data behind source-side
 authorization; hiding a column in a grid is not a permission check.
 
-SQL sources include p.sql.duckdb, p.sql.postgres, p.sql.bigquery and configured
-warehouse names. Bind trusted query parameters with ?, $1 or @p1 as appropriate.
+SQL sources are p.sql.duckdb, p.sql.postgres, p.sql.bigquery and configured
+warehouse names (see "Named sources and row access"). Their cache defaults are
+scope="session", ttl=0 and swr=0; p.data("sales", scope="user", ttl="5m",
+swr="30s") overrides them. Bind trusted query parameters with ?, $1 or @p1.
 Never assemble SQL from untrusted input. Filtering and aggregation can run
 at the source. max_rows bounds a result, not warehouse cost. Ordinary SQL
 projections default to 100,000 rows. Use remote="auto" to choose Arrow or
@@ -183,6 +348,17 @@ snapshots. Query state exposes loading, stale, error and refresh(). ttl
 permits reuse; stale_while_revalidate keeps the prior result during refresh.
 The default scope is session. User scope requires trusted identity. Global
 sharing is public. Reuse a cache_key only for truly equivalent clients.
+The cache weight is an estimate, not a process memory limit. A custom
+wrapper can hide a large array. Avoid caching such wrappers: return arrays
+directly and set a worker memory limit too. A callable inputs= projection
+can re-read the source even when its output is unchanged. For a pure scalar
+parameter, use a named derived signal and refresh() explicitly for a new read.
+
+Shared caches and in-flight deduplication live inside one Python worker
+process, never across --workers > 1 or --isolate-sessions. An input whose
+class is declared in the app script is identified by the class object: its
+result is reused in that session only, whatever the scope. Declare the class
+in an imported module to share it; see MODULES.md.
 
 Commands, forms and concurrency
 -------------------------------
@@ -192,10 +368,55 @@ belongs in the command. Use invalidates=[read] or read.refresh() for reads
 affected by a successful write. Observe pending, error and result. An unknown
 outcome is not permission to retry; reconcile with the system of record.
 
+In a synchronous @p.command, use cart.set([*cart(), item]), not
+cart().append(item). If the command raises before publication, Palier
+discards the pending set but cannot undo a change to the list itself.
+
+A synchronous def @p.command runs on the session thread and can read or write
+p.state directly. An async def @p.command runs off the session thread and
+cannot read live signals (signal(), signal.peek()) or call state.set(...).
+Pass inputs through button args=, read a ready @p.query with query(), and
+return a value to publish it on command.result (or use invalidates=[...]):
+
+    count = p.state(0, key="count")
+
+    @p.command
+    def increment():
+        count.set(count() + 1)
+
+    @p.command
+    async def save(current):
+        return f"Saved {current}"
+
+    p.button("Increment", command=increment)
+    p.button("Save", command=save, args=(count,))
+    p.text(p.derived(lambda: save.result() or "Idle"))
+
+invalidates=[read] and read.refresh() clear only the matching scope prefix
+inside the handling worker (for scope="user", only that user's entries, never
+another user's) and never broadcast across sibling workers or push live to
+already-open sessions. Within that worker, a pre-invalidation in-flight read
+is detached so its late completion cannot repopulate the cache; an in-flight
+read in another worker can still complete and populate that worker's local
+cache if ttl or stale_while_revalidate is positive. Choose a freshness strategy:
+- Keep both ttl=0 and stale_while_revalidate=0 (the defaults) to avoid reusing
+  completed responses. A new request can still join an older in-flight read.
+  Validate the source version when committing a write.
+- A short ttl limits how long a completed response is reused as fresh on a
+  new request, measured from completion, not from a source write. A positive
+  stale_while_revalidate permits showing the old response during refresh.
+- Run --workers 1 (without --isolate-sessions) when one in-process cache must
+  be invalidated for all sessions.
+- If you keep multiple workers and caching together, include a source-side
+  version or timestamp in inputs so cache keys advance without cross-worker
+  invalidation.
+
 Open examples/reactive/reservations.py in two independent browser sessions.
-The SQLite primary key arbitrates a race for a workshop seat. Refresh the
-losing session before reserving again. A unique intent in the same transaction
-prevents a duplicate write. The local register persists across restarts.
+The SQLite primary key arbitrates a race for a workshop seat. The losing
+session shows the conflict and refreshes the available seat automatically.
+Click again to reserve the next one. The booking is also a durable receipt.
+Repeating save with the same intent, workshop and seat returns the original
+success. Reusing that intent for another workshop or seat is rejected.
 
 Kernel checks without a server
 -----------------------------
@@ -255,7 +476,10 @@ Parameters target keys, not commands. Set parent filters before their children.
 Repeat a name for multiple values. A lazy tab is selected by label. HTML export
 starts a fresh anonymous session and retains only the active page or lazy panel
 even when keep_alive=True. SQL reads may run. Commands and chat handlers are
-not replayed. Review data embedded in HTML before sharing it.
+not replayed. Custom p.component modules do not run offline: normal export emits
+a warning and --strict rejects them unless fallback= supplies static or derived
+text. Markdown images and links relative to the live app lose their destination
+offline. Both produce warnings and are rejected under --strict. Review data embedded in HTML before sharing it.
 
 Use --inspect on loopback to distinguish a changed input, an evaluated node,
 an unchanged value, waiting work, a cache hit and an actual publication. A

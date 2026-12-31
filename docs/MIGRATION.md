@@ -1,6 +1,18 @@
-# Migrating to Palier 1.0
+# Migrating Palier
 
 [Français](fr/MIGRATION.md) · [Runtime guide](REACTIVITY.txt)
+
+## From Palier 1.0 to 1.1
+
+Palier 1.1.0 tightens dependency floors, signal handling, strict exports, startup configuration and session recovery. Check these items before upgrading from 1.0.x:
+
+1. **Dependencies**: upgrade `pyarrow` to `>=26.0.1` (and `numpy` to `>=2.0` if NumPy is installed). For BigQuery, upgrade `google-cloud-bigquery` to `>=3.35` (`>=3.47` with `bigquery-storage`). See [dependency support](DEPENDENCIES.md).
+2. **Signals in strings**: `str(signal)` and f-string interpolation such as `f"{signal}"` now raise `ReactiveError`. Pass the signal directly to an output, read `signal()` inside `@p.derived` or `@p.view`, or use `repr(signal)` for debugging.
+3. **Multiple-choice controls**: `p.select(..., multiple=True)` now rejects the internal `"all"` sentinel as an option label. Use `p.ALL` or `empty="all"` for an unfiltered choice.
+4. **Commands and hidden panels**: commands refuse quotes invalidated while a panel was suspended or pending. Wait for a fresh value and check durable business receipts before retrying.
+5. **Exports and strict HTML**: exports refuse output paths aliasing the input script and tables with ambiguous/duplicate column names. `palier export html --strict` also refuses `p.component` without a text `fallback=` and unresolved Markdown links or images.
+6. **Runtime configuration**: invalid booleans, numbers or conflicting `--run-timeout > 0` with `PALIER_ISOLATE_SESSIONS=0` now stop startup instead of falling back silently. See [runtime configuration migration notes](CONFIGURATION.md#migration-notes).
+7. **Authentication and browser recovery**: expiring JWTs now close open WebSockets at `exp` (close code `4401`); set `PALIER_JWT_REQUIRE_EXP=1` to require `exp` on HS256 too. Browser replay clears unsent edits on identity changes or short/ephemeral secrets. Visitor error messages carry an `E-…` reference instead of private exception details; see [application errors](ERRORS.md).
 
 ## From a development build
 
@@ -42,6 +54,8 @@ With quantity 7 the amount is 175.00 €. Toggling details changes the structure
 | Export | Bind `p.download` to `table.filtered` to follow search and sort. |
 
 ## Keep one filter plan
+
+For offline HTML, replace `remote=True` or `remote="auto"` with an ordinary bounded projection such as `p.table(orders.limit(5000))`. Remove automatic paging options. `--max-table-rows` limits the embedded copy, not the SQL query.
 
 Install the data extra and place [sales.csv](../examples/reactive/sales.csv) next to this script.
 

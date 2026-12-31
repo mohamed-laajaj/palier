@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import errno
 import html
 import json
 import math
+import os
 import re
+import secrets
+import stat
 import sys
+import time
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
 from typing import Any
@@ -17,14 +22,62 @@ import pyarrow as pa
 
 from . import __version__
 from .config import load_project
+from .diagnostics import Failure, Journal, claim, observing, original
 from .hashing import csp_sha256_b64
+from .tables import is_duckdb_timestamp
 from .ui.snapshot import SnapshotError, capture
 
-_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
-_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
-_ITALIC_RE = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
-_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_SAFE_LINK_PREFIXES = ("http://", "https://", "mailto:", "/", "#")
+_MD_SHORTCODES = {
+    "earth_americas": "🌎", "earth_africa": "🌍", "earth_asia": "🌏", "globe_with_meridians": "🌐",
+    "chart_with_upwards_trend": "📈", "chart_with_downwards_trend": "📉", "bar_chart": "📊",
+    "sparkles": "✨", "rocket": "🚀", "fire": "🔥", "warning": "⚠️", "bulb": "💡", "memo": "📝",
+    "mag": "🔍", "white_check_mark": "✅", "x": "❌", "info": "ℹ️", "star": "⭐", "sunny": "☀️",
+    "cloud": "☁️", "rain_cloud": "🌧️", "umbrella": "☔", "snowflake": "❄️", "thermometer": "🌡️",
+}
+_MD_COLORS = {
+    "red": "light-dark(#c4221b, #ff9b93)",
+    "orange": "light-dark(#a84b00, #ffaa5c)",
+    "yellow": "light-dark(#7d5a00, #e8c254)",
+    "green": "light-dark(#126b2e, #6fd68f)",
+    "blue": "light-dark(#155bb8, #89baff)",
+    "violet": "light-dark(#8a2c62, #e899c8)",
+    "gray": "light-dark(#59606d, #bac3d1)",
+    "grey": "light-dark(#59606d, #bac3d1)",
+    "primary": "var(--accent, light-dark(#2f60b2, #98beff))",
+}
+_MD_BG_COLORS = {
+    "red": "light-dark(rgba(217,48,37,0.14), rgba(217,48,37,0.22))",
+    "orange": "light-dark(rgba(241,110,0,0.14), rgba(241,110,0,0.22))",
+    "yellow": "light-dark(rgba(184,134,11,0.16), rgba(184,134,11,0.22))",
+    "green": "light-dark(rgba(24,128,56,0.14), rgba(24,128,56,0.22))",
+    "blue": "light-dark(rgba(26,115,232,0.14), rgba(26,115,232,0.22))",
+    "violet": "light-dark(rgba(138,44,98,0.14), rgba(138,44,98,0.22))",
+    "gray": "light-dark(rgba(107,114,128,0.16), rgba(107,114,128,0.22))",
+    "grey": "light-dark(rgba(107,114,128,0.16), rgba(107,114,128,0.22))",
+    "primary": "color-mix(in srgb, var(--accent, light-dark(#2f60b2, #98beff)) 14%, transparent)",
+}
+_MD_INLINE_RE = re.compile(
+    r"(`[^`]+`)"
+    r"|(\*\*[^*]+\*\*)"
+    r"|((?<!\w)__[^_\s][^_]*?__(?!\w))"
+    r"|(~~[^~]+~~)"
+    r"|(\*[^*\s][^*]*?\*)"
+    r"|((?<!\w)_[^_\s][^_]*?_(?!\w))"
+    r"|(!\[[^\]]*\]\((?:\([^)\s]*\)|[^()\s])+\))"
+    r"|(\[[^\]]+\]\((?:\([^)\s]*\)|[^()\s])+\))"
+    r"|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])"
+    r"|(\$(?!\s)[^$\n]+?(?<!\s)\$)"
+    r"|(:[a-z0-9_+-]+:)"
+)
+_MD_IMG_RE = re.compile(r"^!\[([^\]]*)\]\((.+)\)$")
+_MD_LINK_RE = re.compile(r"^\[([^\]]+)\]\((.+)\)$")
+_MD_COLOR_RE = re.compile(r"^:([a-z]+)(-background)?\[([^\]]+)\]$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_HR_RE = re.compile(r"^(-{3,}|\*{3,})$")
+_MD_ITEM_RE = re.compile(r"^\s*(?:[-*]|([0-9]{1,9})\.)\s+")
+_MD_TASK_RE = re.compile(r"^\[([ xX])\]\s+(.*)$")
+_MD_TABLE_SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
+_SAFE_LINK_PREFIXES = ("http://", "https://", "mailto:", "#")
 _GAP_SIZES = {"none": "0px", "small": "var(--sp-3)", "medium": "var(--gap)", "large": "var(--sp-7)"}
 _COMPACT_SIDEBAR_KINDS = frozenset(
     {
@@ -88,8 +141,20 @@ _EXPORT_EXTRA_CSS = """
   }
   .pal-export-table thead th.number button { justify-content: flex-end; }
   .pal-export-table thead th button:hover { color: var(--text); }
-  .pal-export-table thead th button[aria-sort=ascending]::after { content: "▲"; font-size: 10px; }
-  .pal-export-table thead th button[aria-sort=descending]::after { content: "▼"; font-size: 10px; }
+  .pal-export-table thead th button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .pal-export-table thead th[aria-sort=ascending] button::after { content: "▲"; font-size: 10px; }
+  .pal-export-table thead th[aria-sort=descending] button::after { content: "▼"; font-size: 10px; }
+  .pal-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
   .pal-export-table tbody td {
     padding: var(--sp-1-5) var(--sp-3-5);
     border-bottom: 1px solid var(--border);
@@ -183,6 +248,8 @@ _EXPORT_JS = r"""
     const countEl = wrap.querySelector("[data-table-count]");
     const searchEl = wrap.querySelector(".table-search");
     const sortButtons = Array.from(wrap.querySelectorAll("thead th button[data-col]"));
+    const sortHeaders = sortButtons.map((b) => b.closest("th"));
+    const sortStatus = wrap.querySelector("[data-sort-status]");
     if (!dataEl || !tbody) continue;
     let payload;
     try { payload = JSON.parse(dataEl.textContent || "{}"); } catch (_err) { continue; }
@@ -250,15 +317,30 @@ _EXPORT_JS = r"""
     if (searchEl) {
       searchEl.addEventListener("input", () => { query = searchEl.value; render(); });
     }
-    sortButtons.forEach((btn) => {
+    sortButtons.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         const colIdx = Number(btn.dataset.col);
         if (sortCol === colIdx) sortDir = sortDir === 1 ? -1 : (sortDir === -1 ? 0 : 1);
         else { sortCol = colIdx; sortDir = 1; }
-        sortButtons.forEach((b) => b.removeAttribute("aria-sort"));
-        if (sortDir === 1) btn.setAttribute("aria-sort", "ascending");
-        else if (sortDir === -1) btn.setAttribute("aria-sort", "descending");
+        sortHeaders.forEach((th) => { if (th) th.setAttribute("aria-sort", "none"); });
+        const th = btn.closest("th");
+        if (th) {
+          if (sortDir === 1) th.setAttribute("aria-sort", "ascending");
+          else if (sortDir === -1) th.setAttribute("aria-sort", "descending");
+        }
+        if (sortStatus) {
+          const name = (cols[colIdx] && cols[colIdx].name) || btn.textContent || "";
+          if (sortDir === 1) sortStatus.textContent = fr ? `${name} : tri croissant` : `${name}: sorted ascending`;
+          else if (sortDir === -1) sortStatus.textContent = fr ? `${name} : tri décroissant` : `${name}: sorted descending`;
+          else sortStatus.textContent = fr ? "Tri réinitialisé" : "Sort cleared";
+        }
         render();
+      });
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight") { ev.preventDefault(); sortButtons[(idx + 1) % sortButtons.length].focus(); }
+        else if (ev.key === "ArrowLeft") { ev.preventDefault(); sortButtons[(idx - 1 + sortButtons.length) % sortButtons.length].focus(); }
+        else if (ev.key === "Home") { ev.preventDefault(); sortButtons[0].focus(); }
+        else if (ev.key === "End") { ev.preventDefault(); sortButtons[sortButtons.length - 1].focus(); }
       });
     });
   }
@@ -387,91 +469,217 @@ def _render_theme_css(page_cfg: dict[str, Any]) -> str:
     return "\n".join(blocks)
 
 
-def _render_inline_md(text: str) -> str:
-    escaped = _escape(text)
-    code_spans: list[str] = []
-
-    def _stash_code(match: re.Match[str]) -> str:
-        idx = len(code_spans)
-        code_spans.append(f"<code>{match.group(1)}</code>")
-        return f"\x00CODE{idx}\x00"
-
-    escaped = _INLINE_CODE_RE.sub(_stash_code, escaped)
-
-    def _replace_link(match: re.Match[str]) -> str:
-        label, href = match.group(1), match.group(2).strip()
-        if href.startswith(_SAFE_LINK_PREFIXES):
-            return f'<a href="{href}" rel="noreferrer">{label}</a>'
-        return label
-
-    escaped = _LINK_RE.sub(_replace_link, escaped)
-    escaped = _BOLD_RE.sub(r"<strong>\1</strong>", escaped)
-    escaped = _ITALIC_RE.sub(r"<em>\1</em>", escaped)
-    for idx, snippet in enumerate(code_spans):
-        escaped = escaped.replace(f"\x00CODE{idx}\x00", snippet)
-    return escaped
+def _relative_destination(href: str) -> bool:
+    # Live resolves these against the app. A file: report has no such base;
+    # never turn a relative target into a local file link.
+    return re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", href) is None
 
 
-def _render_markdown(body: str) -> str:
+def _warn_markdown(warnings: list[str], degraded: list[str], element_id: str) -> None:
+    suffix = f" ({element_id})" if element_id else ""
+    for kind in dict.fromkeys(degraded):
+        warnings.append(f"Markdown {kind} omitted from offline export{suffix}.")
+
+
+def _render_inline_md(
+    text: str,
+    *,
+    degraded: list[str] | None = None,
+    _depth: int = 0,
+) -> str:
+    if _depth >= 12:
+        return _escape(text)
+    out: list[str] = []
+    last = 0
+    for match in _MD_INLINE_RE.finditer(text):
+        if match.start() > last:
+            out.append(_escape(text[last : match.start()]))
+        token = match.group(0)
+        if match.group(1):
+            out.append(f"<code>{_escape(token[1:-1])}</code>")
+        elif match.group(2) or match.group(3):
+            inner = _render_inline_md(token[2:-2], degraded=degraded, _depth=_depth + 1)
+            out.append(f"<strong>{inner}</strong>")
+        elif match.group(4):
+            inner = _render_inline_md(token[2:-2], degraded=degraded, _depth=_depth + 1)
+            out.append(f"<del>{inner}</del>")
+        elif match.group(5) or match.group(6):
+            inner = _render_inline_md(token[1:-1], degraded=degraded, _depth=_depth + 1)
+            out.append(f"<em>{inner}</em>")
+        elif match.group(7):
+            img = _MD_IMG_RE.match(token)
+            if img:
+                alt, href = img.group(1), img.group(2).strip()
+                if degraded is not None and (
+                    _relative_destination(href) or href.lower().startswith(("http:", "https:"))
+                ):
+                    degraded.append("image")
+                out.append(_escape(alt))
+            else:
+                out.append(_escape(token))
+        elif match.group(8):
+            link = _MD_LINK_RE.match(token)
+            if link:
+                label, href = link.group(1), link.group(2).strip()
+                if href.lower().startswith(_SAFE_LINK_PREFIXES):
+                    if href.startswith("#"):
+                        out.append(f'<a href="{_escape(href)}">{_escape(label)}</a>')
+                    else:
+                        out.append(f'<a href="{_escape(href)}" rel="noreferrer">{_escape(label)}</a>')
+                else:
+                    if degraded is not None and _relative_destination(href):
+                        degraded.append("relative link")
+                    out.append(_escape(label))
+            else:
+                out.append(_escape(token))
+        elif match.group(9):
+            color = _MD_COLOR_RE.match(token)
+            if color:
+                cname, is_bg, body = color.group(1), bool(color.group(2)), color.group(3)
+                inner = _render_inline_md(body, degraded=degraded, _depth=_depth + 1)
+                if cname == "rainbow":
+                    cls = "md-badge md-rainbow-bg" if is_bg else "md-rainbow"
+                    out.append(f'<span class="{cls}">{inner}</span>')
+                elif is_bg:
+                    style = f"background:{_MD_BG_COLORS[cname]};color:{_MD_COLORS[cname]};padding:0 4px;border-radius:4px"
+                    out.append(f'<span class="md-badge" style="{style}">{inner}</span>')
+                else:
+                    out.append(f'<span class="md-color" style="color:{_MD_COLORS[cname]}">{inner}</span>')
+            else:
+                out.append(_escape(token))
+        elif match.group(10):
+            out.append(f'<span class="md-math">{_escape(token[1:-1])}</span>')
+        elif match.group(11):
+            out.append(_escape(_MD_SHORTCODES.get(token[1:-1], token)))
+        last = match.end()
+    if last < len(text):
+        out.append(_escape(text[last:]))
+    return "".join(out)
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    trimmed = line.strip().removeprefix("|").removesuffix("|")
+    return [cell.strip() for cell in trimmed.split("|")]
+
+
+def _is_md_table_sep(line: str) -> bool:
+    cells = _split_md_table_row(line)
+    return len(cells) >= 1 and all(_MD_TABLE_SEP_CELL_RE.match(cell) for cell in cells)
+
+
+def _md_col_align(cell: str) -> str | None:
+    if cell.startswith(":") and cell.endswith(":"):
+        return "center"
+    if cell.endswith(":"):
+        return "right"
+    return None
+
+
+def _render_markdown(
+    body: str,
+    *,
+    french: bool = False,
+    warnings: list[str] | None = None,
+    element_id: str = "",
+) -> str:
     lines = str(body or "").splitlines()
     out: list[str] = []
-    para: list[str] = []
-    list_tag: str | None = None
+    degraded: list[str] = []
 
-    def flush_para() -> None:
-        if para:
-            out.append(f"<p>{'<br>'.join(_render_inline_md(line) for line in para)}</p>")
-            para.clear()
+    def render_inline(text: str) -> str:
+        return _render_inline_md(text, degraded=degraded)
 
-    def close_list() -> None:
-        nonlocal list_tag
-        if list_tag is not None:
-            out.append(f"</{list_tag}>")
-            list_tag = None
-
-    for raw in lines:
-        stripped = raw.strip()
+    i = 0
+    total = len(lines)
+    while i < total:
+        line = lines[i]
+        stripped = line.strip()
+        heading = _MD_HEADING_RE.match(line)
         if not stripped:
-            flush_para()
-            close_list()
-            continue
-        if stripped.startswith("### "):
-            flush_para()
-            close_list()
-            out.append(f"<h3>{_render_inline_md(stripped[4:])}</h3>")
-        elif stripped.startswith("## "):
-            flush_para()
-            close_list()
-            out.append(f"<h2>{_render_inline_md(stripped[3:])}</h2>")
-        elif stripped.startswith("# "):
-            flush_para()
-            close_list()
-            out.append(f"<h1>{_render_inline_md(stripped[2:])}</h1>")
-        elif stripped.startswith("> "):
-            flush_para()
-            close_list()
-            out.append(f"<blockquote>{_render_inline_md(stripped[2:])}</blockquote>")
-        elif stripped.startswith(("- ", "* ")):
-            flush_para()
-            if list_tag != "ul":
-                close_list()
-                out.append("<ul>")
-                list_tag = "ul"
-            out.append(f"<li>{_render_inline_md(stripped[2:])}</li>")
-        elif re.match(r"^\d+\.\s+", stripped):
-            flush_para()
-            if list_tag != "ol":
-                close_list()
-                out.append("<ol>")
-                list_tag = "ol"
-            item = re.sub(r"^\d+\.\s+", "", stripped)
-            out.append(f"<li>{_render_inline_md(item)}</li>")
+            i += 1
+        elif line.startswith("```"):
+            end = next((j for j in range(i + 1, total) if lines[j].startswith("```")), -1)
+            stop = total if end < 0 else end
+            code_body = _escape("\n".join(lines[i + 1 : stop]))
+            out.append(f"<pre><code>{code_body}</code></pre>")
+            i = stop + 1
+        elif heading:
+            level = min(6, len(heading.group(1)))
+            out.append(f"<h{level}>{render_inline(heading.group(2))}</h{level}>")
+            i += 1
+        elif _MD_HR_RE.match(stripped):
+            out.append("<hr>")
+            i += 1
+        elif "|" in line and i + 1 < total and _is_md_table_sep(lines[i + 1]):
+            headers = _split_md_table_row(line)
+            aligns = [_md_col_align(cell) for cell in _split_md_table_row(lines[i + 1])]
+            th_html = []
+            for idx, header in enumerate(headers):
+                align = aligns[idx] if idx < len(aligns) else None
+                style = f' style="text-align:{align}"' if align else ""
+                th_html.append(f'<th scope="col"{style}>{render_inline(header)}</th>')
+            i += 2
+            tr_html: list[str] = []
+            while i < total and lines[i].strip() and "|" in lines[i]:
+                cells = _split_md_table_row(lines[i])
+                td_html = []
+                for idx in range(len(headers)):
+                    align = aligns[idx] if idx < len(aligns) else None
+                    style = f' style="text-align:{align}"' if align else ""
+                    cell_text = cells[idx] if idx < len(cells) else ""
+                    td_html.append(f"<td{style}>{render_inline(cell_text)}</td>")
+                tr_html.append(f"<tr>{''.join(td_html)}</tr>")
+                i += 1
+            out.append(
+                f'<table class="md-table"><thead><tr>{"".join(th_html)}</tr></thead>'
+                f'<tbody>{"".join(tr_html)}</tbody></table>'
+            )
+        elif item := _MD_ITEM_RE.match(line):
+            is_ordered = item[1] is not None
+            start_num = int(item[1]) if item[1] else None
+            tag = "ol" if is_ordered else "ul"
+            start_attr = f' start="{start_num}"' if start_num and start_num != 1 else ""
+            items_html: list[str] = []
+            while (
+                i < total
+                and (item := _MD_ITEM_RE.match(lines[i]))
+                and (item[1] is not None) == is_ordered
+            ):
+                item_text = _MD_ITEM_RE.sub("", lines[i], count=1)
+                task = _MD_TASK_RE.match(item_text)
+                if task:
+                    done = task.group(1).lower() == "x"
+                    chk = " checked" if done else ""
+                    aria = ("Terminé" if french else "Done") if done else ("À faire" if french else "To do")
+                    items_html.append(
+                        f'<li class="md-task"><input type="checkbox"{chk} disabled aria-label="{aria}"> '
+                        f"{render_inline(task.group(2))}</li>"
+                    )
+                else:
+                    items_html.append(f"<li>{render_inline(item_text)}</li>")
+                i += 1
+            out.append(f"<{tag}{start_attr}>{''.join(items_html)}</{tag}>")
         else:
-            close_list()
-            para.append(raw)
+            quote = line.startswith(">")
+            block: list[str] = []
+            while (
+                i < total
+                and lines[i].strip()
+                and lines[i].startswith(">") == quote
+                and not _MD_ITEM_RE.match(lines[i])
+                and not lines[i].startswith("```")
+                and not _MD_HEADING_RE.match(lines[i])
+                and not _MD_HR_RE.match(lines[i].strip())
+                and not ("|" in lines[i] and i + 1 < total and _is_md_table_sep(lines[i + 1]))
+            ):
+                block.append(re.sub(r"^>\s?", "", lines[i]) if quote else lines[i])
+                i += 1
+            tag = "blockquote" if quote else "p"
+            joined = "\n".join(block)
+            out.append(f"<{tag}>{render_inline(joined)}</{tag}>")
 
-    flush_para()
-    close_list()
+    if warnings is not None and degraded:
+        _warn_markdown(warnings, degraded, element_id)
     return "".join(out) or "<p></p>"
 
 
@@ -535,7 +743,15 @@ def _decode_arrow_table(
                 "numeric": bool(is_num),
             }
         )
-        col_lists.append([_cell_to_json(v) for v in sliced.column(idx).to_pylist()])
+        column = sliced.column(idx)
+        if is_duckdb_timestamp(field):
+            sentinels = {2**63 - 1: "infinity", -(2**63 - 1): "-infinity"}
+            col_lists.append([
+                sentinels.get(cell.value) or _cell_to_json(cell.as_py()) if cell.is_valid else None
+                for cell in column
+            ])
+        else:
+            col_lists.append([_cell_to_json(v) for v in column.to_pylist()])
 
     num_out = sliced.num_rows
     rows = [[col_lists[c][r] for c in range(len(columns))] for r in range(num_out)]
@@ -595,6 +811,51 @@ def _format_axis_num(val: float, largest: float, y_format: str, step: float, fre
     if french:
         text = text.replace(".", ",")
     return text + (" " if unit and french else "") + unit
+
+
+def _char_units(ch: str) -> float:
+    cp = ord(ch)
+    if cp >= 0x1100 and (cp <= 0x115F or cp >= 0x2E80):
+        return 1.9
+    if ch in ("W", "M", "m", "—"):
+        return 1.8
+    if "A" <= ch <= "Z":
+        return 1.25
+    if ch in "iljtfr ":
+        return 0.6
+    return 1.0
+
+
+def _visual_width(text: str) -> float:
+    return sum(_char_units(ch) for ch in text) * 7.0
+
+
+def _clip_to_width(text: str, max_px: float) -> tuple[str, bool]:
+    if _visual_width(text) <= max_px:
+        return text, False
+    budget = max(0.0, max_px - _visual_width("…"))
+    used = 0.0
+    out: list[str] = []
+    for ch in text:
+        w = _char_units(ch) * 7.0
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    return ("".join(out) or text[:1]) + "…", True
+
+
+def _histogram_edges(edges: list[Any], style: dict[str, Any], french: bool, numbers: str) -> list[str]:
+    if len(edges) < 2 or edges[0] == edges[-1]:
+        return [_chart_number(v, style, french, numbers, digits=2) for v in edges]
+    step = abs(edges[-1] - edges[0]) / max(1, len(edges) - 1)
+    digits = max(2, min(10, -math.floor(math.log10(step)) + 1)) if step > 0 else 2
+    while digits <= 10:
+        formatted = [_chart_number(v, style, french, numbers, digits=digits) for v in edges]
+        if len(set(formatted)) == len(formatted):
+            return formatted
+        digits += 1
+    return [_chart_number(v, style, french, numbers, digits=10) for v in edges]
 
 
 def _format_x_tick(val: Any, x_kind: str) -> str:
@@ -691,7 +952,7 @@ def _render_chart_svg(
         if mark == "waterfall":
             row(props["start_label"], [None, props["start"]])
         if mark == "histogram":
-            edges = [_chart_number(v, props["bin_style"], french_numbers, numbers, digits=10) for v in props["edges"]]
+            edges = _histogram_edges(props["edges"], props["bin_style"], french_numbers, numbers)
         for i, key in enumerate(xs):
             if mark == "histogram":
                 key = edges[i] if props["edges"][i] == props["edges"][i + 1] else (
@@ -775,8 +1036,10 @@ def _render_chart_svg(
     pad_top = 20
     pad_right = 40 if horizontal else 20
     pad_bottom = 36 if bottom_title else 30
-    label_width = max(map(len, left_labels), default=1) * 8
-    pad_left = min(260, max(52, label_width + 18 + (18 if show_left_title else 0)))
+    label_width = max(map(_visual_width, left_labels), default=7.0)
+    max_left = int(width * 0.4) if horizontal else 260
+    pad_left = min(max_left, max(52, math.ceil(label_width) + 18 + (18 if show_left_title else 0)))
+    left_label_budget = max(14.0, pad_left - (30 if show_left_title else 14))
     inner_w = max(80, width - pad_left - pad_right)
     inner_h = max(60, height - pad_top - pad_bottom)
 
@@ -810,11 +1073,19 @@ def _render_chart_svg(
         f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{_escape(title or mark + " chart")}">',
     ]
 
-    def axis_text(position: float, text: str, *, left: bool) -> str:
+    def axis_text(position: float, text: str, *, left: bool, full: str | None = None) -> str:
         if left:
             x, y, anchor = pad_left - 10.0, position + 4, "end"
-        else:
-            x, y, anchor = position, height - (18 if bottom_title else 10), "middle"
+            if horizontal:
+                shown, clipped = _clip_to_width(text, left_label_budget)
+                if clipped or (full is not None and full != shown):
+                    return (
+                        f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">'
+                        f"{_escape(shown)}<title>{_escape(full or text)}</title></text>"
+                    )
+                return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{_escape(shown)}</text>'
+            return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{_escape(text)}</text>'
+        x, y, anchor = position, height - (18 if bottom_title else 10), "middle"
         return f'<text x="{x:.1f}" y="{y:.1f}" text-anchor="{anchor}">{_escape(text)}</text>'
 
     svg_parts.append('<g class="grid-layer">')
@@ -844,7 +1115,7 @@ def _render_chart_svg(
         if not horizontal:
             at = min(at, width - len(x_labels_txt[i]) * 4)
         if at - last_tick >= (16 if horizontal else max_x_len * 7 + 4):
-            svg_parts.append(axis_text(at, x_labels_txt[i], left=horizontal))
+            svg_parts.append(axis_text(at, x_labels_txt[i], left=horizontal, full=str(xs[i]) if horizontal else None))
             last_tick = at
     if bottom_title:
         svg_parts.append(
@@ -1004,7 +1275,7 @@ def _metric_text(props: dict[str, Any], numbers: str) -> str:
         return text
     if props["number_kind"] == "EUR" and text.endswith(" €"):
         raw = text[:-2].replace(" ", "").replace(",", ".")
-        return _display_cell(raw, True, False, numbers) + " €"
+        return _display_cell(raw, True, False, numbers) + "\u00a0€"
     return _display_cell(text, True, False, numbers)
 
 
@@ -1040,7 +1311,7 @@ def _render_table_html(
     for idx, col in enumerate(cols):
         num_cls = ' class="number"' if col["numeric"] else ""
         th_parts.append(
-            f'<th{num_cls}><button type="button" data-col="{idx}">{_escape(col["name"])}</button></th>'
+            f'<th scope="col" aria-sort="none"{num_cls}><button type="button" data-col="{idx}">{_escape(col["name"])}</button></th>'
         )
 
     body_rows: list[str] = []
@@ -1068,6 +1339,7 @@ def _render_table_html(
         f'<div class="table pal-table pal-export-table{"" if border else " borderless"}" data-table-id="{_escape(table_id)}">'
         '<div class="pal-table-bar">'
         f'<span data-table-count>{_escape(count_text)}</span>'
+        '<span class="pal-sr-only" role="status" aria-live="polite" data-sort-status></span>'
         f"{search}"
         "</div>"
         f'<div class="scroller" style="max-height:{max_h}px">'
@@ -1081,13 +1353,22 @@ def _render_table_html(
     )
 
 
+# Match metricDelta in dom.js: ignore comparisons and exponents, but include duration components.
+_LEADING_DELTA = re.compile(
+    r"^([-+−])?\s*([0-9]+(?:\s[0-9]{3}(?![0-9])|[.,:][0-9]+|\s*(?:d|j|h|min)\s*[0-9]+)*)"
+)
+
+
 def _delta_html(delta: Any, delta_color: str, cls_prefix: str = "delta") -> str:
-    if delta is None or str(delta) == "":
+    if delta is None:
         return ""
     raw = str(delta).strip()
-    if not re.match(r"^[-+−]?\s*\d", raw) or re.fullmatch(r"[-+−]?\s*0+(?:[.,]0+)?(?:\s*[%€$£])?", raw):
+    if not raw:
+        return ""
+    match = _LEADING_DELTA.match(raw)
+    if match is None or not re.search(r"[1-9]", match.group(2)):
         return f'<div class="{cls_prefix} neutral">{_escape(raw)}</div>'
-    falling = raw.startswith(("-", "−"))
+    falling = match.group(1) in ("-", "−")
     if delta_color == "off":
         tone = "neutral"
     elif falling == (delta_color == "inverse"):
@@ -1095,7 +1376,7 @@ def _delta_html(delta: Any, delta_color: str, cls_prefix: str = "delta") -> str:
     else:
         tone = "bad"
     arrow = "↓" if falling else "↑"
-    shown = raw.lstrip("+-−")
+    shown = re.sub(r"^[-+−]\s*", "", raw)
     return f'<div class="{cls_prefix} {tone}">{arrow} {_escape(shown)}</div>'
 
 
@@ -1133,18 +1414,17 @@ def _sparkline_html(props: dict[str, Any]) -> str:
     )
 
 
-def _render_widget_snapshot(kind: str, props: dict[str, Any]) -> str:
-    label = str(props.get("label") or "")
+def _render_widget_snapshot(kind: str, props: dict[str, Any], label: str) -> str:
     value = props.get("value")
     if kind == "button":
         cls = "button pal-btn primary" if props.get("type") == "primary" else "button pal-btn"
-        return f'<button type="button" class="{cls}" disabled>{_escape(label)}</button>'
+        return f'<button type="button" class="{cls}" disabled>{label}</button>'
     if kind == "toggle":
         checked = " checked" if value else ""
         cls = ' class="toggle"' if kind == "toggle" else ""
         return (
             f'<label class="check"><input type="checkbox"{cls}{checked} disabled>'
-            f"<span>{_render_inline_md(label)}</span></label>"
+            f"<span>{label}</span></label>"
         )
     # Generic snapshot field (selectbox, multiselect, slider, number_input, text_input, radio, etc.)
     if isinstance(value, list):
@@ -1159,7 +1439,7 @@ def _render_widget_snapshot(kind: str, props: dict[str, Any]) -> str:
     else:
         body = f"<span>{_escape(value)}</span>"
 
-    head = f'<div class="field-head"><span>{_render_inline_md(label)}</span></div>' if label else ""
+    head = f'<div class="field-head"><span>{label}</span></div>' if label else ""
     return f'<div class="field">{head}<div class="pal-static-widget">{body}</div></div>'
 
 
@@ -1213,10 +1493,19 @@ def export_html(
             if script_dir not in sys.path:
                 sys.path.insert(0, script_dir)
                 added_sys_path = script_dir
+        failures: list[tuple[BaseException, Failure | None]] = []
         try:
-            screen = capture(source, path, project, emit, query, timeout)
+            with observing(lambda error, _: failures.append((original(error), claim(error)))):
+                screen = capture(source, path, project, emit, query, timeout)
         except SnapshotError as exc:
-            raise ExportScriptError(str(exc)) from exc
+            # No report is written. Tell the caller, who ran the script, why.
+            causes = [f"{type(error).__name__}: {error}" for error, _ in failures]
+            raise ExportScriptError(" ".join(dict.fromkeys([str(exc), *causes]))) from exc
+        # The app wrote a reference in its report instead of failing. Leave the line it points to.
+        journal = Journal()
+        for _, failure in failures:
+            if failure is not None:
+                journal.record(**failure.record)
     finally:
         if added_sys_path is not None:
             sys.path.remove(added_sys_path)
@@ -1234,7 +1523,8 @@ def export_html(
     tables_meta: list[dict[str, Any]] = []
     chart_count = plotly_count = 0
     table_seq = 0
-    warnings = []
+    tab_seq = 0
+    warnings: list[str] = []
     locale = str(page_cfg.get("locale") or "en")
     french = locale.lower().split("-")[0] == "fr"
     css = (page_cfg.get("design_theme") or {}).get("css", "")
@@ -1242,13 +1532,19 @@ def export_html(
     numbers = pattern[1] if pattern else ("fr-FR" if french else "en-US")
 
     def render_element(elem: dict[str, Any], *, paired: bool = False) -> str:
-        nonlocal chart_count, plotly_count, table_seq
+        nonlocal chart_count, plotly_count, table_seq, tab_seq
         kind = elem["kind"]
         props = elem.get("props") or {}
         eid = elem["id"]
         kids = children_by_parent.get(eid, [])
         span = props.get("span")
         span_style = f"--pal-span:{int(span)};" if isinstance(span, int) and span > 0 else ""
+
+        def inline(text: str) -> str:
+            degraded: list[str] = []
+            result = _render_inline_md(text, degraded=degraded)
+            _warn_markdown(warnings, degraded, eid)
+            return result
 
         def wrap_span(inner: str) -> str:
             if not span_style:
@@ -1260,7 +1556,7 @@ def export_html(
         if kind == "title":
             level = props.get("level", 1)
             tag = f"h{level if level in (1, 2, 3, 4, 5, 6) else 1}"
-            return wrap_span(f"<{tag}>{_render_inline_md(str(props.get('body', '')))}</{tag}>")
+            return wrap_span(f"<{tag}>{inline(str(props.get('body', '')))}</{tag}>")
 
         if kind == "chat":
             # The CLI mounts a fresh session. Never replay a question or put
@@ -1272,10 +1568,14 @@ def export_html(
                              f'<p class="muted">{note}</p></section>')
 
         if kind == "markdown":
-            return wrap_span(f'<div class="markdown">{_render_markdown(str(props.get("body", "")))}</div>')
+            return wrap_span(
+                f'<div class="markdown">'
+                f'{_render_markdown(str(props.get("body", "")), french=french, warnings=warnings, element_id=eid)}'
+                f"</div>"
+            )
 
         if kind == "callout":
-            return wrap_span(f'<div class="alert pal-alert {_escape(props["tone"])}"><p>{_render_inline_md(props["body"])}</p></div>')
+            return wrap_span(f'<div class="alert pal-alert {_escape(props["tone"])}"><p>{inline(props["body"])}</p></div>')
 
         if kind == "badge":
             return wrap_span(f'<span class="pal-badge {_escape(props["tone"])}">{_escape(props["body"])}</span>')
@@ -1296,7 +1596,7 @@ def export_html(
             delta = _delta_html(props.get("delta"), str(props.get("delta_color", "normal")), "delta")
             return wrap_span(
                 f'<div class="metric pal-kpi{bordered}{active_class}">'
-                f'<div class="metric-label">{_render_inline_md(str(props.get("label", "")))}</div>'
+                f'<div class="metric-label">{inline(str(props.get("label", "")))}</div>'
                 f'<div class="metric-value">{_escape(_metric_text(props, numbers))}</div>'
                 f"{delta}{_sparkline_html(props)}</div>"
             )
@@ -1314,8 +1614,11 @@ def export_html(
             chart_count += 1
             plotly_count += 1
             payload = _safe_json_for_script({"figure": props["figure"], "height": props["height"]})
-            return wrap_span(
-                '<div class="pal-extension"><script type="application/json" data-plotly-figure>'
+            notice = ("Activez JavaScript pour afficher ce graphique Plotly." if french
+                      else "Enable JavaScript to display this Plotly chart.")
+            return (
+                f'<div class="pal-extension" style="{span_style}height:{int(props["height"])}px">'
+                f'<noscript>{notice}</noscript><script type="application/json" data-plotly-figure>'
                 + payload + "</script></div>"
             )
 
@@ -1348,7 +1651,7 @@ def export_html(
 
         if kind == "table_download":
             # There is no live Rust cursor or unlimited warehouse export in a snapshot.
-            return wrap_span(_render_widget_snapshot("button", props))
+            return wrap_span(_render_widget_snapshot("button", props, inline(str(props.get("label") or ""))))
 
         if kind == "card":
             title_txt = props.get("title")
@@ -1367,8 +1670,8 @@ def export_html(
             st_attr = f' style="{";".join(styles)}"' if styles else ""
             head_html = ""
             if title_txt or subtitle_txt or badge_txt:
-                t_html = f'<h3 class="pal-card-title">{_render_inline_md(str(title_txt))}</h3>' if title_txt else ""
-                s_html = f'<div class="pal-card-subtitle">{_render_inline_md(str(subtitle_txt))}</div>' if subtitle_txt else ""
+                t_html = f'<h3 class="pal-card-title">{inline(str(title_txt))}</h3>' if title_txt else ""
+                s_html = f'<div class="pal-card-subtitle">{inline(str(subtitle_txt))}</div>' if subtitle_txt else ""
                 b_html = f'<span class="pal-badge pal-card-badge">{_escape(badge_txt)}</span>' if badge_txt else ""
                 head_html = f'<div class="pal-card-head"><div class="pal-card-titles">{t_html}{s_html}</div>{b_html}</div>'
             inner = "".join(render_element(k) for k in kids)
@@ -1424,9 +1727,14 @@ def export_html(
                 # A lazy tab's unmounted siblings have no data. Do not mount
                 # them (or submit extra SQL) or offer blank tabs offline.
                 labels, kids, active = [labels[active]], [kids[active]], 0
+            tab_seq += 1
+            prefix = f"pal-tabs-{tab_seq}"
             btn_html = "".join(
-                f'<button type="button" role="tab" aria-selected="{"true" if i == active else "false"}" '
-                f'tabindex="{"0" if i == active else "-1"}" data-tab-idx="{i}">{_render_inline_md(str(lbl))}</button>'
+                f'<button type="button" id="{prefix}-tab-{i}" role="tab" '
+                f'aria-selected="{"true" if i == active else "false"}" '
+                f'aria-controls="{prefix}-panel-{i}" '
+                f'tabindex="{"0" if i == active else "-1"}" '
+                f'data-tab-idx="{i}">{inline(str(lbl))}</button>'
                 for i, lbl in enumerate(labels)
             )
             panel_html = []
@@ -1434,7 +1742,10 @@ def export_html(
                 tab_inner = "".join(render_element(c) for c in children_by_parent.get(tab_child["id"], []))
                 hidden_attr = "" if i == active else " hidden"
                 panel_html.append(
-                    f'<div class="stack" role="tabpanel" data-tab-panel="{i}"{hidden_attr}>{tab_inner}</div>'
+                    f'<div class="stack" id="{prefix}-panel-{i}" role="tabpanel" '
+                    f'aria-labelledby="{prefix}-tab-{i}" '
+                    f'data-tab-panel="{i}"{hidden_attr}><noscript><h3>{_escape(labels[i])}</h3></noscript>'
+                    f'{tab_inner}</div>'
                 )
             return wrap_span(
                 f'<div class="tabs pal-tabs" data-pal-tabs>'
@@ -1447,8 +1758,20 @@ def export_html(
             inner = "".join(render_element(k) for k in kids)
             return f'<div class="stack">{inner}</div>'
 
+        if kind == "component":
+            fallback_text = props.get("fallback")
+            if isinstance(fallback_text, str):
+                return wrap_span(f'<div class="text pal-component-fallback">{_escape(fallback_text)}</div>')
+            warnings.append(f"Custom component {eid} cannot render offline without a fallback.")
+            note = (
+                "Composant personnalisé disponible dans l’application interactive."
+                if french
+                else "Custom component available in the interactive app."
+            )
+            return wrap_span(f'<div class="pal-static-widget"><span class="muted">{note}</span></div>')
+
         if elem.get("widget"):
-            return wrap_span(_render_widget_snapshot(kind, props))
+            return wrap_span(_render_widget_snapshot(kind, props, inline(str(props.get("label") or ""))))
 
         warnings.append(f"Unsupported export element: {kind}")
         return wrap_span(f'<div class="muted">{_escape(kind)}</div>')
@@ -1531,6 +1854,8 @@ def export_html(
         f'<meta http-equiv="Content-Security-Policy" content="{_escape(csp_policy)}">\n'
         f"<title>{_escape(resolved_title)}</title>\n"
         f"<style>\n{base_css}\n{extra_css}\n{theme_css}\n</style>\n"
+        '<noscript><style>.pal-tabs>.tablist{display:none}.pal-tab-panels>[role=tabpanel][hidden]'
+        '{display:flex!important;flex-direction:column}</style></noscript>\n'
         "</head>\n"
         f"<body{body_cls_attr}>\n"
         '<header id="top" class="pal-header">\n'
@@ -1573,6 +1898,118 @@ def export_html(
     return html_doc, stats
 
 
+def _resolve_output_target(out_path: Path) -> Path:
+    try:
+        # The parent directory may not exist until after the app runs.
+        return out_path.resolve(strict=False)
+    except RuntimeError as err:  # symlink loop on Python 3.11 and 3.12
+        raise ValueError(f"Cannot resolve output path {out_path}.") from err
+    except OSError as err:  # symlink loop (ELOOP) on Python 3.13+
+        if err.errno == errno.ELOOP:
+            raise ValueError(f"Cannot resolve output path {out_path}.") from err
+        raise
+
+
+def _ensure_distinct_output(
+    script_path: Path, out_path: Path, *, script_stat: os.stat_result | None = None
+) -> None:
+    """Check physical identity, including through links and missing/../ aliases."""
+    target = _resolve_output_target(out_path)
+    try:
+        target_stat = os.stat(target)
+    except FileNotFoundError:
+        return
+    if script_stat is not None and os.path.samestat(script_stat, target_stat):
+        raise ValueError(f"Output path {out_path} must not overwrite the input script {script_path}.")
+    try:
+        current_script_stat = os.stat(script_path)
+    except FileNotFoundError:
+        return
+    if os.path.samestat(current_script_stat, target_stat):
+        raise ValueError(f"Output path {out_path} must not overwrite the input script {script_path}.")
+
+
+def _write_text_atomic(
+    target: Path,
+    content: str,
+    *,
+    forbidden_stat: os.stat_result | None = None,
+    display_path: Path | None = None,
+    script_path: Path | None = None,
+) -> None:
+    """Write UTF-8 text via a sibling temporary file and atomic os.replace."""
+    existing_stat: os.stat_result | None = None
+    try:
+        existing_stat = os.stat(target)
+    except FileNotFoundError:
+        pass
+    if existing_stat is not None:
+        if forbidden_stat is not None and os.path.samestat(forbidden_stat, existing_stat):
+            raise ValueError(
+                f"Output path {display_path or target} must not overwrite the input script {script_path or ''}."
+            )
+        if stat.S_ISDIR(existing_stat.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(target))
+        if not stat.S_ISREG(existing_stat.st_mode):
+            target.write_text(content, encoding="utf-8")
+            return
+        if os.name == "posix" and not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+
+    # O_EXCL prevents following a pre-existing link. Let open apply the
+    # caller's umask without changing process-wide state in other threads.
+    # A replacement starts private until the complete file can be chmod'ed.
+    tmp_path = target.with_name(f".palier-export-{secrets.token_hex(16)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_path, flags, 0o600 if existing_stat is not None else 0o666)
+    try:
+        if sys.platform != "win32" and os.name == "posix" and existing_stat is not None:
+            new = os.fstat(fd)
+            if (new.st_uid, new.st_gid) != (existing_stat.st_uid, existing_stat.st_gid):
+                try:
+                    os.fchown(fd, existing_stat.st_uid, existing_stat.st_gid)
+                except PermissionError as exc:
+                    # Moving a report can leave it in a group we cannot assign.
+                    # Changing group must neither grant nor remove access.
+                    mode = existing_stat.st_mode
+                    if new.st_uid != existing_stat.st_uid or ((mode >> 3) & 7) != (mode & 7):
+                        raise PermissionError(
+                            exc.errno,
+                            "Cannot preserve the report owner or group. Use another output path "
+                            "or, if appropriate, chgrp the report to a group you belong to.",
+                            str(display_path or target),
+                        ) from exc
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+        if os.name == "posix" and existing_stat is not None:
+            os.chmod(tmp_path, stat.S_IMODE(existing_stat.st_mode) & 0o777)
+        if os.name == "nt":
+            # Concurrent writers on Windows can hit a brief sharing violation during ReplaceFile/MoveFileEx.
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, target)
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        else:
+            os.replace(tmp_path, target)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
 def export_script_to_html(
     script_path: Path,
     out_path: Path,
@@ -1584,7 +2021,13 @@ def export_script_to_html(
     timeout: float = 15,
 ) -> dict[str, Any]:
     """Read `script_path`, export to standalone HTML, write UTF-8 to `out_path`, and return stats."""
-    source = script_path.read_text(encoding="utf-8")
+    output = str(out_path)
+    script_path = Path(script_path).absolute()
+    out_path = Path(out_path).absolute()
+    _ensure_distinct_output(script_path, out_path)
+    with script_path.open("r", encoding="utf-8") as handle:
+        script_stat = os.fstat(handle.fileno())
+        source = handle.read()
     html_doc, stats = export_html(
         source,
         str(script_path),
@@ -1595,8 +2038,16 @@ def export_script_to_html(
         timeout=timeout,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html_doc, encoding="utf-8")
-    return {**stats, "output": str(out_path)}
+    _ensure_distinct_output(script_path, out_path, script_stat=script_stat)
+    target = _resolve_output_target(out_path) if out_path.is_symlink() else out_path
+    _write_text_atomic(
+        target,
+        html_doc,
+        forbidden_stat=script_stat,
+        display_path=out_path,
+        script_path=script_path,
+    )
+    return {**stats, "output": output}
 
 
 __all__ = ["ExportScriptError", "export_html", "export_script_to_html"]

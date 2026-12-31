@@ -11,8 +11,15 @@ T = TypeVar("T")
 
 
 class _Predicate(Enum):
+    """Filter markers: p.ALL keeps every row, p.NULL keeps the rows whose value is null."""
     ALL = "all"
     NULL = "null"
+
+    def __repr__(self) -> str:
+        return f"palier.{self.name}"
+
+    def __str__(self) -> str:
+        return "All" if self is _Predicate.ALL else "NULL"
 
 
 ALL = _Predicate.ALL

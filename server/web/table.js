@@ -54,7 +54,7 @@ export function table(props, ctx) {
     showAll, done));
   const foot = h("div", { class: "count pal-table-bar" }, countLabel, retry, selectionStatus, columnToggle, tools);
   const empty = h("p", { class: "table-empty", role: "status", hidden: true });
-  const detailTitle = h("h2", { id: id + "-title", "aria-live": "polite" });
+  const detailTitle = h("h2", { id: id + "-title", "aria-live": "polite" }, fr ? "Détail de la ligne" : "Row details");
   const detailFields = h("dl");
   const detailPosition = h("span", { role: "status" });
   const previous = h("button", {
@@ -289,19 +289,26 @@ export function table(props, ctx) {
   // An unloaded chunk is null until resolved. If its request has finished,
   // wait for an explicit retry instead of refetching on every scroll frame.
   function updateLoading(firstPage, lastPage) {
-    let waiting = false, failed = false;
+    let waiting = false, failed = false, reference;
     for (let c = firstPage; c <= lastPage; c++) {
       if (state.loads.has(c)) waiting = true;
-      else if (state.chunks.get(c) === null) failed = true;
+      else if (state.chunks.get(c) === null) {
+        failed = true;
+        reference ??= state.failures.get(c);
+      }
     }
     const wasFailed = !retry.hidden;
-    if (failed !== wasFailed) {
+    if (failed !== wasFailed || reference !== state.reference) {
+      state.reference = reference;
       retry.hidden = !failed;
       if (failed && state.expired) {
         countLabel.textContent = fr ? "Résultat expiré. Actualisez la page." : "Result expired. Reload the page.";
         retry.hidden = true;
-      } else if (failed) countLabel.textContent = fr ? "Chargement impossible." : "Could not load rows.";
-      else updateCount();
+      } else if (failed) {
+        const message = fr ? "Chargement impossible." : "Could not load rows.";
+        const label = fr ? "Référence :" : "Reference:";
+        countLabel.textContent = reference ? `${message} ${label} ${reference}` : message;
+      } else updateCount();
     }
     if (waiting === state.waiting) return;
     state.waiting = waiting;
@@ -312,7 +319,10 @@ export function table(props, ctx) {
   }
   retry.addEventListener("click", () => {
     for (const [chunk, page] of state.chunks) {
-      if (page === null && !state.loads.has(chunk)) state.chunks.delete(chunk);
+      if (page === null && !state.loads.has(chunk)) {
+        state.chunks.delete(chunk);
+        state.failures.delete(chunk);
+      }
     }
     scroller.focus({ preventScroll: true });
     draw();
@@ -397,6 +407,7 @@ export function table(props, ctx) {
       countKnown: !query,
       chunks: new Map(),
       loads: new Map(),
+      failures: new Map(),
       version: (state?.version ?? 0) + 1,
     };
     if (!sort && !query && next.initial_page && Array.isArray(next.initial_page.rows)) {
@@ -467,6 +478,10 @@ export function table(props, ctx) {
       if (response.status === 410 && !controller.signal.aborted && state.version === version) {
         state.expired = true;
         exports.hidden = true;
+      }
+      if (response.status === 502 && !controller.signal.aborted && state.version === version) {
+        const reference = response.headers?.get?.("x-palier-error-reference");
+        if (/^E-[0-9A-F]{8}$/.test(reference)) state.failures.set(chunk, reference);
       }
       if (!response.ok) throw new Error(`table: HTTP ${response.status}`);
       const page = await response.json();
@@ -546,6 +561,7 @@ export function table(props, ctx) {
         if ((c >= startPage && c <= endPage) || c === Math.floor(pendingDetail / CHUNK)) continue;
         state.loads.get(c)?.abort();
         state.loads.delete(c);
+        state.failures.delete(c);
         chunks.delete(c);
       }
     }

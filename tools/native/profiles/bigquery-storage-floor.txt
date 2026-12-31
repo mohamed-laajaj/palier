@@ -1,0 +1,7 @@
+# Coherent floor for the optional bigquery-storage extra (Python 3.11).
+# Checked against pyproject.toml by tools/native/check_profiles.py.
+pyarrow==26.0.1
+polars==1.0.0
+google-cloud-bigquery[bqstorage]==3.47.0
+websockets==14.0
+pytest==9.0.3

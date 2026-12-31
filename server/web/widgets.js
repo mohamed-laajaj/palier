@@ -16,17 +16,26 @@ function field(props, control, id, extra = null) {
 function throttled(send) {
   let resting = false;
   let waiting = null;
-  return function push(value) {
+  let timer = null;
+  function push(value) {
     if (resting) { waiting = { value }; return; }
     send(value);
     resting = true;
-    setTimeout(() => {
+    timer = setTimeout(() => {
+      timer = null;
       resting = false;
       const next = waiting;
       waiting = null;
       if (next) push(next.value);
     }, 50);
+  }
+  push.cancel = () => {
+    clearTimeout(timer);
+    timer = null;
+    resting = false;
+    waiting = null;
   };
+  return push;
 }
 
 function selectbox(props, ctx) {
@@ -74,8 +83,8 @@ function buttonClass(props) {
 
 function multiselect(props, ctx) {
   const summary = h("summary");
-  const list = h("div", { class: "choices" });
-  const box = h("details", { class: "multi" }, summary, list);
+  const list = h("div", { class: "choices", role: "group", "aria-label": props.label });
+  const box = h("details", { class: "multi", "aria-label": props.label }, summary, list);
   let chosen = [];
   let scope = null;
   const syncLimit = () => {
@@ -92,6 +101,7 @@ function multiselect(props, ctx) {
   };
   /** Each tag can be dropped with the pointer; the keyboard and screen readers use the list. */
   const summarize = () => {
+    box.setAttribute("aria-label", props.label);
     summary.setAttribute("aria-label", `${props.label}: ${chosen.join(", ") || props.placeholder || (french() ? "aucune sélection" : "none")}`);
     const drop = (option) => (event) => {
       event.preventDefault(); // do not open the list
@@ -127,6 +137,13 @@ function multiselect(props, ctx) {
     if (focused >= 0) list.querySelectorAll("input")[focused]?.focus();
   };
   summary.addEventListener("click", event => { if (props.disabled) event.preventDefault(); });
+  box.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !box.open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    box.open = false;
+    summary.focus();
+  });
   box.addEventListener("toggle", () => {
     if (box.open) {
       scope?.release();
@@ -154,8 +171,14 @@ function slider(props, ctx) {
   const id = `c${++serial}`;
   const send = throttled(ctx.send);
   const shown = h("output", { class: "slider-value" });
-  const input = h("input", { type: "range", id, oninput: () => { show(); send(Number(input.value)); } });
+  let followingLink = false;
+  const input = h("input", { type: "range", id, oninput: () => {
+    followingLink = false;
+    show();
+    send(Number(input.value));
+  } });
   const track = h("div", { class: "slider single" }, input);
+  const node = field(props, track, id, shown);
   function show() {
     const value = Number(input.value);
     shown.textContent = value.toLocaleString(numberLocale(), {maximumFractionDigits: 20});
@@ -163,13 +186,22 @@ function slider(props, ctx) {
     track.style.setProperty("--from", 0);
     track.style.setProperty("--to", max === min ? 0 : (value - min) / (max - min));
   }
-  function update(next) {
+  function cancelPending() {
+    send.cancel();
+    // History wins even with the pointer held. An older echo can still
+    // precede the navigation response, so wait for actual input to resume.
+    followingLink = true;
+  }
+  function update(next, discarded = false) {
+    if (discarded) cancelPending();
+    if (next.label !== props.label) node.querySelector("label").replaceChildren(...inline(next.label));
+    props = next;
     Object.assign(input, { min: next.min, max: next.max, step: next.step, disabled: next.disabled });
-    if (document.activeElement !== input || !input.matches(":active")) input.value = next.value;
+    if (followingLink || document.activeElement !== input || !input.matches(":active")) input.value = next.value;
     show();
   }
   update(props);
-  return { node: field(props, track, id, shown), update, formatNumbers: show };
+  return { node, update, cancelPending, formatNumbers: show };
 }
 
 function textual(tag, type) {
@@ -184,8 +216,8 @@ function textual(tag, type) {
         const n = input.valueAsNumber;
         let error = "";
         if (!Number.isFinite(n)) error = french() ? "Saisissez un nombre." : "Enter a number.";
-        else if (props.min != null && n < props.min) error = `Minimum : ${props.min}.`;
-        else if (props.max != null && n > props.max) error = `Maximum : ${props.max}.`;
+        else if (props.min != null && n < props.min) error = `Minimum${french() ? " " : ""}: ${props.min}.`;
+        else if (props.max != null && n > props.max) error = `Maximum${french() ? " " : ""}: ${props.max}.`;
         else if (props.integer && !Number.isSafeInteger(n)) error = french() ? "Saisissez un entier." : "Enter a whole number.";
         feedback.hidden = !error;
         feedback.textContent = error ? error + (french() ? " Résultats inchangés." : " Results unchanged.") : "";
@@ -200,8 +232,10 @@ function textual(tag, type) {
       return input.checkValidity();
     };
     let known = props.value ?? "";
+    let composing = false;
+    let destroyed = false;
     const commit = () => {
-      if (!isAcceptable() || String(input.value) === String(known)) return;
+      if (destroyed || !input.isConnected || !isAcceptable() || String(input.value) === String(known)) return;
       known = input.value;
       ctx.send(read());
     };
@@ -215,8 +249,11 @@ function textual(tag, type) {
       style: tag === "textarea" && props.height ? { height: `${props.height}px` } : null,
       "aria-describedby": feedback?.id,
       onchange: commit,
+      oncompositionstart: () => { composing = true; },
+      oncompositionend: () => { composing = false; },
       onblur: () => { if (isNumber) isAcceptable(); },
       oninput: event => {
+        if (destroyed) return;
         if (feedback && !feedback.hidden) isAcceptable();
         // A form only updates its local draft. Firefox can skip change when
         // the same name is typed again after a programmatic reset on Enter.
@@ -228,15 +265,17 @@ function textual(tag, type) {
       },
     });
     let sent = []; // stepped values the server has not confirmed yet
-    const update = (next) => {
+    const update = (next, discarded = false) => {
+      if (destroyed) return;
       props = next;
+      if (discarded) sent = []; // those steps will never be confirmed
       for (const control of [input, ...steps]) control.disabled = next.disabled;
       if (tag === "textarea") input.style.height = next.height ? `${next.height}px` : "";
       const echo = sent.indexOf(String(next.value));
       const late = echo >= 0 && echo < sent.length - 1; // the answer to an earlier click: newer ones are on their way
       sent = late ? sent.slice(echo + 1) : [];
       if (late) return;
-      const typing = document.activeElement === input && String(input.value) !== String(known);
+      const typing = input.isConnected && document.activeElement === input && (composing || String(input.value) !== String(known));
       known = next.value ?? "";
       if (!typing) {
         input.value = known;
@@ -244,6 +283,7 @@ function textual(tag, type) {
       }
     };
     const step = (direction) => () => {
+      if (destroyed || !input.isConnected) return;
       const before = input.value;
       input.value = stepped(Number(before || props.min || 0), direction, props);
       if (input.value === before || !isAcceptable()) return;
@@ -257,7 +297,16 @@ function textual(tag, type) {
     update(props);
     const node = field(props, isNumber ? h("div", { class: "stepper" }, input, ...steps) : input, id);
     if (feedback) node.append(feedback);
-    return { node, update };
+    return {
+      node,
+      update,
+      destroy() {
+        destroyed = true;
+        sent = [];
+        known = "";
+        input.value = "";
+      },
+    };
   };
 }
 
@@ -353,12 +402,15 @@ function upload(props, ctx) {
   const id = "c" + ++serial;
   const note = h("small", { role: "status" });
   let active;
+  let destroyed = false;
   const input = h("input", { id, type: "file", disabled: props.disabled, async onchange() {
     const file = input.files[0];
     if (!file) return;
     // The native input reflects a candidate, not the server's committed file.
     // Clear it before every exit (including local rejection and a stale receipt).
     input.value = "";
+    const targetSid = ctx.sid();
+    if (destroyed || !input.isConnected || !targetSid) return;
     const failure = message => {
       note.textContent = props.name
         ? message + (french() ? " Fichier actif : " : " Active file: ") + props.name
@@ -373,7 +425,7 @@ function upload(props, ctx) {
     const params = new URLSearchParams({ name: file.name, mime: file.type, control: ctx.id, token: props.token });
     input.disabled = true;
     try {
-      const response = await fetch("./upload/" + ctx.sid() + "?" + params, { method: "POST", body: file, signal: controller.signal });
+      const response = await fetch("./upload/" + targetSid + "?" + params, { method: "POST", body: file, signal: controller.signal });
       if (!response.ok) throw new Error("HTTP " + response.status);
       const receipt = await response.json();
       if (!controller.signal.aborted && ctx.send(receipt.id) === false) throw new Error("Retry");
@@ -383,7 +435,7 @@ function upload(props, ctx) {
   }});
   function update(next) { props = next; note.textContent = props.name || ""; input.disabled = props.disabled; }
   update(props);
-  return { node: field(props, input, id, note), update, destroy() { active?.abort(); } };
+  return { node: field(props, input, id, note), update, destroy() { destroyed = true; input.value = ""; active?.abort(); } };
 }
 
 export const widgets = {

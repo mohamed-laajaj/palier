@@ -1,2 +1,6 @@
 examples/reactive/*.csv text eol=lf
 scripts/*.sh text eol=lf
+server/Cargo.toml text eol=lf
+server/Cargo.lock text eol=lf
+server/web/fonts/OFL.txt text eol=lf
+python/palier/notices/* text eol=lf

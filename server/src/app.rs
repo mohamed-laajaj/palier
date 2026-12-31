@@ -1,6 +1,6 @@
 //! Ties browsers, sessions, global content-addressed caches, and the Python worker pool together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use ring::hmac;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, BufReader};
 use tokio::process::ChildStdin;
@@ -27,6 +28,60 @@ pub const DISK_UPLOAD_THRESHOLD: usize = 256 * 1024;
 const MAX_SESSION_UPLOAD_BYTES: usize = 200 << 20; // 200 MiB active quota per session
 const MAX_GLOBAL_UPLOAD_BYTES: usize = 512 << 20; // 512 MiB global upload cap across all sessions
 const MAX_RATE_LIMIT_KEYS: usize = 4096;
+const REPLAY_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context:v1";
+const LOCAL_ANON_CONTEXT_KEY: &[u8] = b"palier:replay-context-key:v1:none-local";
+const JWT_HS256_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context-key:v1:jwt-hs256";
+const HEADERS_SECRET_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context-key:v1:headers-proxy-secret";
+
+fn derive_context_key(domain: &[u8], secret: &[u8]) -> hmac::Key {
+    let kdf = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let derived = hmac::sign(&kdf, domain);
+    hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref())
+}
+
+fn random_context_key() -> hmac::Key {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("initialize replay context key");
+    hmac::Key::new(hmac::HMAC_SHA256, &bytes)
+}
+
+fn build_replay_context_key(config: &ServerConfig) -> hmac::Key {
+    // A short legacy secret can still authenticate. Never use it to create
+    // a persistent, browser-visible replay identifier.
+    match config.auth_mode {
+        AuthMode::None if config.local_only => {
+            hmac::Key::new(hmac::HMAC_SHA256, LOCAL_ANON_CONTEXT_KEY)
+        }
+        AuthMode::Jwt if config.jwks.is_none() => match config.jwt_secret.as_deref() {
+            Some(secret) if secret.len() >= 32 => {
+                derive_context_key(JWT_HS256_CONTEXT_DOMAIN, secret.as_bytes())
+            }
+            _ => random_context_key(),
+        },
+        AuthMode::Headers => match config.proxy_secret.as_deref() {
+            Some(secret) if secret.len() >= 32 => {
+                derive_context_key(HEADERS_SECRET_CONTEXT_DOMAIN, secret.as_bytes())
+            }
+            _ => random_context_key(),
+        },
+        _ => random_context_key(),
+    }
+}
+
+fn update_context_field(ctx: &mut hmac::Context, bytes: &[u8]) {
+    ctx.update(&(bytes.len() as u64).to_be_bytes());
+    ctx.update(bytes);
+}
+
+fn update_opt_context_field(ctx: &mut hmac::Context, value: Option<&str>) {
+    match value {
+        None => ctx.update(&[0]),
+        Some(text) => {
+            ctx.update(&[1]);
+            update_context_field(ctx, text.as_bytes());
+        }
+    }
+}
 
 #[cfg(any(
     target_os = "macos",
@@ -39,7 +94,10 @@ const MAX_RATE_LIMIT_KEYS: usize = 4096;
 const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 const O_NOFOLLOW: i32 = 0x10000;
-#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
 const O_NOFOLLOW: i32 = 0x20000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +123,9 @@ impl IpNet {
                 .parse()
                 .map_err(|_| format!("invalid prefix length in CIDR {trimmed:?}"))?;
             if prefix > max_bits {
-                return Err(format!("prefix length {prefix} out of range for {trimmed:?}"));
+                return Err(format!(
+                    "prefix length {prefix} out of range for {trimmed:?}"
+                ));
             }
             Ok(Self { addr, prefix })
         } else {
@@ -124,6 +184,7 @@ pub struct ServerConfig {
     pub jwks: Option<Value>,
     pub jwt_issuer: Option<String>,
     pub jwt_audience: Option<String>,
+    pub jwt_require_exp: bool,
     pub base_path: String,
     pub frame_ancestors: Option<String>,
     pub metrics_token: Option<String>,
@@ -139,7 +200,7 @@ impl ServerConfig {
             return peer.is_some_and(|ip| self.trusted_proxies.iter().any(|net| net.contains(ip)));
         }
         if self.local_only {
-            return peer.map_or(true, |ip| ip.is_loopback());
+            return peer.is_none_or(|ip| ip.is_loopback());
         }
         self.proxy_secret.is_some()
     }
@@ -161,6 +222,7 @@ impl Default for ServerConfig {
             jwks: None,
             jwt_issuer: None,
             jwt_audience: None,
+            jwt_require_exp: false,
             base_path: String::new(),
             frame_ancestors: None,
             metrics_token: None,
@@ -186,6 +248,7 @@ pub enum UploadResult {
 pub struct App {
     pub local_only: bool,
     pub config: ServerConfig,
+    replay_context_key: hmac::Key,
     sessions: Mutex<HashMap<String, Session>>,
     pub remote: crate::remote::Replies,
     /// Global content-addressed stores: sessions sharing identical tables/assets share 1 Arc in RAM.
@@ -196,6 +259,7 @@ pub struct App {
     /// A slot is routable only after its Python worker has initialized.
     worker_ready: watch::Sender<Vec<bool>>,
     worker_exits: AtomicU64,
+    app_errors: AtomicU64,
     worker_loads: Vec<AtomicUsize>,
     session_worker: Mutex<HashMap<String, usize>>,
     next_worker: AtomicUsize,
@@ -211,6 +275,7 @@ pub struct App {
     upload_dir: PathBuf,
     draining: AtomicBool,
     drain_tx: watch::Sender<bool>,
+    pending_drains: watch::Sender<HashSet<String>>,
 }
 
 type Joined = (String, bool, Arc<str>, broadcast::Receiver<Arc<str>>);
@@ -226,12 +291,16 @@ impl App {
     }
 
     fn pool(workers: Vec<Option<ChildStdin>>, mut config: ServerConfig) -> Self {
-        assert!(!workers.is_empty(), "at least one Python worker is required");
+        assert!(
+            !workers.is_empty(),
+            "at least one Python worker is required"
+        );
         if config.max_sessions == 0 {
             config.max_sessions = 1;
         }
         let worker_loads = (0..workers.len()).map(|_| AtomicUsize::new(0)).collect();
         let local_only = config.local_only;
+        let replay_context_key = build_replay_context_key(&config);
         let burst = if config.rate_limit_rps.is_finite() && config.rate_limit_rps > 0.0 {
             ((config.rate_limit_rps * 2.0).ceil() as u64).max(10)
         } else {
@@ -245,6 +314,7 @@ impl App {
         Self {
             local_only,
             config,
+            replay_context_key,
             sessions: Mutex::new(HashMap::new()),
             remote: crate::remote::Replies::new(),
             table_cas: Mutex::new(HashMap::new()),
@@ -252,6 +322,7 @@ impl App {
             workers: workers.into_iter().map(AsyncMutex::new).collect(),
             worker_ready,
             worker_exits: AtomicU64::new(0),
+            app_errors: AtomicU64::new(0),
             worker_loads,
             session_worker: Mutex::new(HashMap::new()),
             next_worker: AtomicUsize::new(0),
@@ -267,7 +338,70 @@ impl App {
             upload_dir,
             draining: AtomicBool::new(false),
             drain_tx,
+            pending_drains: watch::channel(HashSet::new()).0,
         }
+    }
+
+    /// Opaque HMAC tag binding browser-side replayable filter state to the
+    /// effective auth mode, scope, identity, and sorted unique role set.
+    /// Returns `None` when authenticated identity continuity cannot be proven.
+    pub fn replay_context(&self, user: Option<&UserInfo>) -> Option<String> {
+        let mut ctx = hmac::Context::with_key(&self.replay_context_key);
+        update_context_field(&mut ctx, REPLAY_CONTEXT_DOMAIN);
+        let mode_tag: &[u8] = match self.config.auth_mode {
+            AuthMode::None if self.config.local_only => b"none:local",
+            AuthMode::None => b"none:remote",
+            AuthMode::Headers
+                if self
+                    .config
+                    .proxy_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()) =>
+            {
+                b"headers:secret"
+            }
+            AuthMode::Headers => b"headers:ephemeral",
+            AuthMode::Jwt if self.config.jwks.is_some() => b"jwt:rs256",
+            AuthMode::Jwt
+                if self
+                    .config
+                    .jwt_secret
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty()) =>
+            {
+                b"jwt:hs256"
+            }
+            AuthMode::Jwt => b"jwt:ephemeral",
+        };
+        update_context_field(&mut ctx, mode_tag);
+        update_context_field(&mut ctx, self.config.base_path.as_bytes());
+        match self.config.auth_mode {
+            AuthMode::None => {
+                update_context_field(&mut ctx, b"anonymous");
+            }
+            AuthMode::Headers | AuthMode::Jwt => {
+                let effective = user.filter(|u| u.authenticated && !u.id.is_empty())?;
+                if self.config.auth_mode == AuthMode::Jwt {
+                    update_opt_context_field(&mut ctx, self.config.jwt_issuer.as_deref());
+                    update_opt_context_field(&mut ctx, self.config.jwt_audience.as_deref());
+                }
+                update_context_field(&mut ctx, effective.id.as_bytes());
+                let mut roles: Vec<&str> = effective.roles.iter().map(String::as_str).collect();
+                roles.sort_unstable();
+                roles.dedup();
+                ctx.update(&(roles.len() as u64).to_be_bytes());
+                for role in roles {
+                    update_context_field(&mut ctx, role.as_bytes());
+                }
+            }
+        }
+        let tag = ctx.sign();
+        let mut out = String::with_capacity(tag.as_ref().len() * 2);
+        for byte in tag.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Some(out)
     }
 
     pub fn try_acquire_connection(&self) -> Option<OwnedSemaphorePermit> {
@@ -306,7 +440,10 @@ impl App {
     /// action or callback: the crashed run may already have produced effects.
     pub fn worker_lost(&self, idx: usize) {
         let mut sessions = self.sessions();
-        let mut map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self
+            .session_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         self.worker_ready.send_modify(|ready| ready[idx] = false);
         self.worker_exits.fetch_add(1, Ordering::Relaxed);
         let mut pending = 0;
@@ -331,9 +468,15 @@ impl App {
     pub async fn restore_attached(&self, idx: usize) -> io::Result<()> {
         let pending: Vec<_> = {
             let sessions = self.sessions();
-            let map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
-            sessions.iter()
-                .filter(|(sid, s)| s.is_attached() && s.waiting_for_worker() && map.get(*sid) == Some(&idx))
+            let map = self
+                .session_worker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            sessions
+                .iter()
+                .filter(|(sid, s)| {
+                    s.is_attached() && s.waiting_for_worker() && map.get(*sid) == Some(&idx)
+                })
                 .map(|(sid, _)| sid.clone())
                 .collect()
         };
@@ -347,7 +490,9 @@ impl App {
         // Serialize the transition with Close and new events. An evicted or
         // detached tab must not cause another interpreter to run its script.
         let mut slot = self.workers[idx].lock().await;
-        let Some(input) = slot.as_mut() else { return Ok(()) };
+        let Some(input) = slot.as_mut() else {
+            return Ok(());
+        };
         let request = {
             let mut sessions = self.sessions();
             if self.is_draining() || !self.worker_ready.borrow()[idx] {
@@ -356,31 +501,55 @@ impl App {
             sessions.get_mut(sid).and_then(Session::start_restore)
         };
         if let Some((origin, state)) = request {
-            frames::write(input, &ToWorker::Restore {
-                sid,
-                // The checkpoint carries replayable URL filters. Never replay
-                // the original URL (e.g. transient OAuth callback parameters).
-                query: &HashMap::new(),
-                user: origin.user.as_ref(),
-                trace_id: origin.trace_id,
-                restore: &state,
-            }).await?;
+            frames::write(
+                input,
+                &ToWorker::Restore {
+                    sid,
+                    // The checkpoint carries replayable URL filters. Never replay
+                    // the original URL (e.g. transient OAuth callback parameters).
+                    query: &HashMap::new(),
+                    user: origin.user.as_ref(),
+                    trace_id: origin.trace_id,
+                    restore: &state,
+                },
+            )
+            .await?;
         }
         Ok(())
     }
 
-    /// Ask every worker to close all currently tracked sessions cleanly before shutdown.
+    fn session_routes(&self) -> Vec<(String, usize)> {
+        let sessions = self.sessions();
+        let map = self
+            .session_worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        sessions
+            .iter()
+            .filter(|(_, s)| !s.waiting_for_worker())
+            .map(|(sid, _)| (sid.clone(), map.get(sid).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// A view can be idle before an async command finishes. Fence each session's
+    /// FIFO instead of guessing from the last run frame. No actions are replayed.
+    pub async fn drain_commands(&self) {
+        let routes = self.session_routes();
+        let mut pending = self.pending_drains.subscribe();
+        self.pending_drains
+            .send_replace(routes.iter().map(|(sid, _)| sid.clone()).collect());
+        for (sid, idx) in routes {
+            // A missing acknowledgement (including a failed write) remains
+            // unknown until the global deadline, never a successful receipt.
+            let _ = self.tell(idx, &ToWorker::Drain { sid: &sid }).await;
+        }
+        let _ = pending.wait_for(HashSet::is_empty).await;
+    }
+
+    /// Closing a session cancels its jobs, so this must follow the drain.
     pub async fn close_all_sessions(&self) {
-        let active: Vec<(String, usize)> = {
-            let sessions = self.sessions();
-            let map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
-            sessions
-                .keys()
-                .map(|sid| (sid.clone(), map.get(sid).copied().unwrap_or(0)))
-                .collect()
-        };
-        for (sid, idx) in &active {
-            let _ = self.tell(*idx, &ToWorker::Close { sid }).await;
+        for (sid, idx) in self.session_routes() {
+            let _ = self.tell(idx, &ToWorker::Close { sid: &sid }).await;
         }
         for input in &self.workers {
             input.lock().await.take();
@@ -415,7 +584,9 @@ impl App {
     }
 
     fn sessions(&self) -> MutexGuard<'_, HashMap<String, Session>> {
-        self.sessions.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn worker_for(&self, sid: &str) -> usize {
@@ -431,7 +602,8 @@ impl App {
         let n = self.worker_loads.len();
         let start = self.next_worker.fetch_add(1, Ordering::Relaxed) % n;
         let ready = self.worker_ready.borrow();
-        (0..n).map(|offset| (start + offset) % n)
+        (0..n)
+            .map(|offset| (start + offset) % n)
             .filter(|&idx| ready[idx])
             .min_by_key(|&idx| self.worker_loads[idx].load(Ordering::Relaxed))
     }
@@ -455,7 +627,8 @@ impl App {
     }
 
     pub async fn remote_request(&self, sid: &str, request: Value) -> io::Result<()> {
-        self.tell(self.worker_for(sid), &ToWorker::Remote { sid, request }).await
+        self.tell(self.worker_for(sid), &ToWorker::Remote { sid, request })
+            .await
     }
 
     async fn tell(&self, idx: usize, message: &ToWorker<'_>) -> io::Result<()> {
@@ -464,8 +637,21 @@ impl App {
 
     async fn tell_blob(&self, idx: usize, message: &ToWorker<'_>, blob: &[u8]) -> io::Result<()> {
         let mut slot = self.workers[idx].lock().await;
+        // Check admission under the same lock as Drain. A socket already
+        // waiting for this pipe must not append an event behind the fence.
+        if self.is_draining()
+            && matches!(
+                message,
+                ToWorker::Open { .. } | ToWorker::Resume { .. } | ToWorker::Events { .. }
+            )
+        {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "draining"));
+        }
         let Some(input) = slot.as_mut() else {
-            return Err(io::Error::new(io::ErrorKind::NotConnected, "worker unavailable"));
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "worker unavailable",
+            ));
         };
         if blob.is_empty() {
             frames::write(input, message).await
@@ -475,8 +661,18 @@ impl App {
     }
 
     /// Look up or decode a table in the global content-addressed store.
-    pub fn intern_table(&self, name: &str, blob: Vec<u8>) -> Result<Arc<Table>, arrow_schema::ArrowError> {
-        if let Some(existing) = self.table_cas.lock().unwrap_or_else(|p| p.into_inner()).get(name).and_then(Weak::upgrade) {
+    pub fn intern_table(
+        &self,
+        name: &str,
+        blob: Vec<u8>,
+    ) -> Result<Arc<Table>, arrow_schema::ArrowError> {
+        if let Some(existing) = self
+            .table_cas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(name)
+            .and_then(Weak::upgrade)
+        {
             return Ok(existing);
         }
         // Decode outside the lock so other sessions are never blocked.
@@ -522,6 +718,7 @@ impl App {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "draining"));
         }
         let new_sid = new_id()?;
+        let replay_context = self.replay_context(user.as_ref());
         let incoming_owner = if self.config.auth_mode != AuthMode::None {
             user.as_ref()
                 .filter(|u| u.authenticated && !u.id.is_empty())
@@ -537,7 +734,10 @@ impl App {
                         && session.owner_user_id.is_some()
                         && incoming_owner != session.owner_user_id
                     {
-                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "session belongs to another user"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "session belongs to another user",
+                        ));
                     }
                     // A role/identity change needs a fresh Python session, never the
                     // previous viewer's snapshot, cached resources or checkpoint.
@@ -545,7 +745,11 @@ impl App {
                         None
                     } else {
                         if session.waiting_for_worker() {
-                            session.opened = OpenContext { user: user.clone(), trace_id: trace_id.clone() };
+                            session.opened = OpenContext {
+                                user: user.clone(),
+                                trace_id: trace_id.clone(),
+                                replay_context: replay_context.clone(),
+                            };
                         }
                         let sync = session.needs_sync(!query.is_empty());
                         let Some(pair) = session.try_attach(sync) else {
@@ -561,13 +765,19 @@ impl App {
                 }
             };
             if let Some(((snapshot, updates), waiting, sync)) = attached {
-                if waiting && let Err(error) = self.restore_session(self.worker_for(&wanted_sid), &wanted_sid).await {
+                if waiting
+                    && let Err(error) = self
+                        .restore_session(self.worker_for(&wanted_sid), &wanted_sid)
+                        .await
+                {
                     drop(updates);
                     self.leave(&wanted_sid);
                     return Err(error);
                 }
-                if !waiting && (sync || self.config.cancel_on_disconnect)
-                    && let Err(error) = self.resume(&wanted_sid, sync.then_some(&query)).await {
+                if !waiting
+                    && (sync || self.config.cancel_on_disconnect)
+                    && let Err(error) = self.resume(&wanted_sid, sync.then_some(&query)).await
+                {
                     drop(updates);
                     self.leave(&wanted_sid);
                     return Err(error);
@@ -578,7 +788,10 @@ impl App {
         let mut evicted: Vec<(String, usize)> = Vec::new();
         let (sid, worker_idx, snapshot, updates) = {
             let mut sessions = self.sessions();
-            let mut map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+            let mut map = self
+                .session_worker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             while sessions.len() >= self.config.max_sessions {
                 let oldest_detached: Option<(String, Instant)> = sessions
                     .iter()
@@ -598,11 +811,15 @@ impl App {
                 evicted.push((victim_sid, victim_worker));
             }
 
-            let worker_idx = self.pick_least_loaded_worker().ok_or_else(||
+            let worker_idx = self.pick_least_loaded_worker().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::WouldBlock, "no Python worker is ready")
-            )?;
+            })?;
             let mut session = Session::with_owner(incoming_owner);
-            session.opened = OpenContext { user: user.clone(), trace_id: trace_id.clone() };
+            session.opened = OpenContext {
+                user: user.clone(),
+                trace_id: trace_id.clone(),
+                replay_context,
+            };
             let (snapshot, updates) = session.attach();
             sessions.insert(new_sid.clone(), session);
             map.insert(new_sid.clone(), worker_idx);
@@ -612,7 +829,10 @@ impl App {
 
         for (evicted_sid, evicted_worker) in &evicted {
             self.remote.close_session(evicted_sid);
-            if let Err(error) = self.tell(*evicted_worker, &ToWorker::Close { sid: evicted_sid }).await {
+            if let Err(error) = self
+                .tell(*evicted_worker, &ToWorker::Close { sid: evicted_sid })
+                .await
+            {
                 eprintln!("palier: could not close evicted session: {error}");
             }
         }
@@ -620,15 +840,24 @@ impl App {
         if let Err(error) = self
             .tell(
                 worker_idx,
-                &ToWorker::Open { sid: &sid, query: &query, user: user.as_ref(), trace_id },
+                &ToWorker::Open {
+                    sid: &sid,
+                    query: &query,
+                    user: user.as_ref(),
+                    trace_id,
+                },
             )
             .await
         {
             let mut sessions = self.sessions();
             if let Some(removed) = sessions.remove(&sid) {
                 self.release_global_upload(removed.upload_bytes());
-                let idx = self.session_worker.lock().unwrap_or_else(|p| p.into_inner())
-                    .remove(&sid).unwrap_or(worker_idx);
+                let idx = self
+                    .session_worker
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&sid)
+                    .unwrap_or(worker_idx);
                 self.decrement_worker_load(idx);
             }
             return Err(error);
@@ -653,18 +882,29 @@ impl App {
     }
 
     /// The browser came back to `sid`: a run cancelled while it was away has to be finished.
-    async fn resume(&self, sid: &str, values: Option<&HashMap<String, Vec<String>>>) -> io::Result<()> {
+    async fn resume(
+        &self,
+        sid: &str,
+        values: Option<&HashMap<String, Vec<String>>>,
+    ) -> io::Result<()> {
         if self.with_session(sid, Session::recovering) != Some(false) {
             return Ok(());
         }
-        self.tell(self.worker_for(sid), &ToWorker::Resume { sid, values }).await
+        self.tell(self.worker_for(sid), &ToWorker::Resume { sid, values })
+            .await
     }
 
     /// Cancel an active run if `sid` currently has no attached browsers.
     pub async fn cancel_if_detached(&self, sid: &str) {
+        // Closing the server's own sockets must not arm a cancellation watchdog.
+        if self.is_draining() {
+            return;
+        }
         let detached = {
             let sessions = self.sessions();
-            sessions.get(sid).is_some_and(|s| !s.is_attached() && s.has_cancellable_work())
+            sessions
+                .get(sid)
+                .is_some_and(|s| !s.is_attached() && s.has_cancellable_work())
         };
         if detached {
             self.cancel(sid).await;
@@ -678,7 +918,9 @@ impl App {
             let mut sessions = self.sessions();
             if let Some(session) = sessions.get_mut(sid) {
                 session.detach();
-                self.config.cancel_on_disconnect && !session.is_attached() && session.has_cancellable_work()
+                self.config.cancel_on_disconnect
+                    && !session.is_attached()
+                    && session.has_cancellable_work()
             } else {
                 false
             }
@@ -702,7 +944,13 @@ impl App {
     }
 
     pub fn metrics(&self) -> Value {
-        let (active_sessions, detached_sessions, total_sessions, recovering_sessions, checkpoint_bytes) = {
+        let (
+            active_sessions,
+            detached_sessions,
+            total_sessions,
+            recovering_sessions,
+            checkpoint_bytes,
+        ) = {
             let sessions = self.sessions();
             let total = sessions.len();
             let active = sessions.values().filter(|s| s.is_attached()).count();
@@ -710,17 +958,21 @@ impl App {
             let bytes: usize = sessions.values().map(Session::checkpoint_bytes).sum();
             (active, total - active, total, recovering, bytes)
         };
-        let (table_cas_entries, table_cas_bytes) = {
+        let (table_cas_entries, table_cas_bytes, table_cas_logical_bytes) = {
             let cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
             let mut entries = 0usize;
-            let mut bytes = 0usize;
+            let mut allocs = HashMap::new();
+            let mut extra = 0usize;
+            let mut logical = 0usize;
             for weak in cas.values() {
                 if let Some(table) = weak.upgrade() {
                     entries += 1;
-                    bytes = bytes.saturating_add(table.approx_bytes());
+                    extra = extra.saturating_add(table.account_memory(&mut allocs));
+                    logical = logical.saturating_add(table.logical_bytes());
                 }
             }
-            (entries, bytes)
+            let bytes = allocs.values().copied().fold(extra, usize::saturating_add);
+            (entries, bytes, logical)
         };
         let asset_cas_entries = {
             let cas = self.asset_cas.lock().unwrap_or_else(|p| p.into_inner());
@@ -742,9 +994,11 @@ impl App {
             "workers": self.workers.len(),
             "ready_workers": self.ready_workers(),
             "worker_exits": self.worker_exits.load(Ordering::Relaxed),
+            "app_errors": self.app_errors.load(Ordering::Relaxed),
             "worker_loads": worker_loads,
             "table_cas_entries": table_cas_entries,
             "table_cas_bytes": table_cas_bytes,
+            "table_cas_logical_bytes": table_cas_logical_bytes,
             "asset_cas_entries": asset_cas_entries,
             "upload_bytes": self.global_upload_bytes.load(Ordering::Relaxed),
             "total_runs": self.total_runs.load(Ordering::Relaxed),
@@ -778,9 +1032,12 @@ impl App {
              # HELP palier_table_cas_entries Active content-addressed tables in RAM.\n\
              # TYPE palier_table_cas_entries gauge\n\
              palier_table_cas_entries {}\n\
-             # HELP palier_table_cas_bytes Approximate RAM used by cached Arrow tables.\n\
+             # HELP palier_table_cas_bytes Approximate bytes retained by cached Arrow tables (deduplicated buffer allocations, views, and inline pages; not process RSS).\n\
              # TYPE palier_table_cas_bytes gauge\n\
              palier_table_cas_bytes {}\n\
+             # HELP palier_table_cas_logical_bytes Logical Arrow data bytes of cached tables before buffer sharing or allocator overhead.\n\
+             # TYPE palier_table_cas_logical_bytes gauge\n\
+             palier_table_cas_logical_bytes {}\n\
              # HELP palier_upload_bytes Active upload bytes accounted across all sessions.\n\
              # TYPE palier_upload_bytes gauge\n\
              palier_upload_bytes {}\n\
@@ -790,6 +1047,9 @@ impl App {
              # HELP palier_worker_exits_total Unexpected Python worker exits.\n\
              # TYPE palier_worker_exits_total counter\n\
              palier_worker_exits_total {}\n\
+             # HELP palier_app_errors_total Application failures replaced by a neutral message.\n\
+             # TYPE palier_app_errors_total counter\n\
+             palier_app_errors_total {}\n\
              # HELP palier_cancel_requests_total Cancellation requests sent to Python.\n\
              # TYPE palier_cancel_requests_total counter\n\
              palier_cancel_requests_total {}\n\
@@ -820,9 +1080,11 @@ impl App {
             get_u64("total_sessions"),
             get_u64("table_cas_entries"),
             get_u64("table_cas_bytes"),
+            get_u64("table_cas_logical_bytes"),
             get_u64("upload_bytes"),
             get_u64("ready_workers"),
             get_u64("worker_exits"),
+            get_u64("app_errors"),
             get_u64("cancel_requests"),
             get_u64("total_runs"),
             get_u64("cancelled_runs"),
@@ -898,7 +1160,13 @@ impl App {
                 if let Err(error) = self
                     .tell_blob(
                         worker_idx,
-                        &ToWorker::Upload { sid, id: &id, name: &name, mime: &mime, path: None },
+                        &ToWorker::Upload {
+                            sid,
+                            id: &id,
+                            name: &name,
+                            mime: &mime,
+                            path: None,
+                        },
                         &data,
                     )
                     .await
@@ -928,7 +1196,10 @@ impl App {
                 let Some(session) = sessions.get(sid) else {
                     return Ok(UploadResult::NotFound);
                 };
-                if self.global_upload_bytes.load(Ordering::Relaxed).saturating_add(size)
+                if self
+                    .global_upload_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(size)
                     > MAX_GLOBAL_UPLOAD_BYTES
                     || session.upload_bytes().saturating_add(size) > MAX_SESSION_UPLOAD_BYTES
                 {
@@ -937,14 +1208,16 @@ impl App {
             }
             let dir = self.upload_dir.clone();
             let file_id = id.clone();
-            let path = tokio::task::spawn_blocking(move || spool_upload_atomic(&dir, &file_id, &data))
-                .await
-                .map_err(io::Error::other)??;
+            let path =
+                tokio::task::spawn_blocking(move || spool_upload_atomic(&dir, &file_id, &data))
+                    .await
+                    .map_err(io::Error::other)??;
             return self
                 .upload_streamed(sid, id, name, mime, UploadPayload::File { path, size })
                 .await;
         }
-        self.upload_streamed(sid, id, name, mime, UploadPayload::Memory(data)).await
+        self.upload_streamed(sid, id, name, mime, UploadPayload::Memory(data))
+            .await
     }
 
     fn refund_upload(&self, sid: &str, bytes: usize) {
@@ -957,7 +1230,11 @@ impl App {
     }
 
     pub async fn stop_chat(&self, sid: &str, conversation: &str, run: &str) {
-        let control = ToWorker::ChatStop { sid, conversation, run };
+        let control = ToWorker::ChatStop {
+            sid,
+            conversation,
+            run,
+        };
         if let Err(error) = self.tell(self.worker_for(sid), &control).await {
             eprintln!("palier: the Python worker is not answering: {error}");
         }
@@ -966,24 +1243,48 @@ impl App {
     pub async fn send_events(&self, sid: &str, values: Value, trace_id: Option<String>) {
         if self.with_session(sid, |session| {
             if session.recovering() {
-                session.toast("Reconnecting. This change was not submitted; try again when ready.".into(), None);
+                session.toast(
+                    "Reconnecting. This change was not submitted; try again when ready.".into(),
+                    None,
+                );
                 return false;
             }
             true
-        }) != Some(true) {
+        }) != Some(true)
+        {
             return;
         }
         let worker_idx = self.worker_for(sid);
         if let Err(error) = self
-            .tell(worker_idx, &ToWorker::Events { sid, values, trace_id })
+            .tell(
+                worker_idx,
+                &ToWorker::Events {
+                    sid,
+                    values,
+                    trace_id,
+                },
+            )
             .await
         {
-            eprintln!("palier: the Python worker is not answering: {error}");
+            if self.is_draining() && error.kind() == io::ErrorKind::WouldBlock {
+                let _ = self.with_session(sid, |s| {
+                    s.toast(
+                        "Server stopping. This change was not submitted.".into(),
+                        None,
+                    )
+                });
+            } else {
+                eprintln!("palier: the Python worker is not answering: {error}");
+            }
         }
     }
 
     /// Apply everything one worker says, until it stops.
-    pub async fn follow_worker<R: AsyncRead + Unpin>(&self, idx: usize, output: R) -> io::Result<()> {
+    pub async fn follow_worker<R: AsyncRead + Unpin>(
+        &self,
+        idx: usize,
+        output: R,
+    ) -> io::Result<()> {
         let mut output = BufReader::new(output);
         while let Some((message, blob)) = frames::read(&mut output).await? {
             match message {
@@ -992,8 +1293,10 @@ impl App {
                     // frame. The receiving workers clear locally, without echoing.
                     for peer in 0..self.workers.len() {
                         let ready = self.worker_ready.borrow()[peer];
-                        if peer != idx && ready
-                            && let Err(err) = self.tell(peer, &ToWorker::Invalidate { sid: "*" }).await
+                        if peer != idx
+                            && ready
+                            && let Err(err) =
+                                self.tell(peer, &ToWorker::Invalidate { sid: "*" }).await
                         {
                             eprintln!("palier: cache invalidation for worker {peer} failed: {err}");
                         }
@@ -1006,6 +1309,9 @@ impl App {
                 }
                 FromWorker::Remote { sid, id, params } => {
                     self.remote.complete(&sid, &id, params, blob);
+                }
+                FromWorker::AppError => {
+                    self.app_errors.fetch_add(1, Ordering::Relaxed);
                 }
                 FromWorker::Ready => return Err(io::Error::other("duplicate worker greeting")),
                 message => {
@@ -1041,13 +1347,24 @@ impl App {
             }
             return;
         }
-        if let FromWorker::TableSlice { sid, name, previous, base } = message {
-            let source = self.sessions().get(&sid).and_then(|s| s.slice_source(&previous, &base));
+        if let FromWorker::TableSlice {
+            sid,
+            name,
+            previous,
+            base,
+        } = message
+        {
+            let source = self
+                .sessions()
+                .get(&sid)
+                .and_then(|s| s.slice_source(&previous, &base));
             let Some(source) = source else { return };
             // Arrow take is intentionally outside the sessions lock. Going
             // back to the full batch is just an Arc clone, even for 500k rows.
             let table = if name == base {
-                if !blob.is_empty() { return; }
+                if !blob.is_empty() {
+                    return;
+                }
                 source
             } else {
                 match source.project(base, &blob) {
@@ -1063,8 +1380,21 @@ impl App {
             }
             return;
         }
-        if let FromWorker::Asset { sid, name, mime, filename } = message {
-            let asset = self.intern_asset(&name, Asset { mime, filename, data: blob });
+        if let FromWorker::Asset {
+            sid,
+            name,
+            mime,
+            filename,
+        } = message
+        {
+            let asset = self.intern_asset(
+                &name,
+                Asset {
+                    mime,
+                    filename,
+                    data: blob,
+                },
+            );
             if let Some(session) = self.sessions().get_mut(&sid) {
                 session.add_asset(name, asset);
             }
@@ -1072,17 +1402,33 @@ impl App {
         }
         let mut sessions = self.sessions();
         match message {
+            FromWorker::Drained { sid } => {
+                self.pending_drains
+                    .send_if_modified(|pending| pending.remove(&sid) && pending.is_empty());
+            }
             FromWorker::Chat { .. } => unreachable!("chat is handled outside the session map lock"),
-            FromWorker::Set { sid, id, parent, order, kind, widget, props } => {
+            FromWorker::Set {
+                sid,
+                id,
+                parent,
+                order,
+                kind,
+                widget,
+                props,
+            } => {
                 if let Some(session) = sessions.get_mut(&sid) {
                     session.set(id, parent, order, kind, widget, props);
                 }
             }
             FromWorker::Del { sid, id } => {
-                if let Some(session) = sessions.get_mut(&sid) { session.delete(&id) }
+                if let Some(session) = sessions.get_mut(&sid) {
+                    session.delete(&id)
+                }
             }
             FromWorker::Page { sid, rest } => {
-                if let Some(session) = sessions.get_mut(&sid) { session.set_page(rest) }
+                if let Some(session) = sessions.get_mut(&sid) {
+                    session.set_page(rest)
+                }
             }
             FromWorker::Checkpoint { sid, state } => {
                 if let Some(session) = sessions.get_mut(&sid) {
@@ -1108,23 +1454,34 @@ impl App {
                         self.restored_sessions.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if let Some(session) = sessions.get_mut(&sid) { session.set_run(rest) }
+                if let Some(session) = sessions.get_mut(&sid) {
+                    session.set_run(rest)
+                }
             }
             FromWorker::Query { sid, params } => {
-                if let Some(session) = sessions.get_mut(&sid) { session.set_query(params) }
+                if let Some(session) = sessions.get_mut(&sid) {
+                    session.set_query(params)
+                }
             }
             FromWorker::Toast { sid, body, icon } => {
-                if let Some(session) = sessions.get(&sid) { session.toast(body, icon) }
+                if let Some(session) = sessions.get(&sid) {
+                    session.toast(body, icon)
+                }
             }
-            FromWorker::UploadFreed { sid, bytes, file_id, file_ids } => {
+            FromWorker::UploadFreed {
+                sid,
+                bytes,
+                file_id,
+                file_ids,
+            } => {
                 let mut paths_to_remove = Vec::new();
                 if let Some(session) = sessions.get_mut(&sid) {
                     let freed = session.release_upload(bytes);
                     self.release_global_upload(freed);
-                    if let Some(fid) = file_id {
-                        if let Some(path) = session.remove_upload_file(&fid) {
-                            paths_to_remove.push(path);
-                        }
+                    if let Some(fid) = file_id
+                        && let Some(path) = session.remove_upload_file(&fid)
+                    {
+                        paths_to_remove.push(path);
                     }
                     for fid in file_ids {
                         if let Some(path) = session.remove_upload_file(&fid) {
@@ -1137,8 +1494,15 @@ impl App {
                     let _ = std::fs::remove_file(path);
                 }
             }
-            FromWorker::Table { .. } | FromWorker::TableSlice { .. } | FromWorker::Asset { .. } => unreachable!(),
-            FromWorker::Remote { .. } | FromWorker::Ready | FromWorker::Invalidate => unreachable!("worker control frame"),
+            FromWorker::Table { .. } | FromWorker::TableSlice { .. } | FromWorker::Asset { .. } => {
+                unreachable!()
+            }
+            FromWorker::Remote { .. }
+            | FromWorker::AppError
+            | FromWorker::Ready
+            | FromWorker::Invalidate => {
+                unreachable!("worker control frame")
+            }
         }
     }
 
@@ -1148,7 +1512,10 @@ impl App {
         let run_timeout = self.config.run_timeout;
         let (gone, timed_out): (Vec<(String, usize)>, Vec<String>) = {
             let mut sessions = self.sessions();
-            let mut map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+            let mut map = self
+                .session_worker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let ids: Vec<String> = sessions
                 .iter()
                 .filter(|(_, session)| session.is_abandoned(ttl))
@@ -1167,7 +1534,10 @@ impl App {
             let mut timed_out = Vec::new();
             if let Some(limit) = run_timeout {
                 for (sid, session) in sessions.iter_mut() {
-                    if session.run_started_at().is_some_and(|started| started.elapsed() > limit) {
+                    if session
+                        .run_started_at()
+                        .is_some_and(|started| started.elapsed() > limit)
+                    {
                         session.clear_run_started_at();
                         timed_out.push(sid.clone());
                     }
@@ -1183,8 +1553,14 @@ impl App {
         for sid in &timed_out {
             self.cancel(sid).await;
         }
-        self.table_cas.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, w| w.strong_count() > 0);
-        self.asset_cas.lock().unwrap_or_else(|p| p.into_inner()).retain(|_, w| w.strong_count() > 0);
+        self.table_cas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, w| w.strong_count() > 0);
+        self.asset_cas
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, w| w.strong_count() > 0);
     }
 }
 
@@ -1197,7 +1573,9 @@ impl Drop for App {
 /// Create a private, non-predictable `0700` upload directory using a 128-bit cryptographic nonce.
 /// Never uses `create_dir_all` and atomically rejects pre-existing directories or symlinks.
 fn create_secure_upload_dir() -> io::Result<PathBuf> {
-    let base = std::env::temp_dir();
+    let base = std::env::var_os("_PALIER_UPLOAD_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let pid = std::process::id();
     for _ in 0..8 {
         let nonce = new_id()?;
@@ -1335,9 +1713,11 @@ mod tests {
     #[test]
     fn global_cas_shares_one_table_arc_across_sessions() {
         let mut table_cas: HashMap<String, Weak<Table>> = HashMap::new();
-        let batch = RecordBatch::try_from_iter([
-            ("v", Arc::new(Float64Array::from(vec![3.0, 1.0, 2.0])) as ArrayRef),
-        ]).unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Float64Array::from(vec![3.0, 1.0, 2.0])) as ArrayRef,
+        )])
+        .unwrap();
         let mut bytes = Vec::new();
         let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
         writer.write(&batch).unwrap();
@@ -1376,6 +1756,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_refuses_late_events_and_needs_each_session_fence() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (first, _, _, _rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let (second, _, _, _ry) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let mut pending = app.pending_drains.subscribe();
+        app.begin_drain();
+        let reply = async {
+            pending.wait_for(|s| s.len() == 2).await.unwrap();
+            let event = ToWorker::Events {
+                sid: &first,
+                values: json!({}),
+                trace_id: None,
+            };
+            assert_eq!(
+                app.tell(0, &event).await.unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            for _ in 0..2 {
+                app.apply(FromWorker::Drained { sid: first.clone() }, vec![]);
+            }
+            assert!(pending.borrow().contains(&second));
+            app.apply(FromWorker::Drained { sid: second }, vec![]);
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(app.drain_commands(), reply);
+        })
+        .await
+        .unwrap();
+        assert!(app.pending_drains.borrow().is_empty());
+    }
+
+    #[tokio::test]
     async fn only_confirmed_cancellations_increment_the_counter() {
         let (_children, stdins) = spawn_sink_workers(1);
         let app = App::with_config(stdins, ServerConfig::default());
@@ -1384,17 +1797,55 @@ mod tests {
         app.leave(&sid);
         app.cancel_if_detached(&sid).await;
         assert_eq!(app.metrics()["cancel_requests"], 0);
-        app.apply(FromWorker::Run {
-            sid: sid.clone(), rest: json!({"busy":true}).as_object().unwrap().clone()
-        }, vec![]);
+        app.apply(
+            FromWorker::Run {
+                sid: sid.clone(),
+                rest: json!({"busy":true}).as_object().unwrap().clone(),
+            },
+            vec![],
+        );
         app.cancel_if_detached(&sid).await;
         assert_eq!(app.metrics()["cancel_requests"], 1);
         assert_eq!(app.metrics()["cancelled_runs"], 0);
-        app.apply(FromWorker::Run {
-            sid, rest: json!({"busy":false,"cancelled":true}).as_object().unwrap().clone()
-        }, vec![]);
+        app.apply(
+            FromWorker::Run {
+                sid,
+                rest: json!({"busy":false,"cancelled":true})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            vec![],
+        );
         assert_eq!(app.metrics()["cancelled_runs"], 1);
-        assert!(app.metrics_prometheus().contains("palier_cancelled_runs_total 1"));
+        assert!(
+            app.metrics_prometheus()
+                .contains("palier_cancelled_runs_total 1")
+        );
+    }
+
+    #[tokio::test]
+    async fn each_app_error_moves_the_counter_by_one_in_both_formats() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        assert_eq!(app.metrics()["app_errors"], 0);
+        assert!(
+            app.metrics_prometheus()
+                .contains("palier_app_errors_total 0\n")
+        );
+        let mut output = Vec::new();
+        for reference in ["E-0A1B2C3D", "E-0A1B2C3D", "E-FFFFFFFF"] {
+            let json = json!({"op":"app_error","sid":"s","reference":reference,"line":"ValueError at app.py:7"}).to_string();
+            output.extend((json.len() as u32).to_be_bytes());
+            output.extend(0u32.to_be_bytes());
+            output.extend(json.as_bytes());
+        }
+        app.follow_worker(0, output.as_slice()).await.unwrap();
+        assert_eq!(app.metrics()["app_errors"], 3);
+        assert!(
+            app.metrics_prometheus()
+                .contains("palier_app_errors_total 3\n")
+        );
     }
 
     #[tokio::test]
@@ -1402,7 +1853,10 @@ mod tests {
         let (_children, stdins) = spawn_sink_workers(2);
         let app = App::with_config(
             stdins,
-            ServerConfig { max_sessions: 2, ..Default::default() },
+            ServerConfig {
+                max_sessions: 2,
+                ..Default::default()
+            },
         );
 
         let (sid1, resumed1, _, rx1) = app.join(None, HashMap::new(), None, None).await.unwrap();
@@ -1410,7 +1864,10 @@ mod tests {
         let (sid2, _, _, _rx2) = app.join(None, HashMap::new(), None, None).await.unwrap();
 
         // Both attached -> third session fails with WouldBlock (HTTP 503).
-        let err = app.join(None, HashMap::new(), None, None).await.unwrap_err();
+        let err = app
+            .join(None, HashMap::new(), None, None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
         // Detach sid1 -> third session evicts sid1 and succeeds.
@@ -1426,7 +1883,15 @@ mod tests {
         assert_eq!(m["detached_sessions"], 0);
         assert_eq!(m["max_sessions"], 2);
         assert_eq!(m["workers"], 2);
-        assert_eq!(m["worker_loads"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum::<u64>(), 2);
+        assert_eq!(
+            m["worker_loads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap())
+                .sum::<u64>(),
+            2
+        );
     }
 
     #[tokio::test]
@@ -1434,11 +1899,17 @@ mod tests {
         let (_children, stdins) = spawn_sink_workers(1);
         let app = App::with_config(
             stdins,
-            ServerConfig { session_ttl: Duration::ZERO, ..Default::default() },
+            ServerConfig {
+                session_ttl: Duration::ZERO,
+                ..Default::default()
+            },
         );
         let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
         let big = vec![b'A'; DISK_UPLOAD_THRESHOLD + 64];
-        let res = app.upload(&sid, "big.csv".into(), "text/csv".into(), big).await.unwrap();
+        let res = app
+            .upload(&sid, "big.csv".into(), "text/csv".into(), big)
+            .await
+            .unwrap();
         let id = match res {
             UploadResult::Ok(id) => id,
             _ => panic!("expected upload ok"),
@@ -1469,7 +1940,11 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+                let mode = std::fs::symlink_metadata(&dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
                 assert_eq!(mode, 0o700);
             }
             dir
@@ -1505,7 +1980,11 @@ mod tests {
         let (sid, _, _, _rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
         let size = DISK_UPLOAD_THRESHOLD + 128;
         let big = vec![b'Z'; size];
-        let id = match app.upload(&sid, "data.csv".into(), "text/csv".into(), big).await.unwrap() {
+        let id = match app
+            .upload(&sid, "data.csv".into(), "text/csv".into(), big)
+            .await
+            .unwrap()
+        {
             UploadResult::Ok(id) => id,
             _ => panic!("expected upload ok"),
         };
@@ -1522,7 +2001,10 @@ mod tests {
             },
             Vec::new(),
         );
-        assert!(!spooled_path.exists(), "file must be deleted immediately on UploadFreed");
+        assert!(
+            !spooled_path.exists(),
+            "file must be deleted immediately on UploadFreed"
+        );
         assert_eq!(app.metrics()["upload_bytes"], 0);
     }
 
@@ -1531,7 +2013,10 @@ mod tests {
         let (_children, stdins) = spawn_sink_workers(1);
         let app = App::with_config(
             stdins,
-            ServerConfig { auth_mode: AuthMode::Headers, ..Default::default() },
+            ServerConfig {
+                auth_mode: AuthMode::Headers,
+                ..Default::default()
+            },
         );
         let alice = UserInfo {
             authenticated: true,
@@ -1547,27 +2032,317 @@ mod tests {
             name: "Bob".into(),
             roles: vec![],
         };
-        let (sid, _, _, _rx) = app.join(None, HashMap::new(), Some(alice.clone()), None).await.unwrap();
+        let (sid, _, _, _rx) = app
+            .join(None, HashMap::new(), Some(alice.clone()), None)
+            .await
+            .unwrap();
         assert_eq!(
-            app.with_session(&sid, |s| s.owner_user_id.clone()).flatten().as_deref(),
+            app.with_session(&sid, |s| s.owner_user_id.clone())
+                .flatten()
+                .as_deref(),
             Some("alice")
         );
 
         // Bob cannot resume Alice's session
-        let err = app.join(Some(sid.clone()), HashMap::new(), Some(bob), None).await.unwrap_err();
+        let err = app
+            .join(Some(sid.clone()), HashMap::new(), Some(bob), None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         // Same user ID, different role: the previous screen is not applicable.
-        let changed = UserInfo { roles: vec!["reader".into()], ..alice.clone() };
-        let (fresh_sid, resumed, _, _rx3) =
-            app.join(Some(sid.clone()), HashMap::new(), Some(changed), None).await.unwrap();
+        let changed = UserInfo {
+            roles: vec!["reader".into()],
+            ..alice.clone()
+        };
+        let (fresh_sid, resumed, _, _rx3) = app
+            .join(Some(sid.clone()), HashMap::new(), Some(changed), None)
+            .await
+            .unwrap();
         assert_ne!(fresh_sid, sid);
         assert!(!resumed);
 
         // Alice can resume her own session
-        let (resumed_sid, resumed, _, _rx2) =
-            app.join(Some(sid.clone()), HashMap::new(), Some(alice), None).await.unwrap();
+        let (resumed_sid, resumed, _, _rx2) = app
+            .join(Some(sid.clone()), HashMap::new(), Some(alice), None)
+            .await
+            .unwrap();
         assert_eq!(resumed_sid, sid);
         assert!(resumed);
+    }
+
+    #[test]
+    fn replay_context_frames_mode_scope_identity_and_sorted_roles() {
+        let jwt_app = App::starting(
+            1,
+            ServerConfig {
+                auth_mode: AuthMode::Jwt,
+                jwt_secret: Some("synthetic-key-1".repeat(3)),
+                jwt_issuer: Some("issuer-a".into()),
+                jwt_audience: Some("aud-a".into()),
+                base_path: "/app".into(),
+                ..Default::default()
+            },
+        );
+        let alice_a = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["viewer".into(), "manager".into(), "viewer".into()],
+        };
+        let alice_b = UserInfo {
+            roles: vec!["manager".into(), "viewer".into()],
+            ..alice_a.clone()
+        };
+        let alice_viewer = UserInfo {
+            roles: vec!["viewer".into()],
+            ..alice_a.clone()
+        };
+        let c1 = jwt_app.replay_context(Some(&alice_a)).unwrap();
+        let c2 = jwt_app.replay_context(Some(&alice_b)).unwrap();
+        let c3 = jwt_app.replay_context(Some(&alice_viewer)).unwrap();
+        assert_eq!(c1.len(), 64);
+        assert!(
+            c1.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert!(!c1.contains("alice") && !c1.contains("manager") && !c1.contains("viewer"));
+        assert_eq!(c1, c2);
+        assert_ne!(c1, c3);
+
+        // Unambiguous length-prefixed framing prevents boundary collisions.
+        let comma = UserInfo {
+            roles: vec!["a,b".into()],
+            ..alice_a.clone()
+        };
+        let split = UserInfo {
+            roles: vec!["a".into(), "b".into()],
+            ..alice_a.clone()
+        };
+        assert_ne!(
+            jwt_app.replay_context(Some(&comma)),
+            jwt_app.replay_context(Some(&split))
+        );
+
+        let left = UserInfo {
+            id: "a".into(),
+            roles: vec!["bc".into()],
+            ..alice_a.clone()
+        };
+        let right = UserInfo {
+            id: "ab".into(),
+            roles: vec!["c".into()],
+            ..alice_a.clone()
+        };
+        assert_ne!(
+            jwt_app.replay_context(Some(&left)),
+            jwt_app.replay_context(Some(&right))
+        );
+
+        // Fail closed when identity is absent or unauthenticated in auth modes.
+        let anon = UserInfo::default();
+        let empty_id = UserInfo {
+            authenticated: true,
+            id: String::new(),
+            ..UserInfo::default()
+        };
+        assert!(jwt_app.replay_context(None).is_none());
+        assert!(jwt_app.replay_context(Some(&anon)).is_none());
+        assert!(jwt_app.replay_context(Some(&empty_id)).is_none());
+
+        // Distinct effective mode / issuer / base_path produce distinct tags.
+        let issuer_empty = App::starting(
+            1,
+            ServerConfig {
+                auth_mode: AuthMode::Jwt,
+                jwt_secret: Some("synthetic-key-1".repeat(3)),
+                jwt_issuer: Some(String::new()),
+                jwt_audience: Some("aud-a".into()),
+                base_path: "/app".into(),
+                ..Default::default()
+            },
+        );
+        let issuer_none = App::starting(
+            1,
+            ServerConfig {
+                auth_mode: AuthMode::Jwt,
+                jwt_secret: Some("synthetic-key-1".repeat(3)),
+                jwt_issuer: None,
+                jwt_audience: Some("aud-a".into()),
+                base_path: "/app".into(),
+                ..Default::default()
+            },
+        );
+        assert_ne!(
+            issuer_empty.replay_context(Some(&alice_a)),
+            issuer_none.replay_context(Some(&alice_a))
+        );
+    }
+
+    #[test]
+    fn replay_context_restart_continuity_and_ephemeral_fallback() {
+        let alice = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["analyst".into()],
+        };
+        let make_app = |cfg| App::starting(1, cfg);
+        // HS256 with same configured secret stays stable across restarts; rotation invalidates.
+        let hs_a = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("s1".repeat(16)),
+            ..Default::default()
+        });
+        let hs_b = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("s1".repeat(16)),
+            ..Default::default()
+        });
+        let hs_rot = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("s2".repeat(16)),
+            ..Default::default()
+        });
+        assert_eq!(
+            hs_a.replay_context(Some(&alice)),
+            hs_b.replay_context(Some(&alice))
+        );
+        assert_ne!(
+            hs_a.replay_context(Some(&alice)),
+            hs_rot.replay_context(Some(&alice))
+        );
+
+        // Headers with proxy_secret stays stable across restarts; without secret it rotates.
+        let hd_s1 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            proxy_secret: Some("p1".repeat(16)),
+            ..Default::default()
+        });
+        let hd_s2 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            proxy_secret: Some("p1".repeat(16)),
+            ..Default::default()
+        });
+        let hd_e1 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            ..Default::default()
+        });
+        let hd_e2 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            ..Default::default()
+        });
+        assert_eq!(
+            hd_s1.replay_context(Some(&alice)),
+            hd_s2.replay_context(Some(&alice))
+        );
+        assert_ne!(
+            hd_s1.replay_context(Some(&alice)),
+            hs_a.replay_context(Some(&alice))
+        );
+        assert_ne!(
+            hd_e1.replay_context(Some(&alice)),
+            hd_e2.replay_context(Some(&alice))
+        );
+
+        for mode in [AuthMode::Headers, AuthMode::Jwt] {
+            let start = || {
+                make_app(ServerConfig {
+                    auth_mode: mode,
+                    jwt_secret: Some("j".repeat(31)),
+                    proxy_secret: Some("p".repeat(31)),
+                    ..Default::default()
+                })
+            };
+            let app = start();
+            let marker = app.replay_context(Some(&alice));
+            assert_eq!(marker, app.replay_context(Some(&alice)));
+            assert_ne!(marker, start().replay_context(Some(&alice)));
+        }
+
+        // RS256 never derives from public JWKS: each process gets a fresh ephemeral key.
+        let jwks = Some(json!({"keys": [{"kty": "RSA", "kid": "k1"}]}));
+        let rs_1 = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwks: jwks.clone(),
+            ..Default::default()
+        });
+        let rs_2 = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwks,
+            ..Default::default()
+        });
+        assert_ne!(
+            rs_1.replay_context(Some(&alice)),
+            rs_2.replay_context(Some(&alice))
+        );
+
+        // Local anonymous remains stable across restarts; non-loopback anonymous rotates.
+        let an_l1 = make_app(ServerConfig {
+            local_only: true,
+            ..Default::default()
+        });
+        let an_l2 = make_app(ServerConfig {
+            local_only: true,
+            ..Default::default()
+        });
+        let an_r1 = make_app(ServerConfig {
+            local_only: false,
+            ..Default::default()
+        });
+        let an_r2 = make_app(ServerConfig {
+            local_only: false,
+            ..Default::default()
+        });
+        assert_eq!(an_l1.replay_context(None), an_l2.replay_context(None));
+        assert_ne!(
+            an_l1.replay_context(None),
+            hs_a.replay_context(Some(&alice))
+        );
+        assert_ne!(an_r1.replay_context(None), an_r2.replay_context(None));
+    }
+
+    #[tokio::test]
+    async fn join_records_replay_context_and_changes_on_role_switch() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(
+            stdins,
+            ServerConfig {
+                auth_mode: AuthMode::Headers,
+                proxy_secret: Some("synthetic-proxy".into()),
+                ..Default::default()
+            },
+        );
+        let manager = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["manager".into()],
+        };
+        let viewer = UserInfo {
+            roles: vec!["viewer".into()],
+            ..manager.clone()
+        };
+        let (sid1, _, _, _rx1) = app
+            .join(None, HashMap::new(), Some(manager), None)
+            .await
+            .unwrap();
+        let (sid2, resumed, _, _rx2) = app
+            .join(Some(sid1.clone()), HashMap::new(), Some(viewer), None)
+            .await
+            .unwrap();
+        assert!(!resumed);
+        assert_ne!(sid1, sid2);
+        let c1 = app
+            .with_session(&sid1, |s| s.opened.replay_context.clone())
+            .flatten();
+        let c2 = app
+            .with_session(&sid2, |s| s.opened.replay_context.clone())
+            .flatten();
+        assert!(c1.is_some() && c2.is_some());
+        assert_ne!(c1, c2);
     }
 }

@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
-use crate::frames::{UserInfo, extract_ref};
+use crate::frames::{UserInfo, extract_asset_ref, extract_ref};
 use crate::tables::Table;
 
 const BACKLOG: usize = 1024;
@@ -23,6 +23,7 @@ const MAX_WS_PER_SESSION: usize = 16;
 pub struct OpenContext {
     pub user: Option<UserInfo>,
     pub trace_id: Option<String>,
+    pub replay_context: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -43,8 +44,16 @@ pub struct Asset {
 struct StoredElement {
     /// Pre-serialized element JSON object (for instant snapshot assembly).
     json: Arc<str>,
-    /// Optional table/asset content hash referenced by this element.
+    /// Optional table/remote content hash referenced by this element.
     blob_ref: Option<String>,
+    /// Optional asset hash owned by this element (kept across spinner/error states).
+    asset_ref: Option<String>,
+}
+
+#[derive(Default)]
+struct Retiring {
+    tables: HashSet<String>,
+    assets: HashSet<String>,
 }
 
 /// Native workers publish a coherent view at the end of a pass. While a
@@ -65,7 +74,7 @@ pub struct Session {
     pub chat: Arc<crate::chat::ChatBus>,
     pending: Option<PendingView>,
     // Release only after the entire native diff: names may move between elements.
-    retiring: Option<HashSet<String>>,
+    retiring: Option<Retiring>,
     pub owner_user_id: Option<String>,
     pub opened: OpenContext,
     checkpoint: Option<Box<RawValue>>,
@@ -122,8 +131,12 @@ impl Session {
     }
 
     pub fn remote_result(&self, name: &str) -> bool {
-        !self.recovering() && name.starts_with("result-")
-            && self.elements.values().any(|e| e.blob_ref.as_deref() == Some(name))
+        !self.recovering()
+            && name.starts_with("result-")
+            && self
+                .elements
+                .values()
+                .any(|e| e.blob_ref.as_deref() == Some(name))
     }
 
     pub fn upload_limit(&self, id: &str, token: &str) -> Option<usize> {
@@ -176,8 +189,8 @@ impl Session {
     /// A rejected checkpoint invalidates the previous one rather than silently
     /// restoring state from before the last successful user action.
     pub fn checkpoint(&mut self, state: Option<Box<RawValue>>) {
-        self.checkpoint = state
-            .filter(|s| s.get().len() <= MAX_CHECKPOINT_BYTES && s.get().starts_with('{'));
+        self.checkpoint =
+            state.filter(|s| s.get().len() <= MAX_CHECKPOINT_BYTES && s.get().starts_with('{'));
     }
 
     pub fn checkpoint_bytes(&self) -> usize {
@@ -281,8 +294,14 @@ impl Session {
 
     /// Bounded attach: prevents a single session ID from exhausting file descriptors / memory.
     pub fn needs_sync(&self, has_params: bool) -> bool {
-        !self.recovering() && (has_params || self.query.get() != "null" ||
-            self.elements.values().any(|e| e.blob_ref.as_deref().is_some_and(|r| r.starts_with("result-"))))
+        !self.recovering()
+            && (has_params
+                || self.query.get() != "null"
+                || self.elements.values().any(|e| {
+                    e.blob_ref
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with("result-"))
+                }))
     }
 
     pub fn try_attach(&mut self, sync: bool) -> Option<(Arc<str>, broadcast::Receiver<Arc<str>>)> {
@@ -346,10 +365,15 @@ impl Session {
     ) {
         self.last_touched = Instant::now();
         if let Some(pending) = self.pending.as_mut() {
-            pending.edits.push(ViewEdit::Set(id, order, parent, kind, widget, props));
+            pending
+                .edits
+                .push(ViewEdit::Set(id, order, parent, kind, widget, props));
             return;
         }
         let blob_ref = extract_ref(&kind, &props);
+        // A reused key can now point at an unrelated spinner or error.
+        // Only the producing element knows whether it still owns an asset.
+        let asset_ref = extract_asset_ref(&kind, &props);
         let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
         let parent_json = serde_json::to_string(&parent).unwrap_or_else(|_| "\"main\"".into());
         let kind_json = serde_json::to_string(&kind).unwrap_or_else(|_| "\"text\"".into());
@@ -359,10 +383,16 @@ impl Session {
         // Inline small table's initial page directly into WS `set` so the browser renders
         // synchronously with zero extra HTTP `/table` round-trips.
         let inline_props: Option<String> = if kind == "dataframe" {
-            blob_ref.as_deref().and_then(|r| self.tables.get(r)).and_then(|t| t.inline_page()).and_then(|page_json| {
-                let trimmed = props_raw.trim_end();
-                trimmed.strip_suffix('}').map(|head| format!(r#"{head},"initial_page":{page_json}}}"#))
-            })
+            blob_ref
+                .as_deref()
+                .and_then(|r| self.tables.get(r))
+                .and_then(|t| t.inline_page())
+                .and_then(|page_json| {
+                    let trimmed = props_raw.trim_end();
+                    trimmed
+                        .strip_suffix('}')
+                        .map(|head| format!(r#"{head},"initial_page":{page_json}}}"#))
+                })
         } else {
             None
         };
@@ -375,7 +405,14 @@ impl Session {
         let elem_json: Arc<str> = format!("{{{fields}}}").into();
         let wire_json: Arc<str> = format!(r#"{{"op":"set",{fields}}}"#).into();
 
-        let previous = self.elements.insert(id, StoredElement { json: elem_json, blob_ref });
+        let previous = self.elements.insert(
+            id,
+            StoredElement {
+                json: elem_json,
+                blob_ref,
+                asset_ref,
+            },
+        );
         self.release_replaced(previous);
         self.publish_view(wire_json);
     }
@@ -408,14 +445,19 @@ impl Session {
         let mut seen = HashSet::new();
         let mut last_page = false;
         let mut last_query = false;
-        let mut retiring = HashSet::new();
+        let mut retiring = Retiring::default();
         let mut edits = Vec::new();
         for edit in batch.edits.into_iter().rev() {
             let keep = match &edit {
                 ViewEdit::Set(id, _, _, kind, _, props) => {
                     let keep = seen.insert(id.clone());
-                    if !keep && let Some(name) = extract_ref(kind, props) {
-                        retiring.insert(name);
+                    if !keep {
+                        if let Some(name) = extract_ref(kind, props) {
+                            retiring.tables.insert(name);
+                        }
+                        if let Some(name) = extract_asset_ref(kind, props) {
+                            retiring.assets.insert(name);
+                        }
                     }
                     keep
                 }
@@ -423,26 +465,37 @@ impl Session {
                 ViewEdit::Page(_) => !std::mem::replace(&mut last_page, true),
                 ViewEdit::Query(_) => !std::mem::replace(&mut last_query, true),
             };
-            if keep { edits.push(edit); }
+            if keep {
+                edits.push(edit);
+            }
         }
         self.retiring = Some(retiring);
         for edit in edits.into_iter().rev() {
             match edit {
-                ViewEdit::Set(id, order, parent, kind, widget, props) =>
-                    self.set(id, parent, order, kind, widget, props),
+                ViewEdit::Set(id, order, parent, kind, widget, props) => {
+                    self.set(id, parent, order, kind, widget, props)
+                }
                 ViewEdit::Del(id) => self.delete(&id),
                 ViewEdit::Page(page) => self.set_page(page),
                 ViewEdit::Query(params) => self.set_query(params),
             }
         }
-        if let Some(mut names) = self.retiring.take() {
-            if names.is_empty() { return; }
-            for name in self.elements.values().filter_map(|e| e.blob_ref.as_ref()) {
-                names.remove(name);
+        if let Some(mut retiring) = self.retiring.take() {
+            if !retiring.tables.is_empty() {
+                for name in self.elements.values().filter_map(|e| e.blob_ref.as_ref()) {
+                    retiring.tables.remove(name);
+                }
+                for name in retiring.tables {
+                    self.tables.remove(&name);
+                }
             }
-            for name in names {
-                self.tables.remove(&name);
-                self.assets.remove(&name);
+            if !retiring.assets.is_empty() {
+                for name in self.elements.values().filter_map(|e| e.asset_ref.as_ref()) {
+                    retiring.assets.remove(name);
+                }
+                for name in retiring.assets {
+                    self.assets.remove(&name);
+                }
             }
         }
     }
@@ -468,10 +521,13 @@ impl Session {
             Some(false) => {
                 // A cancelled pass is resumed by the same interpreter. Its
                 // unpublished deltas remain pending until resume or reset_screen.
-                if run.get("native").is_some() && run.get("cancelled") != Some(&Value::Bool(true))
+                if run.get("native").is_some()
+                    && run.get("cancelled") != Some(&Value::Bool(true))
                     && !run.contains_key("rejected")
                 {
-                    if run.get("execution").and_then(|e| e.get("mounted")) == Some(&Value::Bool(true)) {
+                    if run.get("execution").and_then(|e| e.get("mounted"))
+                        == Some(&Value::Bool(true))
+                    {
                         self.view_bytes = 0;
                     }
                     let before = self.view_bytes;
@@ -484,10 +540,13 @@ impl Session {
                         if let Some(work) = trace.get_mut("work").and_then(Value::as_object_mut) {
                             work.insert("browser_bytes".into(), json!(self.view_bytes));
                         }
-                        if let Some(last) = trace.get_mut("last_work").and_then(Value::as_object_mut) {
+                        if let Some(last) =
+                            trace.get_mut("last_work").and_then(Value::as_object_mut)
+                        {
                             last.insert("browser_bytes".into(), json!(self.view_bytes - before));
                         }
                         trace["resident_table_bytes"] = json!(self.table_bytes());
+                        trace["logical_table_bytes"] = json!(self.table_logical_bytes());
                     }
                 }
                 self.run_started_at = None;
@@ -535,10 +594,28 @@ impl Session {
 
     pub fn table_bytes(&self) -> usize {
         let mut seen = HashSet::new();
-        self.tables.values()
+        let mut allocs = HashMap::new();
+        let mut extra = 0usize;
+        for table in self
+            .tables
+            .values()
+            .flat_map(|t| std::iter::once(t).chain(t.parent.iter().map(|(_, root)| root)))
+        {
+            if seen.insert(Arc::as_ptr(table)) {
+                extra = extra.saturating_add(table.account_memory(&mut allocs));
+            }
+        }
+        allocs.values().copied().fold(extra, usize::saturating_add)
+    }
+
+    pub fn table_logical_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        self.tables
+            .values()
             .flat_map(|t| std::iter::once(t).chain(t.parent.iter().map(|(_, root)| root)))
             .filter(|t| seen.insert(Arc::as_ptr(t)))
-            .map(|t| t.approx_bytes()).sum()
+            .map(|t| t.logical_bytes())
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn add_asset(&mut self, name: String, asset: Arc<Asset>) {
@@ -553,14 +630,28 @@ impl Session {
     /// Only the replaced reference can have become unused. An unrelated blob
     /// may already be in the session while its first `set` is still in transit.
     fn release_replaced(&mut self, previous: Option<StoredElement>) {
-        let Some(name) = previous.and_then(|el| el.blob_ref) else { return };
-        if let Some(names) = self.retiring.as_mut() {
-            names.insert(name);
-            return;
+        let Some(previous) = previous else { return };
+        if let Some(name) = previous.blob_ref {
+            if let Some(retiring) = self.retiring.as_mut() {
+                retiring.tables.insert(name);
+            } else if !self
+                .elements
+                .values()
+                .any(|e| e.blob_ref.as_ref() == Some(&name))
+            {
+                self.tables.remove(&name);
+            }
         }
-        if !self.elements.values().any(|e| e.blob_ref.as_ref() == Some(&name)) {
-            self.tables.remove(&name);
-            self.assets.remove(&name);
+        if let Some(name) = previous.asset_ref {
+            if let Some(retiring) = self.retiring.as_mut() {
+                retiring.assets.insert(name);
+            } else if !self
+                .elements
+                .values()
+                .any(|e| e.asset_ref.as_ref() == Some(&name))
+            {
+                self.assets.remove(&name);
+            }
         }
     }
 
@@ -594,8 +685,12 @@ mod tests {
     #[test]
     fn pending_native_reads_are_cancellable_outside_script_runs() {
         let mut session = Session::new();
-        let run = |pending: bool| json!({"busy":false, "native":{"pending":pending}})
-            .as_object().unwrap().clone();
+        let run = |pending: bool| {
+            json!({"busy":false, "native":{"pending":pending}})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
         session.set_run(run(true));
         assert!(session.run_started_at().is_none());
         assert!(session.has_cancellable_work());
@@ -606,8 +701,12 @@ mod tests {
     #[test]
     fn block_mount_keeps_its_deadline_but_not_the_disconnect_watchdog() {
         let mut session = Session::new();
-        session.set_run(json!({"busy":true, "native":{"chat_mount":true}})
-            .as_object().unwrap().clone());
+        session.set_run(
+            json!({"busy":true, "native":{"chat_mount":true}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
         assert!(session.run_started_at().is_some());
         assert!(!session.has_cancellable_work());
     }
@@ -615,19 +714,42 @@ mod tests {
     #[test]
     fn native_snapshots_contain_only_committed_edits() {
         let mut s = Session::new();
-        let event = |busy: bool, cancelled: bool| json!({"native":{"v":1},"busy":busy,"cancelled":cancelled})
-            .as_object().unwrap().clone();
+        let event = |busy: bool, cancelled: bool| {
+            json!({"native":{"v":1},"busy":busy,"cancelled":cancelled})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
         s.set_run(event(true, false));
-        s.set("one".into(), "main".into(), raw("[0]"), "text".into(), false, raw(r#"{"body":"draft"}"#));
+        s.set(
+            "one".into(),
+            "main".into(),
+            raw("[0]"),
+            "text".into(),
+            false,
+            raw(r#"{"body":"draft"}"#),
+        );
         assert!(!s.snapshot().contains("draft"));
         s.set_run(event(false, true));
         assert!(!s.snapshot().contains("draft"));
         s.set_run(event(true, false));
-        s.set("one".into(), "main".into(), raw("[0]"), "text".into(), false, raw(r#"{"body":"committed"}"#));
+        s.set(
+            "one".into(),
+            "main".into(),
+            raw("[0]"),
+            "text".into(),
+            false,
+            raw(r#"{"body":"committed"}"#),
+        );
         s.set_run(event(false, false));
         assert!(s.snapshot().contains("committed"));
         assert!(!s.snapshot().contains("draft"));
-        s.set_run(json!({"busy":false,"rejected":"stale_view"}).as_object().unwrap().clone());
+        s.set_run(
+            json!({"busy":false,"rejected":"stale_view"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
         assert!(!s.snapshot().contains("stale_view"));
         assert!(s.snapshot().contains("native"));
         s.set_run(event(true, false));
@@ -641,20 +763,40 @@ mod tests {
     fn native_resume_never_emits_abandoned_values_even_to_attached_clients() {
         let mut s = Session::new();
         let mut rx = s.updates.subscribe();
-        let event = |busy: bool, cancelled: bool| json!({"native":{"v":1},"busy":busy,"cancelled":cancelled})
-            .as_object().unwrap().clone();
+        let event = |busy: bool, cancelled: bool| {
+            json!({"native":{"v":1},"busy":busy,"cancelled":cancelled})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
         s.set_run(event(true, false));
-        s.set("a".into(), "main".into(), raw("[0]"), "text".into(), false, raw(r#"{"body":"abandoned"}"#));
+        s.set(
+            "a".into(),
+            "main".into(),
+            raw("[0]"),
+            "text".into(),
+            false,
+            raw(r#"{"body":"abandoned"}"#),
+        );
         s.set_query(raw(r#"{"q":["abandoned"]}"#));
         s.set_run(event(false, true));
         s.set_run(event(true, false));
-        s.set("a".into(), "main".into(), raw("[0]"), "text".into(), false, raw(r#"{"body":"final"}"#));
+        s.set(
+            "a".into(),
+            "main".into(),
+            raw("[0]"),
+            "text".into(),
+            false,
+            raw(r#"{"body":"final"}"#),
+        );
         s.set_query(raw(r#"{"q":["current"]}"#));
         s.set_run(event(false, false));
         let mut seen = 0;
         while let Ok(message) = rx.try_recv() {
             assert!(!message.contains("abandoned"));
-            if message.contains("final") || message.contains("current") { seen += 1; }
+            if message.contains("final") || message.contains("current") {
+                seen += 1;
+            }
         }
         assert_eq!(seen, 2);
     }
@@ -667,7 +809,14 @@ mod tests {
     fn a_checkpoint_is_private_bounded_and_restored_at_most_once() {
         let mut session = Session::new();
         let (_, _updates) = session.attach();
-        session.set("a".into(), "main".into(), raw("[0,0]"), "text".into(), false, raw("{}"));
+        session.set(
+            "a".into(),
+            "main".into(),
+            raw("[0,0]"),
+            "text".into(),
+            false,
+            raw("{}"),
+        );
         session.checkpoint(Some(raw(r#"{"values":{"private_field":124}}"#)));
         assert!(!session.snapshot().contains("private_field"));
         assert!(session.prepare_recovery());
@@ -678,7 +827,12 @@ mod tests {
         assert_eq!(snapshot["run"]["recovering"], true);
         assert!(session.start_restore().is_none());
         assert!(!session.prepare_recovery());
-        session.set_run(json!({"busy":false,"restored":true}).as_object().unwrap().clone());
+        session.set_run(
+            json!({"busy":false,"restored":true})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
         assert!(!session.recovering());
         assert!(!session.prepare_recovery());
         session.checkpoint(Some(raw(r#"{"values":{"new_generation":true}}"#)));
@@ -705,8 +859,14 @@ mod tests {
     #[test]
     fn editor_refs_are_retained_without_injecting_an_initial_page() {
         let mut session = Session::new();
-        session.set("e".into(), "main".into(), raw("[0,0]"), "data_editor".into(), true,
-            raw(r#"{"ref":"arrow-ref","rows":[[1]]}"#));
+        session.set(
+            "e".into(),
+            "main".into(),
+            raw("[0,0]"),
+            "data_editor".into(),
+            true,
+            raw(r#"{"ref":"arrow-ref","rows":[[1]]}"#),
+        );
         assert_eq!(session.elements["e"].blob_ref.as_deref(), Some("arrow-ref"));
         assert!(!session.snapshot().contains("initial_page"));
     }
@@ -714,23 +874,55 @@ mod tests {
     #[test]
     fn a_new_connection_gets_the_current_screen() {
         let mut session = Session::new();
-        session.set("a".into(), "main".into(), raw("[0,0]"), "text".into(), false, raw("{}"));
-        session.set("b".into(), "main".into(), raw("[1,0]"), "text".into(), false, raw("{}"));
+        session.set(
+            "a".into(),
+            "main".into(),
+            raw("[0,0]"),
+            "text".into(),
+            false,
+            raw("{}"),
+        );
+        session.set(
+            "b".into(),
+            "main".into(),
+            raw("[1,0]"),
+            "text".into(),
+            false,
+            raw("{}"),
+        );
         session.delete("a");
         let (snapshot, mut updates) = session.attach();
         let value: Value = serde_json::from_str(&snapshot).unwrap();
         assert_eq!(value["elements"].as_array().unwrap().len(), 1);
         assert_eq!(value["elements"][0]["id"], "b");
-        session.set("c".into(), "main".into(), raw("[2,0]"), "text".into(), false, raw("{}"));
+        session.set(
+            "c".into(),
+            "main".into(),
+            raw("[2,0]"),
+            "text".into(),
+            false,
+            raw("{}"),
+        );
         assert!(updates.try_recv().unwrap().contains(r#""id":"c""#));
     }
 
     #[test]
     fn assets_are_served_and_cleaned_up_when_element_is_deleted() {
         let mut session = Session::new();
-        let asset = Arc::new(Asset { mime: "text/csv".into(), filename: Some("a.csv".into()), data: b"a,b".to_vec() });
+        let asset = Arc::new(Asset {
+            mime: "text/csv".into(),
+            filename: Some("a.csv".into()),
+            data: b"a,b".to_vec(),
+        });
         session.add_asset("r1".into(), asset);
-        session.set("w1".into(), "main".into(), raw("[0,0]"), "download_button".into(), true, raw(r#"{"ref":"r1"}"#));
+        session.set(
+            "w1".into(),
+            "main".into(),
+            raw("[0,0]"),
+            "download_button".into(),
+            true,
+            raw(r#"{"ref":"r1"}"#),
+        );
         assert!(session.asset("r1").is_some());
         session.delete("w1");
         assert!(session.asset("r1").is_none());
@@ -740,16 +932,42 @@ mod tests {
     fn replacing_an_image_releases_only_the_last_reference() {
         let mut session = Session::new();
         for key in ["old", "new", "pending"] {
-            session.add_asset(key.into(), Arc::new(Asset {
-                mime: "image/png".into(), filename: None, data: vec![0; 5],
-            }));
+            session.add_asset(
+                key.into(),
+                Arc::new(Asset {
+                    mime: "image/png".into(),
+                    filename: None,
+                    data: vec![0; 5],
+                }),
+            );
         }
         for id in ["a", "b"] {
-            session.set(id.into(), "main".into(), raw("[0,0]"), "image".into(), false, raw(r#"{"ref":"old"}"#));
+            session.set(
+                id.into(),
+                "main".into(),
+                raw("[0,0]"),
+                "image".into(),
+                false,
+                raw(r#"{"ref":"old"}"#),
+            );
         }
-        session.set("a".into(), "main".into(), raw("[0,0]"), "image".into(), false, raw(r#"{"ref":"new"}"#));
+        session.set(
+            "a".into(),
+            "main".into(),
+            raw("[0,0]"),
+            "image".into(),
+            false,
+            raw(r#"{"ref":"new"}"#),
+        );
         assert!(session.asset("old").is_some());
-        session.set("b".into(), "main".into(), raw("[0,0]"), "text".into(), false, raw("{}"));
+        session.set(
+            "b".into(),
+            "main".into(),
+            raw("[0,0]"),
+            "text".into(),
+            false,
+            raw("{}"),
+        );
         assert!(session.asset("old").is_none());
         assert!(session.asset("new").is_some());
         assert!(session.asset("pending").is_some());
@@ -776,7 +994,10 @@ mod tests {
 
     #[test]
     fn upload_files_unlink_on_drop() {
-        let tmp_path = std::env::temp_dir().join(format!("palier-session-drop-test-{}.tmp", std::process::id()));
+        let tmp_path = std::env::temp_dir().join(format!(
+            "palier-session-drop-test-{}.tmp",
+            std::process::id()
+        ));
         std::fs::write(&tmp_path, b"payload").unwrap();
         assert!(tmp_path.exists());
         {
@@ -794,5 +1015,185 @@ mod tests {
         session.add_upload_file("f42".into(), p.clone());
         assert_eq!(session.remove_upload_file("f42"), Some(p));
         assert_eq!(session.remove_upload_file("f42"), None);
+    }
+
+    #[test]
+    fn transient_spinner_and_error_retain_assets_until_last_owner_unmounts() {
+        let mut session = Session::new();
+        let event = |busy: bool, cancelled: bool| {
+            json!({"native":{"v":1},"busy":busy,"cancelled":cancelled})
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let js = || {
+            Arc::new(Asset {
+                mime: "text/javascript".into(),
+                filename: None,
+                data: b"export function mount(){}".to_vec(),
+            })
+        };
+
+        // 1. Wait -> success -> wait -> success -> error -> success (single holder, native commits).
+        session.add_asset("m1".into(), js());
+        session.set_run(event(true, false));
+        session.set(
+            "k:a".into(),
+            "main".into(),
+            raw("[0]"),
+            "spinner".into(),
+            false,
+            raw(r#"{"body":"Loading","target":"component","asset_ref":"m1"}"#),
+        );
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set(
+            "k:a".into(),
+            "main".into(),
+            raw("[0]"),
+            "component".into(),
+            true,
+            raw(r#"{"ref":"m1","data":{"v":1}}"#),
+        );
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set(
+            "k:a".into(),
+            "main".into(),
+            raw("[0]"),
+            "spinner".into(),
+            false,
+            raw(r#"{"body":"Loading","target":"component","asset_ref":"m1"}"#),
+        );
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set(
+            "k:a".into(),
+            "main".into(),
+            raw("[0]"),
+            "component".into(),
+            true,
+            raw(r#"{"ref":"m1","data":{"v":2}}"#),
+        );
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set(
+            "k:a".into(),
+            "main".into(),
+            raw("[0]"),
+            "error".into(),
+            false,
+            raw(r#"{"body":"Failed","asset_ref":"m1"}"#),
+        );
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        // 2. Shared asset: second holder arrives, first is deleted while second is pending/errored,
+        //    then last holder is deleted and the asset is freed.
+        session.set_run(event(true, false));
+        session.set(
+            "k:b".into(),
+            "main".into(),
+            raw("[1]"),
+            "spinner".into(),
+            false,
+            raw(r#"{"body":"Loading","target":"component","asset_ref":"m1"}"#),
+        );
+        session.delete("k:a");
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.delete("k:b");
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_none());
+
+        // 3. Initial spinner unmounted before first success frees the asset (no leak).
+        session.add_asset("early".into(), js());
+        session.set_run(event(true, false));
+        session.set(
+            "k:early".into(),
+            "main".into(),
+            raw("[2]"),
+            "spinner".into(),
+            false,
+            raw(r#"{"body":"Loading","target":"plotly","asset_ref":"early"}"#),
+        );
+        session.set_run(event(false, false));
+        assert!(session.asset("early").is_some());
+        session.set_run(event(true, false));
+        session.delete("k:early");
+        session.set_run(event(false, false));
+        assert!(session.asset("early").is_none());
+
+        // 4. Cancelled pass followed by deletion frees the abandoned asset.
+        session.add_asset("abandoned".into(), js());
+        session.set_run(event(true, false));
+        session.set(
+            "k:tmp".into(),
+            "main".into(),
+            raw("[3]"),
+            "spinner".into(),
+            false,
+            raw(r#"{"body":"Loading","target":"plotly","asset_ref":"abandoned"}"#),
+        );
+        session.set_run(event(false, true));
+        session.set_run(event(true, false));
+        session.delete("k:tmp");
+        session.set_run(event(false, false));
+        assert!(session.asset("abandoned").is_none());
+
+        // 5. Tables (dataframe) do not acquire asset_ref and are not retained across spinner/error.
+        session.set(
+            "k:tbl".into(),
+            "main".into(),
+            raw("[4]"),
+            "dataframe".into(),
+            false,
+            raw(r#"{"ref":"tbl1"}"#),
+        );
+        assert_eq!(session.elements["k:tbl"].blob_ref.as_deref(), Some("tbl1"));
+        assert!(session.elements["k:tbl"].asset_ref.is_none());
+        session.set(
+            "k:tbl".into(),
+            "main".into(),
+            raw("[4]"),
+            "spinner".into(),
+            false,
+            raw(r#"{"body":"Loading","target":"dataframe"}"#),
+        );
+        assert!(session.elements["k:tbl"].blob_ref.is_none());
+        assert!(session.elements["k:tbl"].asset_ref.is_none());
+
+        // 6. A replacement with no asset must not inherit the previous binding,
+        // even when both edits use the same key and the same target kind.
+        session.add_asset("fb".into(), js());
+        session.set(
+            "k:fb".into(),
+            "main".into(),
+            raw("[5]"),
+            "plotly".into(),
+            false,
+            raw(r#"{"ref":"fb"}"#),
+        );
+        session.set(
+            "k:fb".into(),
+            "main".into(),
+            raw("[5]"),
+            "spinner".into(),
+            false,
+            raw(r#"{"body":"Loading","target":"plotly"}"#),
+        );
+        assert!(session.asset("fb").is_none());
+        session.delete("k:fb");
+        assert!(session.asset("fb").is_none());
     }
 }

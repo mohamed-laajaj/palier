@@ -80,7 +80,7 @@ def test_view_disposes_controls_commands_nested_owners_and_table_references(moun
             app.prepare({"k:save": True}, intent="removed")
 
 
-def test_view_leaf_updates_early_cutoff_and_failed_mount_recovery(mount):
+def test_view_leaf_updates_early_cutoff_and_failed_mount_recovery(mount, error_detail):
     app, ops = mount("""
         import palier as p
         n = p.slider("n",value=1,key="n")
@@ -99,7 +99,7 @@ def test_view_leaf_updates_early_cutoff_and_failed_mount_recovery(mount):
     ops.clear()
     update(app, n=0)
     assert "k:inside" not in app.screen.controls
-    assert [op["props"]["body"] for op in ops if op.get("kind") == "error"] == ["ValueError: unavailable"]
+    assert [error_detail(op) for op in ops if op.get("kind") == "error"] == ["ValueError: unavailable"]
     assert sum(op["op"] == "del" for op in ops) == 2
     ops.clear()
     update(app, n=1)

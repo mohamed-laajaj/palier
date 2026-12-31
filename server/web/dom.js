@@ -56,17 +56,29 @@ const SHORTCODES = {
 };
 
 const MD_COLORS = {
-  red: "#d93025", orange: "#f16e00", yellow: "#b8860b", green: "#188038",
-  blue: "#1a73e8", violet: "#8a2c62", gray: "#6b7280", grey: "#6b7280",
-  primary: "var(--accent, #f16e00)",
+  red: "light-dark(#c4221b, #ff9b93)",
+  orange: "light-dark(#a84b00, #ffaa5c)",
+  yellow: "light-dark(#7d5a00, #e8c254)",
+  green: "light-dark(#126b2e, #6fd68f)",
+  blue: "light-dark(#155bb8, #89baff)",
+  violet: "light-dark(#8a2c62, #e899c8)",
+  gray: "light-dark(#59606d, #bac3d1)",
+  grey: "light-dark(#59606d, #bac3d1)",
+  primary: "var(--accent, light-dark(#2f60b2, #98beff))",
 };
 const MD_BG_COLORS = {
-  red: "rgba(217,48,37,0.14)", orange: "rgba(241,110,0,0.14)", yellow: "rgba(184,134,11,0.16)",
-  green: "rgba(24,128,56,0.14)", blue: "rgba(26,115,232,0.14)", violet: "rgba(138,44,98,0.14)",
-  gray: "rgba(107,114,128,0.16)", grey: "rgba(107,114,128,0.16)", primary: "rgba(241,110,0,0.14)",
+  red: "light-dark(rgba(217,48,37,0.14), rgba(217,48,37,0.22))",
+  orange: "light-dark(rgba(241,110,0,0.14), rgba(241,110,0,0.22))",
+  yellow: "light-dark(rgba(184,134,11,0.16), rgba(184,134,11,0.22))",
+  green: "light-dark(rgba(24,128,56,0.14), rgba(24,128,56,0.22))",
+  blue: "light-dark(rgba(26,115,232,0.14), rgba(26,115,232,0.22))",
+  violet: "light-dark(rgba(138,44,98,0.14), rgba(138,44,98,0.22))",
+  gray: "light-dark(rgba(107,114,128,0.16), rgba(107,114,128,0.22))",
+  grey: "light-dark(rgba(107,114,128,0.16), rgba(107,114,128,0.22))",
+  primary: "color-mix(in srgb, var(--accent, light-dark(#2f60b2, #98beff)) 14%, transparent)",
 };
 
-const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\w])__[^_\s][^_]*?__(?![\w]))|(~~[^~]+~~)|(\*[^*\s][^*]*?\*)|((?<![\w])_[^_\s][^_]*?_(?![\w]))|(!\[[^\]]*\]\([^)\s]+\))|(\[[^\]]+\]\([^)\s]+\))|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])|(\$(?!\s)[^$\n]+?(?<!\s)\$)|(:[a-z0-9_+-]+:)/g;
+const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\w])__[^_\s][^_]*?__(?![\w]))|(~~[^~]+~~)|(\*[^*\s][^*]*?\*)|((?<![\w])_[^_\s][^_]*?_(?![\w]))|(!\[[^\]]*\]\((?:\([^)\s]*\)|[^()\s])+\))|(\[[^\]]+\]\((?:\([^)\s]*\)|[^()\s])+\))|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])|(\$(?!\s)[^$\n]+?(?<!\s)\$)|(:[a-z0-9_+-]+:)/g;
 
 function safeLink(url) {
   try {
@@ -89,10 +101,10 @@ export function inline(text, images = true, depth = 0) {
     else if (match[4]) out.push(h("del", {}, ...nested(token.slice(2, -2))));
     else if (match[5] || match[6]) out.push(h("em", {}, ...nested(token.slice(1, -1))));
     else if (match[7]) {
-      const [, alt, url] = token.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      const [, alt, url] = token.match(/^!\[([^\]]*)\]\((.+)\)$/);
       out.push(images && safeLink(url) ? h("img", { src: url, alt, class: "md-img", loading: "lazy" }) : alt);
     } else if (match[8]) {
-      const [, label, url] = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      const [, label, url] = token.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (!images && !/^https?:\/\//i.test(url)) out.push(label);
       else if (url.startsWith("#")) out.push(h("a", { href: url }, label));
       else out.push(safeLink(url) ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, label) : label);
@@ -148,7 +160,7 @@ export function markdown(source) {
   for (let i = 0; i < lines.length; ) {
     const line = lines[i];
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
-    const item = /^\s*([-*]|\d+\.)\s+/;
+    const item = /^\s*(?:[-*]|(\d{1,9})\.)\s+/;
     if (!line.trim()) {
       i++;
     } else if (line.startsWith("```")) {
@@ -166,7 +178,7 @@ export function markdown(source) {
       const headers = splitTableRow(line);
       const aligns = splitTableRow(lines[i + 1]).map(colAlign);
       const thead = h("thead", {}, h("tr", {}, ...headers.map((c, idx) =>
-        h("th", aligns[idx] ? { style: { textAlign: aligns[idx] } } : {}, ...inline(c)))));
+        h("th", aligns[idx] ? { scope: "col", style: { textAlign: aligns[idx] } } : { scope: "col" }, ...inline(c)))));
       const tbody = h("tbody");
       i += 2;
       for (; i < lines.length && lines[i].trim() && lines[i].includes("|"); i++) {
@@ -176,15 +188,21 @@ export function markdown(source) {
       }
       out.push(h("table", { class: "md-table" }, thead, tbody));
     } else if (item.test(line)) {
-      const ordMatch = line.match(/^\s*(\d+)\.\s+/);
-      const startNum = ordMatch ? Number(ordMatch[1]) : null;
+      const ordMatch = line.match(item)[1];
+      const startNum = ordMatch ? Number(ordMatch) : null;
       const list = h(ordMatch ? "ol" : "ul", startNum && startNum !== 1 ? { start: String(startNum) } : {});
-      for (; i < lines.length && item.test(lines[i]); i++) {
+      for (; i < lines.length && item.test(lines[i]) && Boolean(lines[i].match(item)[1]) === Boolean(ordMatch); i++) {
         const text = lines[i].replace(item, "");
         const task = text.match(/^\[([ xX])\]\s+(.*)$/);
         if (task) {
+          const done = task[1].toLowerCase() === "x";
           list.append(h("li", { class: "md-task" },
-            h("input", { type: "checkbox", checked: task[1].toLowerCase() === "x", disabled: true }),
+            h("input", {
+              type: "checkbox",
+              checked: done,
+              disabled: true,
+              "aria-label": done ? (french() ? "Terminé" : "Done") : (french() ? "À faire" : "To do"),
+            }),
             " ",
             ...inline(task[2])));
         } else {
@@ -219,12 +237,24 @@ export const numberLocale = () => document.documentElement.dataset.numbers || (f
 export function metricNumber({value, number_kind}, locale = numberLocale()) {
   if (!locale || !number_kind) return value;
   const euros = number_kind === "EUR";
-  const raw = euros ? value.replace(/[\u202f ]/g, "").replace("€", "").replace(",", ".") : value;
+  const raw = euros ? value.replace(/[\u202f\u00a0 ]/g, "").replace("€", "").replace(",", ".") : value;
   if (!/^-?\d+(\.\d+)?$/.test(raw)) return value;
   const [whole, fraction] = raw.split(".");
   const fr = locale === "fr-FR";
   return whole.replace(/\B(?=(\d{3})+(?!\d))/g, fr ? "\u202f" : ",") +
-    (fraction ? (fr ? "," : ".") + fraction : "") + (euros ? " €" : "");
+    (fraction ? (fr ? "," : ".") + fraction : "") + (euros ? "\u00a0€" : "");
+}
+
+// Match _delta_html: a following comparison or exponent is not part of the change.
+const LEADING_DELTA = /^([-+−])?\s*(\d+(?:\s\d{3}(?!\d)|[.,:]\d+|\s*(?:d|j|h|min)\s*\d+)*)/;
+
+export function metricDelta({ delta, delta_color }) {
+  const text = delta == null ? "" : String(delta).trim();
+  const match = LEADING_DELTA.exec(text);
+  if (!match || !/[1-9]/.test(match[2])) return { text, tone: "neutral" };
+  const falling = match[1] === "-" || match[1] === "−";
+  const tone = delta_color === "off" ? "neutral" : falling === (delta_color === "inverse") ? "good" : "bad";
+  return { text: `${falling ? "↓" : "↑"} ${text.replace(/^[-+−]\s*/, "")}`, tone };
 }
 
 export const number = (value, digits = 2) =>

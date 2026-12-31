@@ -106,7 +106,7 @@ def test_typed_inputs_bindings_and_one_publication_per_batch(mount):
     assert len(app.stats()["execution"]["last"]["evaluated"]) == 1
 
 
-def test_failed_formula_recovers_in_place_without_losing_sibling_updates(mount):
+def test_failed_formula_recovers_in_place_without_losing_sibling_updates(mount, error_detail):
     app, ops = mount("""
         import palier as p
         n = p.number("N", 2, key="n")
@@ -119,7 +119,7 @@ def test_failed_formula_recovers_in_place_without_losing_sibling_updates(mount):
     ops.clear()
     app.update(app.prepare({"k:n": 0}))
     assert [op["id"] for op in ops if op["kind"] == "error"] == leaves
-    assert "ZeroDivisionError" in ops[1]["props"]["body"]
+    assert "ZeroDivisionError" in error_detail(ops[1])
     assert ops[-1]["props"]["body"] == "1"
     ops.clear()
     app.update(app.prepare({"k:n": 4}))
@@ -362,6 +362,7 @@ def test_project_reload_reparses_sources_and_survives_bad_toml(tmp_path, monkeyp
 def test_reload_excludes_packages_and_namespaces_in_arbitrary_virtualenvs(tmp_path, monkeypatch):
     import sys
     from types import ModuleType, SimpleNamespace
+
     from palier.worker import Worker, is_local_project_file
 
     env = tmp_path / "outils-python"

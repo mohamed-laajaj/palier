@@ -11,6 +11,7 @@ from ..config import resolve_locale
 from ..design import Theme
 from ..reactive import Signal, State
 from ..reactive.owner import current_owner
+from ..validation import _numeric_scalar
 from . import outputs
 from .screen import Control, current
 from .view import retained_panel, view
@@ -24,6 +25,11 @@ def locale() -> str:
 def page(
     *, title: str = "Palier", layout: str = "centered", theme: Theme | str | None = None, locale: str | None = None
 ) -> None:
+    """Set the window title, width, theme and language of the app.
+
+    layout is "centered" or "wide". theme and locale override [ui] in palier.toml; with
+    neither, the language is English.
+    """
     if layout not in ("centered", "wide"):
         raise ValueError("layout must be 'centered' or 'wide'.")
     screen = current()
@@ -39,6 +45,15 @@ def page(
 
 
 class _Sidebar:
+    """The side panel of the page.
+
+    Use it without parentheses.
+
+    Example:
+
+        with p.sidebar:
+            p.toggle("Details")
+    """
     def __enter__(self) -> None:
         if current_owner().island:
             raise ValueError("A chat block cannot mount outside its slot.")
@@ -46,6 +61,16 @@ class _Sidebar:
 
     def __exit__(self, *exc: object) -> None:
         current().parents.pop()
+
+    def __call__(self, *args: object, **kwargs: object) -> None:
+        raise TypeError("p.sidebar is a context manager, not a function. Use 'with p.sidebar:'.")
+
+
+def _format_choices(names: Sequence[str], limit: int = 8) -> str:
+    shown = ", ".join(repr(name) for name in names[:limit])
+    if len(names) > limit:
+        shown += f", ... ({len(names)} total)"
+    return shown
 
 
 sidebar = _Sidebar()
@@ -70,6 +95,7 @@ def grid(
     span: int | None = None,
 ) -> AbstractContextManager[None]:
     """Fixed columns with spans, or up to cols single cells per row at min_width pixels."""
+    cols, min_width = _numeric_scalar(cols), _numeric_scalar(min_width)
     if type(cols) is not int or not 1 <= cols <= 12:
         raise ValueError("grid expects 1 to 12 columns.")
     if align not in ("start", "center", "end", "stretch"):
@@ -127,6 +153,15 @@ def analysis(*, span: int | None = None) -> AbstractContextManager[None]:
 def card(
     title: str | None = None, *, subtitle: str | None = None, span: int | None = None
 ) -> AbstractContextManager[None]:
+    """Group content in a card, with an optional title and subtitle.
+
+    Use it as a context manager; span counts columns of the enclosing p.grid.
+
+    Example:
+
+        with p.card("Revenue"):
+            p.metric("Total", 1200, format="EUR")
+    """
     return _container("card", {"title": title, "subtitle": subtitle}, span)
 
 
@@ -201,7 +236,9 @@ def navigation(
     if not isinstance(pages, Mapping) or not pages:
         raise TypeError("navigation expects a mapping of page names to synchronous functions.")
     if default is not None and default not in pages:
-        raise ValueError(f"Unknown default page: {default!r}.")
+        raise ValueError(
+            f"Unknown default page: {default!r}. Expected one of: {_format_choices(list(pages))}."
+        )
     if type(keep_alive) is not bool:
         raise TypeError("keep_alive must be a boolean.")
     # URL fragments, recovery records and exports always identify pages by key.
@@ -221,7 +258,12 @@ def page_link(page: str, *, label: str | Signal[str] | None = None, span: int | 
         raise ValueError("A chat block cannot navigate the dashboard.")
     screen = current()
     if page not in screen.pages:
-        raise ValueError(f"Unknown page: {page!r}. Declare it in p.navigation first.")
+        available = (
+            f" Available pages: {_format_choices(screen.pages)}."
+            if screen.pages
+            else " Declare it in p.navigation first."
+        )
+        raise ValueError(f"Unknown page: {page!r}.{available}")
     if label is None:
         label = screen.page_labels.get(page, page)
     screen.element("page_link", {"target": page, "label": label}, span=span)
@@ -246,12 +288,24 @@ def _panels(
     ):
         raise ValueError("Expected distinct, non-empty tab labels.")
 
+    kind_name = "page" if pages else "tab"
+
     def index(value: Any) -> int:
+        value = _numeric_scalar(value)
         if type(value) is not int or not 0 <= value < len(names):
-            raise ValueError("Invalid tab index.")
+            raise ValueError(
+                f"Invalid {kind_name} index: {value!r} (expected an integer from 0 to {len(names) - 1})."
+            )
         return value
 
-    start = names.index(default) if isinstance(default, str) else index(default)
+    if isinstance(default, str):
+        if default not in names:
+            raise ValueError(
+                f"Unknown default {kind_name}: {default!r}. Expected one of: {_format_choices(names)}."
+            )
+        start = names.index(default)
+    else:
+        start = index(default)
     screen = current()
     props: dict[str, Any] = {"labels": names, "default_index": start}
     if pages:

@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Any, Literal
 from uuid import uuid4
 
+from ..diagnostics import report
 from ._chat_meta import _thaw, check_text
 from .command import Command, Outcome
 from .jobs import Jobs
@@ -103,7 +104,8 @@ class Receipt:
                 # The durable compare-and-set precedes dispatch. If the
                 # final write fails, never report an unrecorded success.
                 self.persist(self.proposal_id, self.status, status)
-            except Exception:  # noqa: BLE001 - custom store failures must fail closed
+            except Exception as exc:  # noqa: BLE001 - custom store failures must fail closed
+                report(exc)
                 status = "expired" if self.status == "proposed" else "unknown"
             if status != "running":
                 self.persist = None
@@ -185,7 +187,8 @@ class Journal:
                     return
                 try:
                     command._dispatch(args, receipt.proposal_id, complete=receipt.complete)
-                except (Exception, SystemExit):  # noqa: BLE001 - never rearm an uncertain write
+                except (Exception, SystemExit) as exc:  # noqa: BLE001 - never rearm an uncertain write
+                    report(exc)
                     receipt.complete("unknown")
 
         return decide

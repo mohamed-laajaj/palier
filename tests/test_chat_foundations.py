@@ -113,7 +113,7 @@ def test_reservations_scoped_keys_live_controls_and_immutable_data(mount):
     "p.download('Export', data=outside_table.filtered)",
     "p.table({'region':['Sud']}, highlight=outside_chart)",
 ])
-def test_island_rejects_live_inputs_without_poisoning_other_blocks(mount, forbidden):
+def test_island_rejects_live_inputs_without_poisoning_other_blocks(mount, error_detail, forbidden):
     app, ops = mount(f"""
         import palier as p
         from palier.ui.chat import chat
@@ -137,7 +137,7 @@ def test_island_rejects_live_inputs_without_poisoning_other_blocks(mount, forbid
             yield turn.block(good)
     """)
     _request(app, text="show")
-    errors = [op["props"]["body"] for op in ops if op.get("kind") == "error"]
+    errors = [error_detail(op) for op in ops if op.get("kind") == "error"]
     assert len(errors) == 1 and "chat block" in errors[0].lower(), errors
     assert any(op.get("props", {}).get("body") == "stable" for op in ops)
     assert app.screen.controls["k:region"].state.peek() == "Nord"

@@ -43,10 +43,23 @@ def _sample(pid, port):
     result = _get(port, "metrics")
     try:
         import psutil
-        server = psutil.Process(pid)
-        result["sum_process_rss"] = sum(p.memory_info().rss for p in (server, *server.children(recursive=True)))
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name != "psutil":
+            raise
         result["sum_process_rss"] = None
+        return result
+
+    server = psutil.Process(pid)
+    rss = server.memory_info().rss
+    partial = False
+    for child in server.children(recursive=True):
+        try:
+            rss += child.memory_info().rss
+        except psutil.NoSuchProcess:
+            # An isolated session can end between enumeration and sampling.
+            partial = True
+    result["sum_process_rss"] = rss
+    result["sum_process_rss_partial"] = partial
     return result
 
 

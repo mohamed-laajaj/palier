@@ -13,7 +13,7 @@ def value(ops, key):
     )
 
 
-def test_view_rejects_its_own_guard_but_not_its_own_leaf(mount):
+def test_view_rejects_its_own_guard_but_not_its_own_leaf(mount, error_detail):
     app, ops = mount("""
         import palier as p
         @p.view
@@ -25,7 +25,7 @@ def test_view_rejects_its_own_guard_but_not_its_own_leaf(mount):
             show = p.toggle("OK",key="ok")
             p.text(show)
     """)
-    errors = [op["props"]["body"] for op in ops if op.get("kind") == "error"]
+    errors = [error_detail(op) for op in ops if op.get("kind") == "error"]
     assert len(errors) == 1 and "ReactiveError" in errors[0] and "@view" in errors[0]
     assert set(app.screen.controls) == {"k:ok"}
     app.update(app.prepare({"k:ok": True}))

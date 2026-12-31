@@ -54,7 +54,10 @@ impl Replies {
     }
 
     pub fn close_session(&self, sid: &str) {
-        self.waiting.lock().unwrap().retain(|_, (owner, _)| owner != sid);
+        self.waiting
+            .lock()
+            .unwrap()
+            .retain(|_, (owner, _)| owner != sid);
     }
 
     pub fn complete(&self, sid: &str, id: &str, meta: Box<RawValue>, bytes: Vec<u8>) {
@@ -80,6 +83,45 @@ struct Meta {
     #[serde(default)]
     unfiltered_total: usize,
     error: Option<String>,
+    reference: Option<String>,
+}
+
+// Only this worker field can cross the HTTP boundary, never the error text.
+#[derive(Debug)]
+struct Incident(String);
+
+impl std::fmt::Display for Incident {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Incident {}
+
+pub fn reference(error: &io::Error) -> Option<&str> {
+    let value = &error.get_ref()?.downcast_ref::<Incident>()?.0;
+    let code = value.strip_prefix("E-")?;
+    (code.len() == 8
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F')))
+    .then_some(value)
+}
+
+#[test]
+fn only_a_well_formed_incident_can_be_forwarded() {
+    let error = |value: &str| io::Error::other(Incident(value.to_owned()));
+    assert_eq!(reference(&error("E-0123ABCD")), Some("E-0123ABCD"));
+    assert_eq!(reference(&io::Error::other("E-0123ABCD")), None);
+    for bad in [
+        "E-0123abca",
+        "E-0123456",
+        "E-01234567\r\n",
+        "E-0123456G",
+        "message",
+    ] {
+        assert_eq!(reference(&error(bad)), None);
+    }
 }
 
 pub struct Read {
@@ -98,15 +140,31 @@ pub struct Read {
 
 impl Read {
     pub fn new(app: Arc<App>, sid: String, mut credit: Value, export: bool) -> io::Result<Self> {
-        let session = export.then(|| app.remote.session_permit(&sid)).transpose()?;
-        let pool = if export { &app.remote.exports } else { &app.remote.pages };
+        let session = export
+            .then(|| app.remote.session_permit(&sid))
+            .transpose()?;
+        let pool = if export {
+            &app.remote.exports
+        } else {
+            &app.remote.pages
+        };
         let permit = pool.clone().try_acquire_owned().map_err(io::Error::other)?;
         let stream = new_id()?;
         credit["stream"] = json!(stream);
         credit["max_bytes"] = json!(MAX_BYTES);
         credit["op"] = json!(if export { "export_next" } else { "page" });
         Ok(Self {
-            app, sid, stream, credit, sequence: 0, part: None, waiting: None, write: None, done: false, _permit: permit, _session: session,
+            app,
+            sid,
+            stream,
+            credit,
+            sequence: 0,
+            part: None,
+            waiting: None,
+            write: None,
+            done: false,
+            _permit: permit,
+            _session: session,
         })
     }
 
@@ -116,28 +174,49 @@ impl Read {
         self.credit["id"] = json!(id);
         let (tx, rx) = oneshot::channel();
         self.waiting = Some(id.clone());
-        self.app.remote.waiting.lock().unwrap().insert(id, (self.sid.clone(), tx));
+        self.app
+            .remote
+            .waiting
+            .lock()
+            .unwrap()
+            .insert(id, (self.sid.clone(), tx));
         // A dropped request must never leave half a length-prefixed pipe frame.
         let (app, sid, credit) = (self.app.clone(), self.sid.clone(), self.credit.clone());
-        let task = self.write.insert(tokio::spawn(async move { app.remote_request(&sid, credit).await }));
+        let task = self.write.insert(tokio::spawn(async move {
+            app.remote_request(&sid, credit).await
+        }));
         let sent = task.await;
         self.write = None;
         sent??;
         let (raw, bytes) = tokio::time::timeout(Duration::from_secs(60), rx)
-            .await.map_err(io::Error::other)?.map_err(io::Error::other)?;
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
         self.waiting = None;
         let meta: Meta = serde_json::from_str(raw.get())?;
         if let Some(error) = meta.error {
             if error == "expired" {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "Remote snapshot expired."));
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Remote snapshot expired.",
+                ));
             }
             if error == "xlsx_limit" {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Use CSV or a smaller projection."));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Use CSV or a smaller projection.",
+                ));
             }
             if error == "invalid_filter" {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "Invalid column or unsupported filter."));
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Invalid column or unsupported filter.",
+                ));
             }
-            return Err(io::Error::other(error));
+            if let Some(reference) = meta.reference {
+                return Err(io::Error::other(Incident(reference)));
+            }
+            return Err(io::Error::other("remote read failed"));
         }
         self.done = meta.done;
         self.sequence += 1;
@@ -148,13 +227,21 @@ impl Read {
         let (meta, data) = self.pull().await?;
         tokio::task::spawn_blocking(move || {
             let table = Table::from_ipc(data).map_err(io::Error::other)?;
-            let page = table.page(0, meta.indices.len(), None).map_err(io::Error::other)?;
+            let page = table
+                .page(0, meta.indices.len(), None)
+                .map_err(io::Error::other)?;
             if page.rows.len() != meta.indices.len() {
                 return Err(io::Error::other("incomplete remote page"));
             }
-            Ok(Page { offset: meta.offset, total: meta.total, unfiltered_total: meta.unfiltered_total,
-                      indices: meta.indices, rows: page.rows })
-        }).await?
+            Ok(Page {
+                offset: meta.offset,
+                total: meta.total,
+                unfiltered_total: meta.unfiltered_total,
+                indices: meta.indices,
+                rows: page.rows,
+            })
+        })
+        .await?
     }
 
     async fn block(&mut self, xlsx: bool) -> io::Result<Bytes> {
@@ -169,13 +256,19 @@ impl Read {
         let (part, bytes) = tokio::task::spawn_blocking(move || {
             let mut view = match frame {
                 Some((meta, data)) => TableExport::remote_part(
-                    Table::from_ipc(data)?, part, xlsx, meta.total, meta.done,
+                    Table::from_ipc(data)?,
+                    part,
+                    xlsx,
+                    meta.total,
+                    meta.done,
                 )?,
                 None => part.expect("an unfinished lot is still attached"),
             };
             let bytes = view.next_chunk()?;
             Ok::<_, arrow_schema::ArrowError>((view, bytes))
-        }).await?.map_err(io::Error::other)?;
+        })
+        .await?
+        .map_err(io::Error::other)?;
         self.part = Some(part);
         Ok(Bytes::from(bytes))
     }
@@ -183,7 +276,8 @@ impl Read {
     pub async fn export(mut self, xlsx: bool) -> io::Result<Body> {
         let first = self.block(xlsx).await?;
         let head = futures_util::stream::iter([Ok::<_, io::Error>(first)]);
-        let finished = |reader: &Self| reader.done && reader.part.as_ref().is_none_or(TableExport::finished);
+        let finished =
+            |reader: &Self| reader.done && reader.part.as_ref().is_none_or(TableExport::finished);
         if finished(&self) {
             return Ok(Body::from_stream(head));
         }
@@ -207,14 +301,22 @@ impl Read {
         let rest = futures_util::stream::unfold(Some(tx), |state| async move {
             let tx = state?;
             let (reply, response) = oneshot::channel();
-            if tx.send(reply).await.is_ok() && let Ok(result) = response.await {
+            if tx.send(reply).await.is_ok()
+                && let Ok(result) = response.await
+            {
                 return Some(match result {
                     Ok((chunk, last)) => (Ok(chunk), (!last).then_some(tx)),
                     Err(err) => (Err(err), None),
                 });
             }
             // Never signal a successful EOF for an incomplete download.
-            Some((Err(io::Error::new(io::ErrorKind::TimedOut, "Remote download idle")), None))
+            Some((
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Remote download idle",
+                )),
+                None,
+            ))
         });
         Ok(Body::from_stream(head.chain(rest)))
     }

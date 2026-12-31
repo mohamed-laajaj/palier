@@ -3,22 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import inspect
 import math
-import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, Literal, TypeVar, cast, overload
+from typing import Any, Literal, Protocol, TypeVar, cast, overload
 
 from ..cache import _seconds
+from ..diagnostics import Refusal, follow, public_message, report, trace
 from ..reactive import Derived, ReactiveError, Signal, State
 from ..reactive.identity import reader_key
-from ..reactive.owner import current_owner
+from ..reactive.owner import Owner, current_owner
 from ..reactive.signal import _Pending
 from ..user import UserContext
+from ._modules import input_key
 from .jobs import Context, Result, Ticket
 from .screen import current
 
@@ -26,6 +26,10 @@ T = TypeVar("T")
 Scope = Literal["session", "user", "global"]
 command_queries: ContextVar[dict[Any, Result] | None] = ContextVar("palier_command_queries", default=None)
 Inputs = Mapping[str, Any] | Callable[[], Mapping[str, Any]]
+
+
+class QueryUnavailable(Refusal, ReactiveError):
+    public = "Query unavailable at command dispatch. Bind it to button args=."
 
 
 def _duration(value: float | str) -> float:
@@ -64,8 +68,9 @@ class Query(Derived[T]):
             raise TypeError("Use @stream with an async generator.")
         if current_owner().island:
             raise ReactiveError("A chat block needs frozen data, not a live query.")
-        exporting = current().exporting
-        jobs = self._jobs = current().jobs
+        screen = current()
+        exporting = screen.exporting
+        jobs = self._jobs = screen.jobs
         user = jobs.user
         principal: object = jobs.scope
         if scope == "user" and user.authenticated and user.id:
@@ -81,6 +86,7 @@ class Query(Derived[T]):
         self._paused_in_flight = False
         self._epoch = State(0)
         pulse = State(0)
+        stream_end = State(0) if stream else None
         # A graph-local node number is not a cache identity. Conditional
         # controls and dynamic views allocate different IDs in each session.
         self._prefix: tuple[Any, ...]
@@ -95,8 +101,12 @@ class Query(Derived[T]):
 
         def start() -> Ticket:
             self._stop()
-            self._paused_in_flight = False
             self._epoch()
+            self._paused_in_flight = self.owner.suspended
+            if self._paused_in_flight:
+                # An explicit read may reach a retained page. Wait for resume
+                # rather than returning its old ticket or starting hidden I/O.
+                raise _Pending
             parameters = inputs() if callable(inputs) else inputs
             values = {k: v() if isinstance(v, Signal) else v for k, v in (parameters or {}).items()}
             if "ctx" in values:
@@ -105,8 +115,11 @@ class Query(Derived[T]):
             key: tuple[Any, ...] = ()
             if shared or fresh or stale or namespace is not None:
                 # The key includes types as well as values. It is never unpickled.
-                payload = pickle.dumps(sorted(values.items()), protocol=5)
-                key = (*self._prefix, hashlib.sha256(payload).digest())
+                reader = getattr(func, "__qualname__", "query") if shared else ""
+                key = (*self._prefix, *input_key(values, shared=reader))
+
+            last_frame: Result | None = None
+            delivered: Result | None = None
 
             async def compute(ctx: Context, publish: Callable[[Result], None]) -> Any:
                 if "ctx" in signature.parameters:
@@ -121,15 +134,27 @@ class Query(Derived[T]):
                     # and close the generator before resolving dependent reads.
                     async with aclosing(func(**values)) as frames:
                         return deepcopy(await anext(frames, None))
+                nonlocal last_frame
                 last = None
                 async for item in func(**values):
                     ctx.cancel_token.raise_if_cancelled()
                     last = deepcopy(item)
-                    publish(Result(last, done=False))
+                    last_frame = Result(last, done=False)
+                    publish(last_frame)
                     await asyncio.sleep(0)  # A producer may yield without ever awaiting I/O.
                 return last
 
             def receive(result: Result) -> None:
+                nonlocal delivered
+                if stream_end is not None:
+                    if result.done:
+                        # The final mailbox write may replace a queued frame,
+                        # or follow its delivery. Only the latter is status-only.
+                        stream_end.set(stream_end.version + 1)
+                        if result.error is None and last_frame is not None and delivered is last_frame:
+                            return
+                    else:
+                        delivered = result
                 pulse.set(pulse.version + 1)
 
             ticket = jobs.start(
@@ -141,11 +166,11 @@ class Query(Derived[T]):
             self._active = ticket
             return ticket
 
-        request = Derived(start)
-        request.kind = "request"
+        self._request = Derived(start)
+        self._request.kind = "request"
 
         def snapshot() -> Result:
-            current_request = request()
+            current_request = self._request()
             pulse()
             return current_request.outcome
 
@@ -164,9 +189,23 @@ class Query(Derived[T]):
         self.owner.on_cleanup(self._stop)
         self.owner.on_suspend(self._suspend)
         self.owner.on_resume(self._resume)
-        self.loading = Derived(lambda: not status().done)
+        def loading() -> bool:
+            if stream_end is not None:
+                stream_end()
+                return not self._request().outcome.done
+            return not status().done
+
+        self.loading = Derived(loading)
         self.stale = Derived(lambda: status().stale)
-        self.error = Derived(lambda: str(exc) if (exc := status().error) else None)
+
+        def failure() -> str | None:
+            error = status().error
+            if error is None:
+                return None
+            report(error)
+            return public_message(error, french=screen.french)
+
+        self.error = Derived(failure)
 
     def __call__(self) -> T:
         snapshot = command_queries.get()
@@ -175,9 +214,9 @@ class Query(Derived[T]):
         # Async commands cannot touch the live graph from the worker loop.
         result = snapshot.get(self)
         if result is None or result.pending or result.stale:
-            raise ReactiveError("Query unavailable at command dispatch. Bind it to button args=.")
+            raise QueryUnavailable
         if result.error:
-            raise ReactiveError(str(result.error))
+            raise follow(ReactiveError(str(result.error)), trace(result.error), result.error)
         return cast(T, deepcopy(result.value))
 
     def data(self) -> T:
@@ -224,12 +263,54 @@ class Query(Derived[T]):
         self._restart()
 
     def _restart(self) -> None:
-        if self.owner.disposed:
-            return
-        if self.owner.suspended:
-            self._paused_in_flight = True
-            return
-        self._epoch.set(self._epoch.version + 1)
+        if not self.owner.disposed:
+            # Invalidate dependents immediately; suspended sinks still do not pull.
+            self._epoch.set(self._epoch.version + 1)
+
+
+def _command_snapshot(owner: Owner) -> dict[Query[Any], Result]:
+    """Capture immutable ticket outcomes without pulling queries or copying unused data."""
+    captured = {}
+    deferred: list[Derived[Any]] = []
+    for node in owner.runtime._nodes.values():
+        if not isinstance(node, Query) or node.owner.island != owner.island:
+            continue
+        # A completion can dirty the output after its last view disappears.
+        # The request, not the output, tracks changes to the ticket's inputs.
+        request = node._request
+        if node._paused_in_flight:
+            deferred.append(request)
+        # A failed turn can roll back the request but leave a newer ticket active.
+        elif (
+            node._active is not None
+            and request._value is node._active
+            and not request._dirty
+            and not request._stale
+        ):
+            captured[node] = node._active.outcome
+    if not deferred:
+        return captured
+
+    # Cancelling an in-flight read on suspend need not dirty its dependents
+    # until resume. Exclude only those readers, not the whole page.
+    unavailable = set(deferred)
+    while deferred:
+        readers = deferred.pop()._users - unavailable
+        unavailable.update(readers)
+        deferred.extend(readers)
+    return {node: result for node, result in captured.items() if node._request not in unavailable}
+
+
+class _QueryDecorator(Protocol):
+    @overload
+    def __call__(self, func: Callable[..., Awaitable[T]], /) -> Query[T]: ...
+
+    @overload
+    def __call__(self, func: Callable[..., T], /) -> Query[T]: ...
+
+
+class _StreamDecorator(Protocol):
+    def __call__(self, func: Callable[..., AsyncIterator[T]], /) -> Query[T]: ...
 
 
 @overload
@@ -248,7 +329,7 @@ def query(
     scope: Scope = "session",
     ttl: float | str = 0,
     stale_while_revalidate: float | str = 0,
-) -> Callable[[Callable[..., Awaitable[T] | T]], Query[T]]: ...
+) -> _QueryDecorator: ...
 
 
 def query(
@@ -261,6 +342,25 @@ def query(
     ttl: float | str = 0,
     stale_while_revalidate: float | str = 0,
 ) -> Any:
+    """Run a slow or blocking read in the background; the result is a signal.
+
+    Only the signals listed in inputs= are tracked, and they arrive as arguments: do not read
+    signals inside the function. def runs on a thread, async def on the event loop. A
+    parameter named ctx receives the p.Context. .loading, .stale and .error are signals, and
+    .refresh() runs it again. ttl= and scope= control reuse. With scope="global", sessions
+    in the same worker can share public results and ctx.user is anonymous. Invalidation
+    is not broadcast to other workers.
+
+    Example:
+
+        n = p.number("Units", 1, min=1)
+
+        @p.query(inputs={"n": n})
+        def price(n):
+            return n * 25
+
+        p.metric("Price", price)
+    """
     def decorate(fn: Callable[..., Any]) -> Query[Any]:
         return Query(
             fn,
@@ -279,10 +379,23 @@ def stream(func: Callable[..., AsyncIterator[T]], /) -> Query[T]: ...
 
 
 @overload
-def stream(*, inputs: Inputs | None = None) -> Callable[[Callable[..., AsyncIterator[T]]], Query[T]]: ...
+def stream(*, inputs: Inputs | None = None) -> _StreamDecorator: ...
 
 
 def stream(func: Callable[..., Any] | None = None, /, *, inputs: Inputs | None = None) -> Any:
+    """Like p.query for an async generator: each value it yields replaces the previous one.
+
+    Yield complete snapshots, not increments. An HTML export keeps the first value only.
+
+    Example:
+
+        @p.stream
+        async def progress():
+            yield "Reading"
+            yield "Done"
+
+        p.text(progress)
+    """
     def decorate(fn: Callable[..., Any]) -> Query[Any]:
         return Query(fn, inputs=inputs, stream=True)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
@@ -124,6 +125,7 @@ class PostgresResult(DirectResult):
         builder: ResultBuilder,
         convert: Callable[..., Any],
     ) -> PostgresResult:
+        ctx.cancel_token.raise_if_cancelled()
         # Keep the exported snapshot outside the normal query pool. Otherwise a
         # handful of idle tabs could starve their own page and export requests.
         root = await import_module("asyncpg").connect(dsn)
@@ -151,6 +153,16 @@ class PostgresResult(DirectResult):
                 raise ValueError("Remote row_key values must be unique and non-null.")
             self.base.rows = total
             ctx.cancel_token.raise_if_cancelled()
+            # Install the backstop before publishing the snapshot, in its own
+            # read-only transaction. Keep a stricter DBA setting unchanged.
+            limit_ms = min(math.ceil(min(builder.result_ttl, 2_147_484) * 1000) + 5_000, 2_147_483_647)
+            await root.execute(
+                "SELECT pg_catalog.set_config(name, $1, true) FROM pg_catalog.pg_settings "
+                "WHERE name = 'idle_in_transaction_session_timeout' "
+                "AND (setting::bigint = 0 OR setting::bigint > $2)",
+                str(limit_ms), limit_ms,
+            )
+            ctx.cancel_token.raise_if_cancelled()
             vars(asyncio.get_running_loop()).setdefault("_palier_snapshots", set()).add(
                 root
             )
@@ -161,23 +173,36 @@ class PostgresResult(DirectResult):
 
     def _dispose(self) -> None:
         if self.root is not None:
-            vars(asyncio.get_running_loop())["_palier_snapshots"].discard(self.root)
+            vars(asyncio.get_running_loop()).get("_palier_snapshots", set()).discard(
+                self.root
+            )
             self.root.terminate()
             self.root = None
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[Any]:
-        if self.root.is_closed():
+        if self.root is None or self.root.is_closed():
             raise Expired
         async with (
             self.pool.acquire() as con,
             con.transaction(isolation="repeatable_read", readonly=True),
         ):
             # The ID comes only from pg_export_snapshot and is validated above.
-            await con.execute(f"SET TRANSACTION SNAPSHOT '{self.snapshot}'")
+            # PG <= 17 reports 22023 (invalid_parameter_value), PG 18+ reports
+            # 42704 (undefined_object), and a mid-exit race reports 55000
+            # (object_not_in_prerequisite_state) once the source tx leaves ProcArray.
+            try:
+                await con.execute(f"SET TRANSACTION SNAPSHOT '{self.snapshot}'")
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) in {"22023", "42704", "55000"}:
+                    self.retire()
+                    raise Expired from exc
+                raise
             yield con
 
     async def resolve(self, reader: Reader) -> View:
+        if self.root is None or self.root.is_closed():
+            raise Expired
         token = view_key(reader.request)
         if token in self.cache:
             self.cache.move_to_end(token)

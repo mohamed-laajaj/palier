@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+MIN_PYARROW_SPEC = "pyarrow>=26.0.1"
 PEP723_RE = re.compile(
     r"(?m)^# /// (?P<type>[a-zA-Z0-9-]+)$\s(?P<content>(?:^#(| .*)$\s)+?)^# ///$"
 )
@@ -90,6 +91,26 @@ def parse_pep723(source: str) -> ScriptMetadata | None:
     )
 
 
+def _runtime_block(block: re.Match[str]) -> str:
+    """Resolve the runtime and script together. A uv --with overlay can hide an incompatible pin."""
+    body = _unprefix_content(block["content"])
+    parsed = tomllib.loads(body)
+    if "dependencies" not in parsed:
+        return block[0].replace("# /// script", f'# /// script\n# dependencies = ["{MIN_PYARROW_SPEC}"]', 1)
+    # Keep uv sources, markers and inline TOML intact. Only insert into the
+    # actual top-level array, not a lookalike in a comment or another table.
+    expected = [MIN_PYARROW_SPEC, *parsed["dependencies"]]
+    for opening in re.finditer(r"=[ \t]*\[", body):
+        pos = opening.end()
+        updated = body[:pos] + f'"{MIN_PYARROW_SPEC}", ' + body[pos:]
+        try:
+            if tomllib.loads(updated).get("dependencies") == expected:
+                return "# /// script\n" + "".join("# " + line for line in updated.splitlines(True)) + "# ///"
+        except tomllib.TOMLDecodeError:
+            continue
+    raise ValueError("Cannot add Palier's runtime dependency to the PEP 723 script.")
+
+
 @contextmanager
 def uv_launcher(script: Path, source: str, meta: ScriptMetadata) -> Iterator[Path | None]:
     """Let uv interpret its settings without executing the app."""
@@ -99,7 +120,7 @@ def uv_launcher(script: Path, source: str, meta: ScriptMetadata) -> Iterator[Pat
     # Keep path dependencies relative to the app. Copy only the metadata
     # comment, never the app body. Close the file before invoking uv on Windows.
     normalized = source.replace("\r\n", "\n").replace("\r", "\n")
-    block = next(m.group() for m in PEP723_RE.finditer(normalized) if m["type"] == "script")
+    block = _runtime_block(next(m for m in PEP723_RE.finditer(normalized) if m["type"] == "script"))
     launcher = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -135,11 +156,8 @@ def build_uv_command(
             raise ValueError("Inline tool.uv configuration requires a PEP 723 launcher.")
         if meta.requires_python:
             cmd.extend(["--python", meta.requires_python])
-        for dep in meta.dependencies:
+        for dep in (*meta.dependencies, MIN_PYARROW_SPEC):
             cmd.extend(["--with", dep])
-
-    if not any(re.match(r"^pyarrow(?=[\s\[<>=!~@;]|$)", dep, re.IGNORECASE) for dep in meta.dependencies):
-        cmd.extend(["--with", "pyarrow>=15"])
 
     cmd.extend(["--script", str(launcher)] if launcher else ["python", "-m", "palier.cli"])
     cmd.extend(["run", "--no-uv"])

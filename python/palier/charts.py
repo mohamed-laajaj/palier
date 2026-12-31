@@ -14,6 +14,7 @@ import pyarrow.compute as pc
 
 from .errors import PalierError
 from .tables import to_arrow
+from .validation import _numeric_scalar
 
 MAX_POINTS = 4000  # per series: beyond this a screen has no pixels left to show them
 MAX_GROUPS = 256
@@ -51,6 +52,8 @@ _NAMED_CSS_COLORS = frozenset({
 
 def _normalize_css_color(value: Any) -> str | None:
     """Return a normalized CSS color string if `value` is a CSS color / RGB tuple, else None."""
+    if isinstance(value, (list, tuple)):
+        value = [_numeric_scalar(c) for c in value]
     if isinstance(value, str):
         s = value.strip()
         if _HEX_COLOR_RE.match(s) or _FUNC_COLOR_RE.match(s) or s.lower() in _NAMED_CSS_COLORS:
@@ -58,7 +61,7 @@ def _normalize_css_color(value: Any) -> str | None:
         return None
     if (
         isinstance(value, (list, tuple)) and len(value) in (3, 4)
-        and all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in value)
+        and all(isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c) for c in value)
     ):
         rgb = value[:3]
         # Normalized floats in [0.0, 1.0] scale to [0, 255].
@@ -238,6 +241,7 @@ def chart_props(
     selection_keys: list[Any] | None = None, point_key: str | None = None, cadence: str | None = None,
 ) -> dict:
     table = to_arrow(data)
+    height, size = _numeric_scalar(height), _numeric_scalar(size)
     if x is None and _has_named_index(data):
         x = table.column_names[0]
     color_col, series_colors = _resolve_color_arg(table, color)
@@ -246,19 +250,19 @@ def chart_props(
     if mark == "scatter" and size is not None:
         if isinstance(size, (int, float)) and not isinstance(size, bool):
             if not math.isfinite(size) or size <= 0:
-                raise PalierError("scatter_chart() size must be a positive finite number or a numeric column name.")
+                raise PalierError("p.scatter() size must be a positive finite number or a numeric column name.")
             point_size = float(size)
         elif isinstance(size, str):
             size_col = size
         else:
-            raise PalierError("scatter_chart() size must be a positive finite number or a numeric column name.")
+            raise PalierError("p.scatter() size must be a positive finite number or a numeric column name.")
     if y is None:
         y = [n for n in table.column_names if n not in (x, color_col, size_col) and _numeric(table, n)]
     names = [y] if isinstance(y, str) else [str(n) for n in y]
     fields = [*names, *(name for name in (x, color_col, size_col, point_key) if name is not None)]
     _check(table, fields)
     if size_col is not None and not _numeric(table, size_col):
-        raise PalierError(f'scatter_chart() size column "{size_col}" must be numeric.')
+        raise PalierError(f'p.scatter() size column "{size_col}" must be numeric.')
     if table.num_rows == 0:
         empty_props: dict[str, Any] = {
             "mark": mark,

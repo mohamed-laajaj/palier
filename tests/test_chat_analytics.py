@@ -235,7 +235,7 @@ def test_lazy_tab_reopens_only_its_original_dataframe_snapshot(mount, library):
         assert len(app.screen._tables) == index
 
 
-def test_snapshot_cannot_enter_another_block_by_closure(mount):
+def test_snapshot_cannot_enter_another_block_by_closure(mount, error_detail):
     app, ops = mount("""
         import palier as p
         import pyarrow as pa
@@ -255,7 +255,7 @@ def test_snapshot_cannot_enter_another_block_by_closure(mount):
     """)
     _request(app, text="Show")
     assert len(app.screen._tables) == 1
-    error, = [o["props"]["body"] for o in ops if o.get("kind") == "error"]
+    error, = [error_detail(o) for o in ops if o.get("kind") == "error"]
     assert "explicitly" in error
     assert not app.screen.runtime.failure
 
@@ -310,7 +310,7 @@ def test_byte_eviction_keeps_summary_and_does_not_remount_on_new_data(mount, mon
     assert len([o for o in ops if o.get("kind") == "dataframe"]) == 1
 
 
-def test_blocks_reject_live_sources_even_via_implicit_lazy_collection(mount):
+def test_blocks_reject_live_sources_even_via_implicit_lazy_collection(mount, error_detail):
     app, ops = mount("""
         import palier as p
         import polars as pl
@@ -345,7 +345,7 @@ def test_blocks_reject_live_sources_even_via_implicit_lazy_collection(mount):
     _request(app, text="Question")
     assert _chat(app).exchange.status == "done"
     # The first block can retire before publication in a single batch.
-    errors = [o["props"]["body"] for o in ops if o.get("kind") == "error"]
+    errors = [error_detail(o) for o in ops if o.get("kind") == "error"]
     assert len(errors) >= 5 and all("chat block" in message for message in errors)
     assert not any(o.get("kind") in ("chart", "dataframe", "text") for o in ops)
     assert not app.screen.runtime.failure

@@ -43,9 +43,9 @@ Direct d.where(city=chart.selection) filters show their scope on tables, charts 
 Use agg="count" with y omitted to count categories. order="value" sorts bars descending, nulls last.
 A selectable table requires a unique row_key. p.download(data=t.filtered,...) uses its live sorted/search view.
 p.table: highlight=bar previews a local horizontal bar's x selection. remember_columns="app.table" stores hidden column names, never row values.
-SQL: install palier[duckdb], palier[postgres] or palier[bigquery]. Use p.data(p.sql.duckdb(...)) or a configured name.
+SQL: install palier[duckdb], palier[postgres] or palier[bigquery]. Use p.data(p.sql.duckdb(...)) or a name from palier.toml [warehouses.name] (driver, table); [sources] maps names to local files.
 SQL cache keywords: scope="session"|"user"|"global", ttl=0, swr=0 (seconds or "5m"). SQL d.refresh() invalidates.
-Use source policy= for restrictions. max_rows bounds each result, not warehouse processing or billing.
+Row rules: user_column (= user ID), role_column (one of the roles) in palier.toml, or policy=lambda user: {column: values} in p.sql.duckdb/postgres/bigquery, which ignore palier.toml. With a rule, anonymous gets no rows. Files and where() are not permissions. max_rows bounds each result, not warehouse processing or billing.
 Use p.table(sql_data, remote=True, row_key="id") for a paged result. CSV or single-sheet XLSX; 256 selected keys.
 remote="auto" uses a byte budget (max_local_bytes=16777216) before transfer. target_batch_bytes controls export frames.
 After result_ttl (default 300s), reconnecting or d.refresh() replaces expired SQL results and clears their selections.
@@ -59,7 +59,7 @@ p.component("local.mjs",props=signal): trusted mount(node,props,send). p.plotly 
 @p.query(inputs={"n":n}) decorates async def read(n,ctx). Only listed inputs are tracked; no signal reads from async code.
 For blocking I/O use def: threads are separate from SQL. Use SDK timeouts and ctx.cancel_token.wait(seconds) for backoff.
 Queries expose .loading, .stale, .error, .refresh(). Default scope=session; user needs trusted identity; global is PUBLIC (anonymous ctx.user).
-Reuse per worker/revision via ttl; stale_while_revalidate retains old data. Objects share by instance: cache_key only for equivalent clients.
+Reuse and invalidation stay in one worker, even for global scope. ttl controls reuse per revision; stale_while_revalidate retains old data. Objects share by instance: cache_key only for equivalent clients.
 @p.stream(inputs=...) wraps an async generator of complete snapshots. Unmounting releases owned subscriptions.
 Accepted @p.command(invalidates=[read]) writes survive navigation. p.button("Save",command=save,args=(n,)) binds the displayed value.
 Commands can read a ready q() at dispatch. For pending dependencies use args=(q,). Commands expose .pending, .error and .result. Use ctx.intent_id for durable idempotency in your DB transaction.
@@ -117,6 +117,12 @@ def accept(amount):
 p.metric("Offer", quote)
 p.button("Accept", command=accept, args=(quote,))
 p.text(p.derived(lambda: accept.result() or "Not accepted"))""",
+}
+
+TEMPLATE_EXTRAS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "quote": (),
+    "sales": (("data", "polars", 'python -m pip install "palier[data]"'),),
+    "async": (),
 }
 
 

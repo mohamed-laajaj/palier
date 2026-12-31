@@ -229,6 +229,12 @@ let escaped = 0;
 const scope = createFocusScope(dialog, {{ triggerEl: trigger, onEscape: () => {{ escaped += 1; }} }});
 assert.equal(doc.activeElement, b1);
 
+// Interior Tab must not rely on native checkbox focusability.
+assert.equal(b1.dispatch("keydown", {{ key: "Tab" }}).defaultPrevented, true);
+assert.equal(doc.activeElement, b2);
+b2.dispatch("keydown", {{ key: "Tab", shiftKey: true }});
+assert.equal(doc.activeElement, b1);
+
 // Shift+Tab from first wraps to last
 const stEv = b1.dispatch("keydown", {{ key: "Tab", shiftKey: true }});
 assert.equal(stEv.defaultPrevented, true);

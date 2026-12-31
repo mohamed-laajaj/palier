@@ -23,6 +23,7 @@ Inspired by `antt/docs/debug-only-checks.md`, every debug-only assertion in prod
 
 | File | Item | Count | Class | Worst case in release / python -O |
 | --- | --- | ---: | :---: | --- |
+| `python/palier/reactive/scheduler.py` | `Runtime._retry_guard` | 1 | B | This path already requires a live turn and an owner. With `retry=True`, `_guard_inputs` always returns a projection, even for an empty menu set. Optimized builds still recompute the choices and check the surviving reads. |
 | `python/palier/ui/results.py` | `DirectResult.pull` | 1 | A | With no export cursor, the next `anext(None)` raises TypeError before a batch can be returned. |
 | `python/palier/ui/remote_postgres.py` | `PostgresResult.open` | 1 | A | A missing key raises AttributeError in `_ident(None)` while building the count query. The non-null and uniqueness checks are unconditional. |
 | `python/palier/ui/remote_postgres.py` | `PostgresResult.resolve` | 1 | B | `_bind` rejects empty or unknown key names and `open` requires the key before publishing the result. A missing tie-breaker would fail identifier quoting when ordering the page. |

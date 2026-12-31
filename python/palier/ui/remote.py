@@ -8,6 +8,7 @@ from typing import Any
 
 from ..dataset import Selection
 from ..dataset.sql import Statement
+from ..diagnostics import Observer, observing, report, trace
 from ..reactive import Derived, State
 from ._filters import InvalidFilter
 from .jobs import Context
@@ -28,10 +29,11 @@ from .warehouse import Warehouse
 class RemoteReads:
     """One credit per stream. Only the worker loop touches readers, never a graph thread."""
 
-    def __init__(self, send: Callable[..., Any]) -> None:
+    def __init__(self, send: Callable[..., Any], observe: Observer | None = None) -> None:
         self.readers: dict[str, Reader] = {}
         self.busy: set[str] = set()
         self.send = send
+        self.observe = observe  # the loop is shared: it has no session of its own to report to
 
     async def close(self) -> None:
         readers, self.readers = self.readers, {}
@@ -83,11 +85,15 @@ class RemoteReads:
                 meta, blob = {"error": "xlsx_limit", "done": True}, b""
             except InvalidFilter:
                 meta, blob = {"error": "invalid_filter", "done": True}, b""
-            except Exception:  # noqa: BLE001 - do not leak SQL, local paths or credential details over HTTP
+            except Exception as exc:  # noqa: BLE001 - do not leak SQL, local paths or credential details over HTTP
+                with observing(self.observe):
+                    report(exc)
                 meta, blob = (
                     {"error": "Result unavailable or too large.", "done": True},
                     b"",
                 )
+                if failure := trace(exc):
+                    meta["reference"] = failure.reference
             if meta["done"]:
                 self.readers.pop(stream, None)
         finally:
@@ -121,7 +127,10 @@ def remote_table(
     if source.snapshot and source.statement is None:
         data.pin()
     if screen.exporting:
-        raise ValueError("Use a bounded .limit() table for an offline snapshot.")
+        raise ValueError(
+            'Offline HTML cannot use remote=True or remote="auto". Use p.table(data.limit(5000)) '
+            "without remote options. --max-table-rows only caps embedded rows, not the SQL query."
+        )
 
     def plan() -> Props:
         data._epoch()
@@ -152,7 +161,7 @@ def remote_table(
         ctx._cost["sql_queries"] = 1
         builder = ResultBuilder(
             ctx, row_key, budget, target, data._ordering, spool=spool,
-            usage=screen.jobs.bigquery,
+            usage=screen.jobs.bigquery, result_ttl=source.result_ttl,
             hidden=len(data._hidden) if source.dialect == "bigquery" or (source.dialect == "postgres" and row_key) else 0,
         )
         result = await stream(statement, ctx, builder)

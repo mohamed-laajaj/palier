@@ -18,6 +18,7 @@ from struct import pack
 from time import perf_counter_ns
 from typing import Any, Generic, TypeVar, cast
 
+from ..diagnostics import Failure, Refusal, follow, freeze_failure
 from .owner import Owner, ReactiveError, current_owner, evaluating
 
 T = TypeVar("T")
@@ -28,11 +29,36 @@ structural_reads: ContextVar[tuple[Owner, dict[Signal[Any], int]] | None] = Cont
 )
 # Only the synchronous command dispatcher may read without subscribing.
 command_runtime: ContextVar[Any] = ContextVar("palier_command_runtime", default=None)
+# Set while an async @p.command coroutine runs outside the session thread.
+async_command: ContextVar[bool] = ContextVar("palier_async_command", default=False)
 StructuralUpdate = Callable[[], Callable[[], None] | None]
+
+_SIGNAL_TEXT = (
+    "A signal is a reference, not a value. Pass it to an output, "
+    "read signal() inside @p.derived or @p.view, or use repr(signal) for debugging."
+)
+_ASYNC_COMMAND_READ = (
+    "An async @p.command cannot read live signals or state. "
+    "Pass values via p.button(..., args=(...)), read a ready @p.query with query(), "
+    "return a value for command.result, or use a synchronous @p.command."
+)
+_ASYNC_COMMAND_WRITE = (
+    "An async @p.command cannot mutate state. "
+    "Return a value to expose it via command.result, refresh reads with "
+    "@p.command(invalidates=[...]), or use a synchronous @p.command."
+)
+
+
+class ValuePending(Refusal, ReactiveError):
+    public = "This value is pending."
 
 
 class _Pending(BaseException):
     """Suspend a formula without falling into an application's except Exception."""
+
+
+class _LiveGuardRead(BaseException):
+    """Retry an effectful structural read outside a prospective menu snapshot."""
 
 
 def _same(before: object, after: object, depth: int = 0, budget: list[int] | None = None) -> bool:
@@ -74,7 +100,7 @@ class Signal(Generic[T]):
         self.version = 0
         self._value = value
         self._stale = False
-        self._error: Exception | None = None
+        self._error: tuple[Exception, Failure | None, BaseException | None] | None = None
         self._users: set[Derived[Any]] = set()
         self._sinks: dict[int, tuple[Owner, Callable[[], None], bool]] = {}
         self._structures: dict[int, tuple[Owner, StructuralUpdate]] = {}
@@ -91,6 +117,12 @@ class Signal(Generic[T]):
 
     def __bool__(self) -> bool:
         raise ReactiveError("A signal is a reference. Use signal() inside @derived.")
+
+    def __str__(self) -> str:
+        raise ReactiveError(_SIGNAL_TEXT)
+
+    def __format__(self, spec: str) -> str:
+        raise ReactiveError(_SIGNAL_TEXT)
 
     def __call__(self) -> T:
         reader = evaluating.get()
@@ -109,9 +141,22 @@ class Signal(Generic[T]):
                 ancestor = ancestor.parent
         elif reader is None and command_runtime.get() is self.owner.runtime:
             return self.peek()
+        elif async_command.get():
+            raise ReactiveError(_ASYNC_COMMAND_READ)
         else:
             raise ReactiveError("Use signal() inside @derived or @view, or signal.peek() for a snapshot.")
         owner._check_source(self.owner)
+        if reader is None and (turn := owner.runtime._turn) is not None and turn.rendering is not None:
+            view = turn.guard_choices.get(turn.rendering)
+            if turn.rendering not in turn.checked_guards and (view is not None or owner._domain_rules):
+                return owner.runtime._guard_read(self, view, lambda: self._read(inputs), owner)
+        return self._read(inputs)
+
+    def _guard_stamp(self) -> tuple[int, str, object]:
+        self._pull()
+        return self.version, self.status, self._value
+
+    def _read(self, inputs: dict[Signal[Any], int]) -> T:
         self._pull()
         inputs[self] = self.version
         if self._value is _PENDING:
@@ -120,6 +165,8 @@ class Signal(Generic[T]):
 
     def peek(self) -> T:
         """Read the committed snapshot. Never silently omit a dependency."""
+        if async_command.get():
+            raise ReactiveError(_ASYNC_COMMAND_READ)
         self.owner._check_live()
         self.owner._check_access()
         self.owner.runtime._check_thread()
@@ -127,20 +174,21 @@ class Signal(Generic[T]):
             raise ReactiveError("Use signal() instead of peek() inside @derived.")
         self._pull()
         if self._value is _PENDING:
-            raise ReactiveError("This value is pending.")
+            raise ValuePending
         return self._result()
 
     def _result(self) -> T:
         if self._error is not None:
+            error, incident, cause = self._error
             # Raising the cached instance attaches the reader's traceback to
             # it, pinning even disposed children and their captured payloads.
             try:
-                failure = copy(self._error)
+                failure = copy(error)
             except Exception:  # noqa: BLE001 - custom exceptions need not be copyable
-                failure = self._error
-            if failure is self._error:
-                raise ReactiveError(f"Calculation {self.id} failed.") from self._error
-            raise failure
+                failure = error
+            if failure is error:
+                failure, cause = ReactiveError(f"Calculation {self.id} failed."), error
+            raise follow(failure, incident, cause)
         return cast(T, self._value)
 
     def _pull(self) -> None:
@@ -154,7 +202,12 @@ class Signal(Generic[T]):
         if error is None and self._error is None and _same(self._value, value):
             return False
         self._value = value
-        self._error = error.with_traceback(None) if error is not None else None
+        # Bind the occurrence to this revision, including through rollback.
+        # Another formula may raise the same instance before our readers run.
+        if error is None:
+            self._error = None
+        else:
+            self._error = (error, freeze_failure(error), error.__cause__)
         self.version += 1
         return True
 
@@ -168,9 +221,18 @@ class Signal(Generic[T]):
 
 
 class State(Signal[T]):
+    """A signal you can write: read it with x(), write x.set(value) in a command.
+
+    p.state and the controls return one.
+    """
     def __init__(self, value: T) -> None:
         super().__init__(value)
         self._guards: list[tuple[Owner, Callable[[T], T]]] = []
+
+    def _pull(self) -> None:
+        runtime = self.owner.runtime
+        if (turn := runtime._turn) is not None and turn.previewing is not None:
+            runtime._project_choice(self, turn, turn.previewing)
 
     def _guard(self, check: Callable[[T], T]) -> None:
         owner = current_owner()
@@ -180,6 +242,8 @@ class State(Signal[T]):
         owner._bindings.callback(self._guards.remove, entry)
 
     def set(self, value: T) -> None:
+        if async_command.get():
+            raise ReactiveError(_ASYNC_COMMAND_WRITE)
         self.owner._check_live()
         self.owner._check_access()
         if command_runtime.get() is self.owner.runtime:
@@ -212,9 +276,16 @@ class Derived(Signal[T]):
         super()._release()
 
     def _pull(self) -> None:
+        turn = self.owner.runtime._turn
+        if turn is not None and turn.previewing is not None:
+            if self.kind not in ("derived", "options"):
+                raise _LiveGuardRead
+            if self not in turn.undo:
+                turn.remember(self)
+                self._dirty = True
         if not self._dirty:
             return
-        if (turn := self.owner.runtime._turn) is not None:
+        if turn is not None:
             turn.remember(self)
         path = self.owner.runtime._path
         if self in path:

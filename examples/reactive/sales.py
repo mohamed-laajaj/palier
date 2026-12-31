@@ -3,6 +3,7 @@ import palier as p
 french = p.locale().startswith("fr")
 
 p.page(title=("Ventes" if french else "Sales"), layout="wide")
+p.title("Ventes" if french else "Sales")
 sales = p.data("sales.csv")
 region = p.select(("Région" if french else "Region"), sales.distinct("region"))
 dataset_view = sales.where(region=region)

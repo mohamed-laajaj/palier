@@ -9,7 +9,23 @@ from typing import Any
 from ..reactive import Owner, ReactiveError, Signal, State
 from ..reactive.owner import current_owner
 from ..reactive.signal import _Pending, structural_reads
-from .screen import current, error_props
+from .screen import current
+
+
+class _RetryGuard(BaseException):
+    """Discard a provisional failed mount without emitting an incident."""
+
+
+def _render_guard(render: Callable[[], None], key: int, owner: Owner, reads: dict[Signal[Any], int]) -> None:
+    token = structural_reads.set((owner, reads))
+    try:
+        render()
+    except Exception:
+        if owner.runtime._retry_guard(key, owner, reads):
+            raise _RetryGuard from None
+        raise
+    finally:
+        structural_reads.reset(token)
 
 
 class _Branch:
@@ -37,11 +53,10 @@ class _Branch:
     def update(self) -> Callable[[], None] | None:
         if self.parent.disposed:
             return None  # An outer branch unmounted this listener in the same tick.
-        for source, version in self.reads.items():
-            source._pull()
-            if source.version != version:
-                self.discard()
-                return self.mount
+        runtime = self.parent.runtime
+        if runtime._guard_changed(self.key, self.child, self.reads):
+            self.discard()
+            return self.mount
         return None
 
     def mount(self) -> None:
@@ -53,14 +68,16 @@ class _Branch:
         try:
             try:
                 with screen.mount(self.parent, path=self.path) as self.child:
-                    token = structural_reads.set((self.child, self.reads))
-                    try:
-                        self.render()
-                    finally:
-                        structural_reads.reset(token)
+                    _render_guard(self.render, self.key, self.child, self.reads)
+            except _RetryGuard:
+                self.child = None
+                self.reads.clear()
+                self.parent.runtime.schedule_mount(self.key, self.mount)
+                return
             except (_Pending, Exception, SystemExit) as exc:  # noqa: BLE001 - replace only this branch
                 # A failed mount has already disposed all partial controls and
                 # jobs. Retain the live guard reads to allow a later recovery.
+                self.parent.runtime._abort_guard(self.key, self.reads)
                 waiting = isinstance(exc, _Pending)
                 if waiting and not any(s.status == "pending" and not s.owner.disposed for s in self.reads):
                     exc = ReactiveError("Declare the pending source above @view or pass it to a leaf.")
@@ -69,7 +86,7 @@ class _Branch:
                     if waiting:
                         screen.element("spinner", {"body": "Chargement…" if screen.french else "Loading…"})
                     else:
-                        screen.element("error", error_props(exc))
+                        screen.failure(exc)
             self.reads = {s: v for s, v in self.reads.items() if not s.owner.disposed}
             self.child.guards = tuple(s.id for s in self.reads)
             for source in self.reads:
@@ -93,6 +110,7 @@ class _RetainedPanel:
         self.key = next(self.parent.runtime._ids)
         self.position = self.screen.reserve()
         self.path = self.screen.recovery.identity("view", getattr(render, "__qualname__", "view"))
+        self.screen.recovery.unvisited.add(self.path + "/")
         self.parents = self.screen.parents.copy()
         self.parent._bindings.callback(self.discard)
 
@@ -110,16 +128,10 @@ class _RetainedPanel:
             self.child = None
 
     def discard(self) -> None:
+        self.screen.recovery.unvisited.discard(self.path + "/")
         self.active._structures.pop(self.key, None)
         self.parent._deferred_structures.pop(self.key, None)
         self._dispose_child()
-
-    def _reads_changed(self) -> bool:
-        for source, version in self.reads.items():
-            source._pull()
-            if source.version != version:
-                return True
-        return False
 
     def update(self) -> Callable[[], None] | None:
         if self.parent.disposed:
@@ -134,7 +146,8 @@ class _RetainedPanel:
             return None
         if self.child is None:
             return self.mount
-        if self.failed or self._reads_changed():
+        runtime = self.parent.runtime
+        if self.failed or runtime._guard_changed(self.key, self.child, self.reads):
             self._dispose_child()
             return self.mount
         if self.child._suspended and (turn := self.parent.runtime._turn) is not None:
@@ -149,18 +162,21 @@ class _RetainedPanel:
         if self.active.peek() != self.index:
             return
         screen = self.screen
+        screen.recovery.unvisited.discard(self.path + "/")
         old_prefix, old_parents = screen.prefix, screen.parents
         screen.prefix, screen.parents = self.position, self.parents.copy()
         self.failed = False
         try:
             try:
                 with screen.mount(self.parent, path=self.path) as self.child:
-                    token = structural_reads.set((self.child, self.reads))
-                    try:
-                        self.render()
-                    finally:
-                        structural_reads.reset(token)
+                    _render_guard(self.render, self.key, self.child, self.reads)
+            except _RetryGuard:
+                self.child = None
+                self.reads.clear()
+                self.parent.runtime.schedule_mount(self.key, self.mount)
+                return
             except (_Pending, Exception, SystemExit) as exc:  # noqa: BLE001 - replace only this branch
+                self.parent.runtime._abort_guard(self.key, self.reads)
                 waiting = isinstance(exc, _Pending)
                 if waiting and not any(s.status == "pending" and not s.owner.disposed for s in self.reads):
                     exc = ReactiveError("Declare the pending source above @view or pass it to a leaf.")
@@ -170,7 +186,7 @@ class _RetainedPanel:
                     if waiting:
                         screen.element("spinner", {"body": "Chargement…" if screen.french else "Loading…"})
                     else:
-                        screen.element("error", error_props(exc))
+                        screen.failure(exc)
             self.reads = {s: v for s, v in self.reads.items() if s is not self.active and not s.owner.disposed}
             self.child.guards = (self.active.id, *(s.id for s in self.reads))
             for source in self.reads:

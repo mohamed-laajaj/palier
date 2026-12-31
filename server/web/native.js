@@ -12,13 +12,17 @@ export class Views {
     this.pending = null;
     this.outgoing = [];
     this.sent = null;
+    this.sentValues = null;
   }
 
   receive(message, apply, reconnect) {
     const resync = (reason, report = false) => {
+      const queued = reason === "missing_receipt" && this.sentValues && !this.outgoing[0]?.__palier_popstate__
+        ? { ...this.sentValues, ...this.outgoing[0] }
+        : this.outgoing[0];
       this.reset(null);
       if (report) apply(message);
-      reconnect(reason);
+      reconnect(reason, queued);
     };
     const info = message.run;
     if (info?.native && (info.native.v !== 1 || info.rejected === "protocol_version"))
@@ -68,7 +72,10 @@ export class Views {
     if (!info.cancelled) this.pending.forEach(apply);
     this.pending = null;
     this.current = next;
-    if (next.event === this.sent) this.sent = null;
+    if (next.event === this.sent) {
+      this.sent = null;
+      this.sentValues = null;
+    }
     apply(message);
   }
 
@@ -92,6 +99,7 @@ export class Views {
     if (!values) return;
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
     this.sent = id;
+    this.sentValues = Object.keys(values).every(this.canReplay) ? { ...values } : null;
     write({...values, __palier_event__: {
       v: 1, generation: this.current.generation, base: this.current.revision, id,
     }});
@@ -265,8 +273,10 @@ export function inspectExecution(trace, elements) {
   shell.firstElementChild.textContent = fr ? "Pourquoi ce calcul ?" : "Why did this run?";
   const panel = shell.lastElementChild;
   const title = document.createElement("strong");
+  const count = (n, term) => n + " " + term + ((fr ? n > 1 : n !== 1) ? "s" : "");
+  const colon = fr ? " : " : ": ";
   const executed = trace.last.evaluated.length;
-  title.textContent = "Interaction " + trace.revision + " · " + executed + (fr ? " exécutions" : " executions");
+  title.textContent = "Interaction " + trace.revision + " · " + count(executed, fr ? "exécution" : "execution");
   const select = document.createElement("select");
   const names = new Map();
   const graph = document.createElement("section");
@@ -329,13 +339,12 @@ export function inspectExecution(trace, elements) {
     const bytes = n => new Intl.NumberFormat(fr ? "fr" : "en", {maximumFractionDigits: 1}).format(n / 1024);
     const detail = document.createElement("div");
     detail.className = "execution-cost";
-    const count = (n, term) => n + " " + term + ((fr ? n > 1 : n !== 1) ? "s" : "");
     const queries = fr
       ? `${count(work.aggregates,"mesure")} · ${count(work.aggregate_plans,"plan")} d’agrégation · ${count(work.scans,"scan")} de fichier`
       : `${count(work.aggregates,"measure")} · ${count(work.aggregate_plans,"aggregate plan")} · ${count(work.scans,"file scan")}`;
     const ipc = fr ? "Kio" : "KiB";
-    const transfer = `Python → Rust : ${bytes(work.worker_bytes)} ${ipc} · ` +
-      `Rust → ${fr ? "vue" : "view"} : ${bytes(work.browser_bytes)} ${ipc}`;
+    const transfer = `Python → Rust${colon}${bytes(work.worker_bytes)} ${ipc} · ` +
+      `Rust → ${fr ? "vue" : "view"}${colon}${bytes(work.browser_bytes)} ${ipc}`;
     detail.append(queries, document.createElement("br"), transfer);
     if (work.parquet_hits || work.parquet_joins) {
       const parquet = fr
@@ -350,7 +359,7 @@ export function inspectExecution(trace, elements) {
         : `${work.sql_queries} SQL · ${work.query_hits} cached · ${work.query_joins} joined · ${work.query_cancels} cancelled`;
       detail.append(document.createElement("br"), io);
       if (!trace.bigquery && (work.bytes_processed || work.bytes_billed)) {
-        detail.append(document.createElement("br"), "BigQuery : ", bytes(work.bytes_processed), ipc,
+        detail.append(document.createElement("br"), "BigQuery" + colon, bytes(work.bytes_processed), ipc,
           fr ? " traités · " : " processed · ", bytes(work.bytes_billed), ipc, fr ? " facturés" : " billed");
       }
     }

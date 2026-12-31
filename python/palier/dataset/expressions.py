@@ -49,26 +49,35 @@ class Predicate:
 
 
 def between(low: Any, high: Any = None) -> Predicate:
+    """Filter on an inclusive range: d.where(price=p.between(2, 8)).
+
+    Also takes one pair of bounds, or a signal holding one, such as a p.date range.
+    """
     return Predicate("between", (low,) if high is None else (low, high))
 
 
 def gt(value: Any) -> Predicate:
+    """Filter for values greater than value: d.where(price=p.gt(10)). value may be a signal."""
     return Predicate(">", (value,))
 
 
 def gte(value: Any) -> Predicate:
+    """Filter for values at least value: d.where(price=p.gte(10)). value may be a signal."""
     return Predicate(">=", (value,))
 
 
 def lt(value: Any) -> Predicate:
+    """Filter for values less than value: d.where(price=p.lt(10)). value may be a signal."""
     return Predicate("<", (value,))
 
 
 def lte(value: Any) -> Predicate:
+    """Filter for values at most value: d.where(price=p.lte(10)). value may be a signal."""
     return Predicate("<=", (value,))
 
 
 def ne(value: Any) -> Predicate:
+    """Filter for values other than value; p.ne(p.NULL) keeps the non-null rows."""
     return Predicate("<>", (value,))
 
 
@@ -104,6 +113,7 @@ class Expr:
 
 
 def col(name: str) -> Expr:
+    """A column inside d.with_columns, combined with + - * /: p.col("price") * p.col("quantity")."""
     if not isinstance(name, str) or not name:
         raise ValueError("Expected a column name.")
     return Expr("column", name)

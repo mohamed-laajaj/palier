@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_python_rust_cli_and_docs_share_the_release(capsys):
     python = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     rust = tomllib.loads((ROOT / "server/Cargo.toml").read_text(encoding="utf-8"))["package"]
-    assert python["version"] == rust["version"] == p.__version__ == "1.0.1"
+    assert python["version"] == rust["version"] == p.__version__ == "1.1.0"
     assert json.loads(guide(True))["version"] == p.__version__
     with pytest.raises(SystemExit) as result:
         main(["--version"])
@@ -42,10 +42,10 @@ def test_init_mounts_without_configuration_and_never_overwrites(name, tmp_path):
     assert "import palier as p" in source
     html, stats = export_html(source, str(path), strict=True)
     assert 'class="metric-value"' in html and stats["version"] == p.__version__
-    path.write_text("# user content")
+    path.write_text("# user content", encoding="utf-8")
     with pytest.raises(SystemExit) as result:
         main(args)
-    assert result.value.code == 2 and path.read_text() == "# user content"
+    assert result.value.code == 2 and path.read_text(encoding="utf-8") == "# user content"
 
 
 def test_readme_example_uses_public_signals(mount):
@@ -64,7 +64,7 @@ def test_old_environment_cannot_redirect_the_runtime(tmp_path, monkeypatch):
     script = tmp_path / "app.py"
     monkeypatch.setenv("PALIER_PROFILE", "legacy")
     monkeypatch.setenv("PALIER_EDIT", "1")
-    (tmp_path / "palier.toml").write_text('[sources]\nx = "sample.csv"')
+    (tmp_path / "palier.toml").write_text('[sources]\nx = "sample.csv"', encoding="utf-8")
     assert dict(load_project(script).sources) == {"x": "sample.csv"}
     html, stats = export_html("import palier as p\np.text('standalone')", str(script))
     assert "standalone" in html and stats["version"] == p.__version__

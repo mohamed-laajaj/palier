@@ -11,9 +11,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  qualify:
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_check: true
+
   build:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
@@ -24,17 +30,11 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check release tag
-        shell: python
-        run: |
-          import os, tomllib
-          from pathlib import Path
-          version = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]["version"]
-          if os.environ["GITHUB_REF_NAME"] != "v" + version:
-              raise SystemExit(f"Expected tag v{version}")
+        shell: bash
+        run: python tools/native/release_gate.py check-tag --tag "$GITHUB_REF_NAME"
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os != 'Linux'
       - uses: astral-sh/setup-uv@v7
-        if: runner.os != 'Linux'
       - name: Build native wheel from source archive
         if: runner.os != 'Linux'
         run: python tools/native/build_wheel.py
@@ -44,7 +44,7 @@ jobs:
           docker run --rm -i -v "$PWD:/project" -w /project \
             quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail <<'SCRIPT'
           export PATH="/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH"
-          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.95.0
           python -m pip install uv
           export AUDITWHEEL_PLAT=manylinux_2_28_x86_64
           python tools/native/build_wheel.py
@@ -52,41 +52,187 @@ jobs:
           auditwheel repair --plat "$AUDITWHEEL_PLAT" -w repaired dist/*.whl
           rm dist/*.whl
           mv repaired/*manylinux*.whl dist/
+          rmdir repaired
           SCRIPT
-      - name: Check distributions and install wheel
+      - name: Check final distributions and record same-SHA manifest
         shell: bash
         run: |
-          python -m pip install twine
+          set -euo pipefail
+          meta_dir="${RUNNER_TEMP}/release-meta"
+          mkdir -p "$meta_dir"
+          python tools/native/release_gate.py snapshot \
+            --dist dist \
+            --runner-os "$RUNNER_OS" \
+            --sha "$GITHUB_SHA" \
+            --tag "$GITHUB_REF_NAME" \
+            --out "${meta_dir}/precheck-${RUNNER_OS}.json"
+          python -m pip install twine "websockets>=14"
           python -m twine check --strict dist/*.whl dist/*.tar.gz
-          python -m pip install dist/*.whl
-          python -c "import palier"
+          python tools/native/third_party_notices.py --check-wheel dist/*.whl
+          options=(--report "${meta_dir}/wheel-check-${RUNNER_OS}.json")
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            python -m pip install playwright
+            python -m playwright install --with-deps chromium
+            options+=(--browser)
+          fi
+          python tools/native/check_wheel.py dist/*.whl "${options[@]}"
+          python tools/native/release_gate.py record \
+            --dist dist \
+            --runner-os "$RUNNER_OS" \
+            --sha "$GITHUB_SHA" \
+            --tag "$GITHUB_REF_NAME" \
+            --precheck "${meta_dir}/precheck-${RUNNER_OS}.json" \
+            --wheel-report "${meta_dir}/wheel-check-${RUNNER_OS}.json" \
+            --out "${meta_dir}/manifest-${RUNNER_OS}.json"
       - uses: actions/upload-artifact@v6
         with:
-          name: wheel-${{ runner.os }}
+          name: release-wheel-${{ runner.os }}
           path: dist/*.whl
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         if: runner.os == 'Linux'
         with:
-          name: source
+          name: release-source
           path: dist/*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-manifest-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/release-meta/precheck-${{ runner.os }}.json
+            ${{ runner.temp }}/release-meta/manifest-${{ runner.os }}.json
+            ${{ runner.temp }}/release-meta/wheel-check-${{ runner.os }}.json
+          if-no-files-found: error
+
+  stage:
+    needs: [qualify, build]
+    if: >-
+      ${{ needs.qualify.result == 'success'
+      && needs.build.result == 'success'
+      && needs.qualify.outputs.tested_sha == github.sha }}
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.promote.outputs.digest }}
+      bundle: ${{ steps.promote.outputs.bundle }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Download qualified release wheels
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-wheel-*
+          path: ${{ runner.temp }}/release-staged/distributions
+          merge-multiple: true
+      - name: Download qualified source distribution
+        uses: actions/download-artifact@v7
+        with:
+          name: release-source
+          path: ${{ runner.temp }}/release-staged/distributions
+      - name: Download release manifests
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-manifest-*
+          path: ${{ runner.temp }}/release-staged/manifests
+          merge-multiple: true
+      - name: Verify same-SHA qualification and promote exact bytes to dist/
+        id: promote
+        shell: bash
+        env:
+          QUALIFY_RESULT: ${{ needs.qualify.result }}
+          QUALIFY_SHA: ${{ needs.qualify.outputs.tested_sha }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/release-seal.sha256"
+          python tools/native/release_gate.py promote \
+            --staged "${RUNNER_TEMP}/release-staged/distributions" \
+            --manifests "${RUNNER_TEMP}/release-staged/manifests" \
+            --out dist \
+            --sha "$GITHUB_SHA" \
+            --tag "$GITHUB_REF_NAME" \
+            --qualify-result "$QUALIFY_RESULT" \
+            --qualify-sha "$QUALIFY_SHA" \
+            --build-result "$BUILD_RESULT" \
+            --report "${RUNNER_TEMP}/release-promotion.json" \
+            --seal-out "${RUNNER_TEMP}/release-seal.sha256"
+          digest=$(tr -d '\r\n' < "${RUNNER_TEMP}/release-seal.sha256")
+          re_sha256='^[0-9a-f]{64}$'
+          [[ "$digest" =~ $re_sha256 ]]
+          test -n "$GITHUB_RUN_ID"
+          test -n "$GITHUB_RUN_ATTEMPT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "bundle=qualified-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - name: Verify dist/ against the approved promotion seal before upload
+        shell: bash
+        env:
+          EXPECTED: ${{ steps.promote.outputs.digest }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s dotglob nullglob
+          re_sha256='^[0-9a-f]{64}$'
+          [[ "$EXPECTED" =~ $re_sha256 ]]
+          files=(dist/*)
+          linux=(dist/palier-*-py3-none-manylinux*.whl)
+          mac=(dist/palier-*-py3-none-macosx_*.whl)
+          win=(dist/palier-*-py3-none-win_amd64.whl)
+          source=(dist/palier-*.tar.gz)
+          test "${#files[@]}" -eq 4
+          for count in "${#linux[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
+            test "$count" -eq 1
+          done
+          for f in "${files[@]}"; do
+            test -f "$f" && test -s "$f" && test ! -L "$f" || exit 1
+          done
+          digest=$(sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1)
+          test "$digest" = "$EXPECTED"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.promote.outputs.bundle }}
+          path: dist/
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: stage
+    if: >-
+      ${{ needs.stage.result == 'success'
+      && needs.stage.outputs.digest != ''
+      && needs.stage.outputs.bundle != '' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
     steps:
+      # No checkout, package installation or project code in the OIDC-enabled job.
       - uses: actions/download-artifact@v7
         with:
+          name: ${{ needs.stage.outputs.bundle }}
           path: dist
-          merge-multiple: true
-      - name: Require all four distributions
+      - name: Require the exact files and bytes approved by stage
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.stage.outputs.digest }}
         run: |
-          test "$(ls dist/*.whl | wc -l)" -eq 3
-          test -f dist/*manylinux*.whl
-          test -f dist/*macosx*.whl
-          test -f dist/*win_amd64.whl
-          test -f dist/*.tar.gz
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s dotglob nullglob
+          re_sha256='^[0-9a-f]{64}$'
+          [[ "$EXPECTED" =~ $re_sha256 ]]
+          files=(dist/*)
+          linux=(dist/palier-*-py3-none-manylinux*.whl)
+          mac=(dist/palier-*-py3-none-macosx_*.whl)
+          win=(dist/palier-*-py3-none-win_amd64.whl)
+          source=(dist/palier-*.tar.gz)
+          test "${#files[@]}" -eq 4
+          for count in "${#linux[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
+            test "$count" -eq 1
+          done
+          for f in "${files[@]}"; do
+            test -f "$f" && test -s "$f" && test ! -L "$f" || exit 1
+          done
+          digest=$(sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1)
+          test "$digest" = "$EXPECTED"
       - uses: pypa/gh-action-pypi-publish@release/v1

@@ -7,7 +7,7 @@ import math
 from bisect import bisect_left
 from collections.abc import Callable
 from itertools import accumulate
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -19,18 +19,19 @@ from ..errors import PalierError
 from ..hashing import hash_source
 from ..reactive import Derived, Signal, State
 from ..tables import to_arrow
+from ..validation import _numeric_scalar
 from . import plot_plans as plans
-from .data import Chart, _chart_style, _target
+from .data import Chart, NumberSignal, TextSignal, _chart_style, _target
 from .screen import Props, current
 from .selection import Domain, linked
 from .warehouse import Warehouse
 
 
 def _mount(
-    data: Any, build: Callable[[Any], Domain], *, title: str | Signal[str] | None,
+    data: Any, build: Callable[[Any], Domain], *, title: str | TextSignal | None,
     select: str | tuple[str, str] | None, key: str | None, span: int | None,
     bind: State[Selection[Any]] | None, prepared: plans.Relation | None, interval: bool = False,
-    y_ref: float | Signal[float] | None = None, label: str | None = None,
+    y_ref: float | NumberSignal | None = None, label: str | None = None,
 ) -> Chart | None:
     dataset = isinstance(data, (Dataset, Warehouse))
     # Read the reduced view, but always link back to the original relation.
@@ -90,12 +91,34 @@ def _mount(
     return Chart(selection, source, screen, ident, None, filtered)
 
 
+@overload
+def scatter(
+    data: Dataset | Warehouse, *, x: str, y: str, color: str | None = ..., size: str | float | None = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    zoom_group: str | None = ..., span: int | None = ...,
+    format: str | None = ..., unit: str | None = ...,
+    y_ref: float | NumberSignal | None = ..., label: str | None = ...,
+    select: str, bind: State[Selection[Any]] | None = ...,
+) -> Chart: ...
+
+
+@overload
+def scatter(
+    data: Any, *, x: str, y: str, color: str | None = ..., size: str | float | None = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    zoom_group: str | None = ..., span: int | None = ...,
+    format: str | None = ..., unit: str | None = ...,
+    y_ref: float | NumberSignal | None = ..., label: str | None = ...,
+    select: None = ..., bind: None = ...,
+) -> None: ...
+
+
 def scatter(
     data: Any, *, x: str, y: str, color: str | None = None, size: str | float | None = None,
-    title: str | Signal[str] | None = None, height: int = 300, key: str | None = None,
+    title: str | TextSignal | None = None, height: int = 300, key: str | None = None,
     zoom_group: str | None = None, span: int | None = None,
     format: str | None = None, unit: str | None = None,
-    y_ref: float | Signal[float] | None = None, label: str | None = None,
+    y_ref: float | NumberSignal | None = None, label: str | None = None,
     select: str | None = None, bind: State[Selection[Any]] | None = None,
 ) -> Chart | None:
     """One point per observation; select names a unique identifier, not the x coordinate."""
@@ -151,18 +174,37 @@ def _categories(table: Any, x: str, select: str | None, *, original: str | None 
 
 
 def _base(mark: str, x: str, y: str, height: int, style: Props, keys: list[Any], values: list[Any]) -> Props:
-    return dict(mark=mark, x_label=x, y_label=y, x_kind="category", height=height,
+    return dict(mark=mark, x_label=x, y_label=y, x_kind="category", height=_numeric_scalar(height),
                 x=[_plain(k) for k in keys], series=[{"name": y, "values": values}], **style)
+
+
+@overload
+def waterfall(
+    data: Dataset | Warehouse, *, x: str, y: str, start: float = ..., start_label: str | None = ...,
+    end_label: str | None = ..., format: str | None = ..., unit: str | None = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ..., span: int | None = ...,
+    select: str, bind: State[Selection[Any]] | None = ...,
+) -> Chart: ...
+
+
+@overload
+def waterfall(
+    data: Any, *, x: str, y: str, start: float = ..., start_label: str | None = ...,
+    end_label: str | None = ..., format: str | None = ..., unit: str | None = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ..., span: int | None = ...,
+    select: None = ..., bind: None = ...,
+) -> None: ...
 
 
 def waterfall(
     data: Any, *, x: str, y: str, start: float = 0, start_label: str | None = None, end_label: str | None = None,
-    format: str | None = None, unit: str | None = None, title: str | Signal[str] | None = None,
+    format: str | None = None, unit: str | None = None, title: str | TextSignal | None = None,
     height: int = 300, key: str | None = None, span: int | None = None,
     select: str | None = None, bind: State[Selection[Any]] | None = None,
 ) -> Chart | None:
     """Signed movements in source order. Opening and closing balances are not movements."""
     style = _chart_style(format, unit)
+    start = _numeric_scalar(start)
     if type(start) not in (int, float) or not math.isfinite(start):
         raise ValueError("start must be finite.")
     fr = current().french
@@ -189,13 +231,32 @@ def waterfall(
     return _mount(data, build, prepared=prepared, title=title, select=select, bind=bind, key=key, span=span)
 
 
+@overload
+def bullet(
+    data: Dataset | Warehouse, *, x: str, y: str, target: str | float, format: str | None = ...,
+    unit: str | None = ..., title: str | TextSignal | None = ..., height: int = ...,
+    key: str | None = ..., span: int | None = ...,
+    select: str, bind: State[Selection[Any]] | None = ...,
+) -> Chart: ...
+
+
+@overload
+def bullet(
+    data: Any, *, x: str, y: str, target: str | float, format: str | None = ...,
+    unit: str | None = ..., title: str | TextSignal | None = ..., height: int = ...,
+    key: str | None = ..., span: int | None = ...,
+    select: None = ..., bind: None = ...,
+) -> None: ...
+
+
 def bullet(
     data: Any, *, x: str, y: str, target: str | float, format: str | None = None, unit: str | None = None,
-    title: str | Signal[str] | None = None, height: int = 260, key: str | None = None, span: int | None = None,
+    title: str | TextSignal | None = None, height: int = 260, key: str | None = None, span: int | None = None,
     select: str | None = None, bind: State[Selection[Any]] | None = None,
 ) -> Chart | None:
     """Compare actual amounts to a target column or a fixed target on a common scale."""
     style = _chart_style(format, unit)
+    target = _numeric_scalar(target)
     if not isinstance(target, str) and (type(target) not in (int, float) or not math.isfinite(target)):
         raise ValueError("target must be finite or a numeric column name.")
     name = target if isinstance(target, str) else ("Objectif" if current().french else "Target")
@@ -214,9 +275,27 @@ def bullet(
     return _mount(data, build, prepared=prepared, title=title, select=select, bind=bind, key=key, span=span)
 
 
+@overload
+def heatmap(
+    data: Dataset | Warehouse, *, x: str, y: str, value: str, agg: Literal["sum", "mean"] = ...,
+    format: str | None = ..., unit: str | None = ..., title: str | TextSignal | None = ...,
+    height: int = ..., key: str | None = ..., span: int | None = ...,
+    select: tuple[str, str], bind: State[Selection[Any]] | None = ...,
+) -> Chart: ...
+
+
+@overload
+def heatmap(
+    data: Any, *, x: str, y: str, value: str, agg: Literal["sum", "mean"] = ...,
+    format: str | None = ..., unit: str | None = ..., title: str | TextSignal | None = ...,
+    height: int = ..., key: str | None = ..., span: int | None = ...,
+    select: None = ..., bind: None = ...,
+) -> None: ...
+
+
 def heatmap(
     data: Any, *, x: str, y: str, value: str, agg: Literal["sum", "mean"] = "sum",
-    format: str | None = None, unit: str | None = None, title: str | Signal[str] | None = None,
+    format: str | None = None, unit: str | None = None, title: str | TextSignal | None = None,
     height: int = 300, key: str | None = None, span: int | None = None,
     select: tuple[str, str] | None = None, bind: State[Selection[Any]] | None = None,
 ) -> Chart | None:
@@ -249,12 +328,29 @@ def heatmap(
     return _mount(data, build, prepared=prepared, title=title, select=select, bind=bind, key=key, span=span)
 
 
+@overload
+def histogram(
+    data: Dataset | Warehouse, *, x: str, bins: int = ..., format: str | None = ..., unit: str | None = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ..., span: int | None = ...,
+    select: str, bind: State[Selection[Any]] | None = ...,
+) -> Chart: ...
+
+
+@overload
+def histogram(
+    data: Any, *, x: str, bins: int = ..., format: str | None = ..., unit: str | None = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ..., span: int | None = ...,
+    select: None = ..., bind: None = ...,
+) -> None: ...
+
+
 def histogram(
     data: Any, *, x: str, bins: int = 12, format: str | None = None, unit: str | None = None,
-    title: str | Signal[str] | None = None, height: int = 300, key: str | None = None, span: int | None = None,
+    title: str | TextSignal | None = None, height: int = 300, key: str | None = None, span: int | None = None,
     select: str | None = None, bind: State[Selection[Any]] | None = None,
 ) -> Chart | None:
     """Equal-width bins [left, right), including the maximum in the last bin."""
+    bins = _numeric_scalar(bins)
     if type(bins) is not int or not 1 <= bins <= 200 or select not in (None, x):
         raise ValueError("Use 1 to 200 bins and select=x.")
     style = _chart_style(format, unit)
@@ -287,7 +383,18 @@ def histogram(
                 cuts = [bisect_left(ordered, edge, key=lambda a: _plain(a.as_py())) for edge in edges[1:-1]]
                 counts = [b - a for a, b in zip([0, *cuts], [*cuts, len(ordered)], strict=True)]
         keys = [(edges[i], edges[i + 1], i == len(counts) - 1) for i in range(len(counts))]
-        labels = [f"[{a} ; {b}{']' if last else '['}" for a, b, last in keys]
+        # Shorten display tails only when boundaries remain distinguishable.
+        # The numeric edges and selection keys above stay exact.
+        step = abs(edges[-1] - edges[0]) / len(counts) if counts else 0
+        digits = max(2, min(10, 1 - math.floor(math.log10(step)))) if 0 < step < math.inf else 2
+        names = [
+            str(edge) if isinstance(edge, int) or 0 < abs(edge) < 10**-digits
+            else f"{edge:.{digits}f}".rstrip("0").rstrip(".")
+            for edge in edges
+        ]
+        if len(set(names)) != len(set(edges)):
+            names = [str(edge) for edge in edges]
+        labels = [f"[{names[i]} ; {names[i + 1]}{']' if last else '['}" for i, (_, _, last) in enumerate(keys)]
         props = _base("histogram", x, "Effectif" if fr else "Count", height, {}, labels, counts)
         props.update(edges=edges, bin_style=style, excluded=excluded)
         return Domain(props, keys)

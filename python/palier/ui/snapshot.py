@@ -27,9 +27,20 @@ def _control_value(element: Props, raw: list[str]) -> Any:
     if kind in ("selectbox", "text_input", "text_area", "date_input"):
         return value
     if kind in ("toggle", "number_input", "slider"):
-        return json.loads(value)
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError as exc:
+            expected = "true or false" if kind == "toggle" else "a JSON number"
+            raise ValueError(f"invalid {kind} value {value!r}; expected {expected}.") from exc
     if kind == "tabs" and "active_index" in element["props"]:
-        return element["props"]["labels"].index(value)
+        labels = element["props"]["labels"]
+        if value not in labels:
+            target = "page" if element["props"].get("navigation") else "tab"
+            shown = ", ".join(repr(label) for label in labels[:8])
+            if len(labels) > 8:
+                shown += f", ... ({len(labels)} total)"
+            raise ValueError(f"unknown {target} {value!r}; expected one of: {shown}.")
+        return labels.index(value)
     raise ValueError("Expected a keyed input or lazy tab, never a command.")
 
 
@@ -79,7 +90,30 @@ def capture(
         for key, raw in (parameters or {}).items():
             ident = "k:" + key
             if ident not in elements:
-                raise ValueError(f"Unknown control for --param: {key!r}.")
+                available = sorted(
+                    eid[2:]
+                    for eid, el in elements.items()
+                    if eid.startswith("k:")
+                    and el["kind"]
+                    in (
+                        "selectbox",
+                        "multiselect",
+                        "text_input",
+                        "text_area",
+                        "date_input",
+                        "date_range",
+                        "toggle",
+                        "number_input",
+                        "slider",
+                        "tabs",
+                    )
+                )
+                hint = (
+                    f" Available keyed controls: {', '.join(repr(k) for k in available[:8])}."
+                    if available
+                    else ""
+                )
+                raise ValueError(f"Unknown control for --param: {key!r}.{hint}")
             try:
                 changes = app.prepare({ident: _control_value(elements[ident], raw)})
             except ValueError as exc:

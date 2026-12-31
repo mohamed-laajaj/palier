@@ -12,7 +12,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 from uuid import uuid4
 
+from .._cleanup import finish_all
 from ..chat_store import ChatStore
+from ..diagnostics import report, trace
 from ..reactive import Derived, Owner, Signal, State
 from ..reactive.owner import current_owner
 from ..reactive.signal import _Pending
@@ -22,7 +24,7 @@ from ._chat_run import ChatBlock, ChatTurn, Item, Output
 from .extras import UploadedFile
 from .jobs import Context, Jobs, Result
 from .recovery import PackedLimitError
-from .screen import Screen, current, error_props
+from .screen import Screen, current
 
 if TYPE_CHECKING:
     from ._chat_history import History
@@ -50,6 +52,7 @@ class Exchange:
     parts: list[dict[str, Any]] = field(default_factory=list)
     sources: list[Source] = field(default_factory=list)
     filenames: list[str] = field(default_factory=list)
+    reference: str = ""  # the journal line behind a failed answer
 
 
 @dataclass
@@ -112,6 +115,7 @@ class ChatHub:
         self._active: dict[str, Output] = {}
         self._lock = threading.Lock()
         self._mounts: list[tuple[Conversation, ChatBlock, str, int]] = []
+        self.references: dict[str, str] = {}  # proposal -> the journal line behind its failed command
 
     def wake(self) -> None:
         if not self.ready.is_set():
@@ -150,7 +154,8 @@ class ChatHub:
                         output.status = "failed"
                         if output.ticket:
                             output.ticket.cancel()
-                except JournalFull:
+                except JournalFull as exc:
+                    chat.failed(exc)
                     output.status = "failed"
                     if output.ticket:
                         output.ticket.cancel()
@@ -181,13 +186,14 @@ class ChatHub:
         item.chat.freeze(slot, item.exchange.run)
 
     def close(self) -> None:
-        self.journal.settle(failed=True)
-        for chat in (*self.chats.values(), *self.hidden.values()):
-            chat.clear(closing=True)
-        self.hidden.clear()
-        self.jobs.close()
-        self._mounts.clear()
-        self.live.clear()
+        with finish_all() as step:
+            step(self.journal.settle, failed=True)
+            for chat in (*self.chats.values(), *self.hidden.values()):
+                step(chat.clear, closing=True)
+            self.hidden.clear()
+            step(self.jobs.close)
+            self._mounts.clear()
+            self.live.clear()
 
 
 class Conversation:
@@ -214,7 +220,15 @@ class Conversation:
     def exchange(self) -> Exchange:
         return self.entries[-1]
 
+    def failed(self, error: BaseException) -> None:
+        """The reader only sees that the answer failed. Say which journal line tells why."""
+        report(error)
+        if failure := trace(error):
+            self.exchange.reference = failure.reference
+
     def event(self, op: str, **fields: Any) -> None:
+        if op == "chat_decision" and (reference := self.hub.references.pop(fields["proposal_id"], "")):
+            fields["reference"] = reference
         if self.hidden:
             return
         self.seq += 1
@@ -231,8 +245,9 @@ class Conversation:
         if self.history and not self.conflict:
             try:
                 self.history.save(self)
-            except Exception:  # noqa: BLE001 - stop publishing a conflicted or unrecordable answer
+            except Exception as exc:  # noqa: BLE001 - stop publishing a conflicted or unrecordable answer
                 self.conflict = True
+                self.failed(exc)
         if self.outbox is not None:
             pending, self.outbox = self.outbox, None
             if self.conflict:
@@ -258,7 +273,8 @@ class Conversation:
         if status != "done":
             for receipt in entry.actions.values():
                 receipt.expire()
-        self.event("chat_end", status=status)
+        reference = {"reference": entry.reference} if status == "failed" and entry.reference else {}
+        self.event("chat_end", status=status, **reference)
         self.output = None
 
     def release(self, exchange: Exchange | None = None) -> None:
@@ -404,7 +420,12 @@ class Conversation:
                 await output.produce(handler, ChatTurn(question, messages, ctx, renderers, output, files),
                                      captured, timeout, worker=worker)
 
-            output.ticket = self.hub.jobs.start(compute, output.finish, user_async=asynchronous)
+            def finish(result: Result) -> None:
+                output.finish(result)
+                if result.error and output.status == "failed" and not output.stopped.is_set():
+                    self.failed(result.error)
+
+            output.ticket = self.hub.jobs.start(compute, finish, user_async=asynchronous)
             with self.hub._lock:
                 self.hub._active[self.id] = output
 
@@ -471,7 +492,7 @@ class Conversation:
                     with screen.mount(owner, path=slot):
                         block._mount(slot)
                 except (Exception, SystemExit) as exc:  # noqa: BLE001 - render only this block's error
-                    screen.element("error", error_props(exc))
+                    screen.failure(exc)
         finally:
             screen.prefix, screen.parents = old
 
@@ -539,7 +560,8 @@ class ChatView:
             values = {name: signal() for name, signal in self.inputs.items()}
         except _Pending:
             return "loading"
-        except Exception:  # noqa: BLE001 - keep the draft even on a failed dependency
+        except Exception as exc:  # noqa: BLE001 - keep the draft even on a failed dependency
+            report(exc)
             return "unavailable"
         if any(signal._stale for signal in self.inputs.values()):
             return "loading"

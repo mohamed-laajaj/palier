@@ -95,11 +95,11 @@ def test_shared_typed_key_across_page_unmount_and_reordering(mount, kind):
         ('p.bar(p.data([{"x":1,"y":1}]),x="x",y="y",select="x",bind=p.Selection())', "writable"),
     ],
 )
-def test_bad_navigation_and_selection_contracts(mount, expr, message):
+def test_bad_navigation_and_selection_contracts(mount, error_detail, expr, message):
     if "p.data" in expr:
         pytest.importorskip("polars")
     _, ops = mount("import palier as p\ndef home(): pass\n" + expr)
-    assert any(op.get("kind") == "error" and message in op["props"]["body"] for op in ops), ops
+    assert any(op.get("kind") == "error" and message in error_detail(op) for op in ops), ops
 
 
 def test_snapshot_names_only_the_exported_page(tmp_path):

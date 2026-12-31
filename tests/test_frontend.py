@@ -25,9 +25,13 @@ def test_every_asset_the_page_asks_for_is_served(live_server):  # noqa: F811
     policy = headers["Content-Security-Policy"]
     assert "font-src 'self'" in policy and "script-src 'self';" in policy
 
-    wanted = set(re.findall(r'(?:src|href)="(/[^"]+)"', page.decode()))
-    wanted |= set(re.findall(r'url\("(/[^"]+)"\)', (WEB / "style.css").read_text()))
-    wanted |= {f"/{name}" for js in WEB.glob("*.js") for name in re.findall(r'from "\./([^"]+)"', js.read_text())}
+    wanted = set(re.findall(r'(?:src|href)="(/[^"]+)"', page.decode("utf-8")))
+    wanted |= set(re.findall(r'url\("(/[^"]+)"\)', (WEB / "style.css").read_text(encoding="utf-8")))
+    wanted |= {
+        f"/{name}"
+        for js in WEB.glob("*.js")
+        for name in re.findall(r'from "\./([^"]+)"', js.read_text(encoding="utf-8"))
+    }
     assert {"/theme.js", "/layout.js", "/fonts/geist.woff2"} <= wanted
 
     for path in sorted(wanted):
@@ -92,3 +96,99 @@ def test_number_steps_stay_exact_and_within_bounds(value, direction, field, expe
 )
 def test_dates_are_named_by_what_they_stand_for(dates, expected):
     assert _layout(f"layout.dateGrain({json.dumps(dates)})") == expected
+
+
+def test_utf8_sources_and_exports_succeed_under_cp1252_and_crlf(monkeypatch, tmp_path):
+    """Test helpers and source scans must specify UTF-8 explicitly rather than relying on locale."""
+    import ast
+
+    from palier.export import export_script_to_html
+
+    root = Path(__file__).resolve().parents[1]
+    examples = root / "examples" / "reactive"
+
+    # Guard the Windows-affected test modules and Studio checks against implicit-encoding text IO.
+    guarded = (
+        "tests/test_billing_comparison.py",
+        "tests/test_frontend.py",
+        "tests/test_reactive_export.py",
+        "tests/test_revenue_analysis.py",
+        "tests/test_studio.py",
+        "tools/studio/checks.py",
+    )
+    missing: list[str] = []
+    for rel in guarded:
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+        for stmt in tree.body:
+            if (
+                rel == "tests/test_frontend.py"
+                and isinstance(stmt, ast.FunctionDef)
+                and stmt.name == "test_utf8_sources_and_exports_succeed_under_cp1252_and_crlf"
+            ):
+                continue
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    method = node.func.attr
+                    if method not in {"read_text", "write_text"}:
+                        continue
+                    idx = 0 if method == "read_text" else 1
+                    enc = node.args[idx] if len(node.args) > idx else next(
+                        (kw.value for kw in node.keywords if kw.arg == "encoding"), None
+                    )
+                    if enc is None or (isinstance(enc, ast.Constant) and enc.value is None):
+                        missing.append(f"{rel}:{node.lineno}:{method}")
+    assert not missing, f"Implicit locale encoding in: {missing}"
+
+    # Materialize CRLF copies of the UTF-8 assets and example scripts that fail under cp1252.
+    crlf_dir = tmp_path / "crlf"
+    crlf_dir.mkdir()
+    for src in (
+        WEB / "dom.js",
+        WEB / "native.js",
+        WEB / "widgets.js",
+        WEB / "style.css",
+        examples / "billing_comparison.py",
+        examples / "revenue_investigation.py",
+        examples / "retail.py",
+    ):
+        raw = src.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        (crlf_dir / src.name).write_bytes(raw)
+    (crlf_dir / "retail.csv").write_bytes((examples / "retail.csv").read_bytes())
+
+    orig_read = Path.read_text
+    orig_write = Path.write_text
+
+    def cp1252_read(self, encoding=None, errors=None, **kw):
+        return orig_read(self, encoding=encoding if encoding else "cp1252", errors=errors, **kw)
+
+    def cp1252_write(self, data, encoding=None, errors=None, newline=None):
+        return orig_write(self, data, encoding=encoding if encoding else "cp1252", errors=errors, newline=newline)
+
+    monkeypatch.setattr(Path, "read_text", cp1252_read)
+    monkeypatch.setattr(Path, "write_text", cp1252_write)
+
+    # Opposite witness: implicit cp1252 decoding breaks these exact CRLF files.
+    with pytest.raises(UnicodeDecodeError):
+        (crlf_dir / "dom.js").read_text()
+    with pytest.raises(UnicodeDecodeError):
+        (crlf_dir / "revenue_investigation.py").read_text()
+    assert "×" not in (crlf_dir / "billing_comparison.py").read_text()
+
+    # Portable explicit UTF-8 reads decode every CRLF asset and preserve non-ASCII symbols.
+    imports = {
+        name
+        for js in crlf_dir.glob("*.js")
+        for name in re.findall(r'from "\./([^"]+)"', js.read_text(encoding="utf-8"))
+    }
+    assert "dom.js" in imports
+    assert "×" in (crlf_dir / "billing_comparison.py").read_text(encoding="utf-8")
+    assert "revenue_analysis" in (crlf_dir / "revenue_investigation.py").read_text(encoding="utf-8")
+
+    # Product export on a CRLF script succeeds under cp1252 default without PYTHONUTF8=1.
+    pytest.importorskip("polars")
+    out = crlf_dir / "retail.html"
+    meta = export_script_to_html(crlf_dir / "retail.py", out, strict=True)
+    assert meta["charts"] == 2 and not meta["warnings"]
+    with pytest.raises(UnicodeDecodeError):
+        out.read_text()
+    assert "94,943.00\u00a0€" in out.read_text(encoding="utf-8")

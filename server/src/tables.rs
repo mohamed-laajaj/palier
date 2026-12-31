@@ -1161,7 +1161,7 @@ impl XlsxWriter {
             )));
         }
         let schema = view.batch.schema();
-        let options = FormatOptions::default();
+        let options = FormatOptions::default().with_display_error(false);
         let mut columns = Vec::with_capacity(ncols);
         let mut scratch = String::new();
         // Preflight the selected view before sending HTTP headers. Numeric and
@@ -1174,12 +1174,18 @@ impl XlsxWriter {
             let mut width = CellWidth::default();
             width.write_str(schema.field(c).name()).map_err(|_| invalid(1))?;
             let reader = ColumnReader::from_array(array.as_ref(), &options);
-            if let ColumnReader::FallbackError(error) = &reader {
+            // Dictionaries may hide text or a formatter failure. Inspect only the
+            // values referenced by the projection, not the whole backing pool.
+            let mut leaf = &reader;
+            while let ColumnReader::Dictionary(_, values) = leaf {
+                leaf = values;
+            }
+            if let ColumnReader::FallbackError(error) = leaf {
                 return Err(ArrowError::InvalidArgumentError(error.clone()));
             }
             let nulls = array.logical_nulls();
             let sample = view.rows.min(100);
-            let limit = match reader {
+            let limit = match leaf {
                 ColumnReader::Utf8(_) | ColumnReader::LargeUtf8(_) | ColumnReader::Utf8View(_)
                 | ColumnReader::FormattedText(_) => view.rows,
                 _ => sample,
@@ -1189,18 +1195,33 @@ impl XlsxWriter {
                 if nulls.as_ref().is_some_and(|nb| nb.is_null(row)) {
                     continue;
                 }
+                let mut cell = &reader;
+                let mut row = row;
+                while let ColumnReader::Dictionary(keys, values) = cell {
+                    row = keys.integer(row).and_then(|k| usize::try_from(k).ok())
+                        .ok_or_else(|| ArrowError::InvalidArgumentError("Invalid dictionary key".into()))?;
+                    cell = values;
+                }
                 let mut measured = CellWidth::default();
-                let text = match &reader {
+                let text = match cell {
                     ColumnReader::Utf8(a) => a.value(row),
                     ColumnReader::LargeUtf8(a) => a.value(row),
                     ColumnReader::Utf8View(a) => a.value(row),
                     ColumnReader::FormattedText(fmt) => {
-                        write!(measured, "{}", fmt.value(row)).map_err(|_| invalid(pos + 2))?;
+                        // Never present Arrow's display error as an exported value.
+                        if write!(measured, "{}", fmt.value(row)).is_err() {
+                            if measured.0 > XLSX_MAX_TEXT {
+                                return Err(invalid(pos + 2));
+                            }
+                            return Err(ArrowError::InvalidArgumentError(format!(
+                                "XLSX cannot represent cell {letter}{} (unrepresentable value)", pos + 2
+                            )));
+                        }
                         ""
                     }
                     _ => {
                         scratch.clear();
-                        reader.write_text(row, &mut scratch);
+                        cell.write_text(row, &mut scratch);
                         &scratch
                     }
                 };
@@ -1246,7 +1267,7 @@ impl XlsxWriter {
             ));
             sheet.push_str(if ncols == 0 { "<sheetData>" } else { "<cols>" });
         }
-        let options = FormatOptions::default();
+        let options = FormatOptions::default().with_display_error(false);
         let readers: Vec<_> = batch.columns().iter()
             .map(|column| (ColumnReader::from_array(column, &options), column.logical_nulls()))
             .collect();

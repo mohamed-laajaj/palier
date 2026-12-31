@@ -86,3 +86,35 @@ def test_oversized_sheet_and_late_invalid_cell_fail_before_http_headers(tmp_path
                 urllib.request.urlopen(f"{url}/table/{sid}/{ref}/export?format=xlsx", timeout=10)
             assert error.value.code == 400
             assert reason in error.value.read()
+
+
+def test_xlsx_preflights_only_referenced_dictionary_values_and_invalid_dates(tmp_path):
+    source = """
+        import palier as p
+        import pyarrow as pa
+        ids = list(range(151))
+        text = pa.array(["ok"] * 150 + ["🧪" * 16384])  # 32,768 UTF-16 units
+        dates = pa.array([0] * 150 + [2**31 - 1], pa.int32()).cast(pa.date32())
+        for col in (text.dictionary_encode(), dates, dates.dictionary_encode()):
+            p.table(pa.table({"id": ids, "value": col}))
+    """
+    with _app(tmp_path, source, PALIER_WATCH="0") as url, connect(url.replace("http:", "ws:") + "/ws") as ws:
+        sid = json.loads(ws.recv(timeout=5))["sid"]
+        elements, _ = _run(ws)
+        refs = [e["props"]["ref"] for e in elements if e["kind"] == "dataframe"]
+        for ref, reason in zip(refs, (b"32767", b"unrepresentable", b"unrepresentable"), strict=True):
+            endpoint = f"{url}/table/{sid}/{ref}/export"
+            with pytest.raises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(endpoint + "?format=xlsx", timeout=10)
+            assert error.value.code == 400
+            body = error.value.read()
+            assert b"B152" in body and reason in body
+            # The invalid entry is still in the dictionary but not in this projection.
+            query = urllib.parse.urlencode({"format": "xlsx", "filter": "0:<100"})
+            with urllib.request.urlopen(f"{endpoint}?{query}", timeout=10) as response:
+                with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+                    sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+                    rows = sheet.find(SHEET_NS + "sheetData")
+                    assert len(rows) == 101
+                    expected = "ok" if reason == b"32767" else "1970-01-01"
+                    assert ["".join(cell.itertext()) for cell in rows[-1]] == ["99", expected]

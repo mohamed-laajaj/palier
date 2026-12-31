@@ -63,15 +63,6 @@ pub(super) fn update_opt_context_field(ctx: &mut hmac::Context, value: Option<&s
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IpNet {
     pub addr: IpAddr,

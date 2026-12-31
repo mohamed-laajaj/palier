@@ -114,7 +114,11 @@ pub struct KeyedLimiter {
 impl KeyedLimiter {
     pub fn new(rps: f64, burst: u64, max_keys: usize) -> Self {
         Self {
-            rps: if rps.is_finite() && rps > 0.0 { rps } else { 0.0 },
+            rps: if rps.is_finite() && rps > 0.0 {
+                rps
+            } else {
+                0.0
+            },
             burst: burst.max(1),
             max_keys: max_keys.max(1),
             epoch: Instant::now(),

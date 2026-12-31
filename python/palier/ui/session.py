@@ -16,6 +16,7 @@ from ..config import Project, load_project
 from ..diagnostics import report, with_reference, without_frames
 from ..reactive import State
 from ..user import UserContext
+from ._modules import AppModule
 from .jobs import Broker, WorkerLoop
 from .screen import Props, Screen
 
@@ -135,12 +136,12 @@ class ReactiveSession:
                 if program.code is None:
                     screen.failure(program.error or RuntimeError("No source was compiled."))
                 else:
-                    namespace = {"__name__": "__main__", "__file__": str(program.path)}
-                    exec(program.code, namespace)  # noqa: S102 - the local app is the entry point
-                    screen.recovery.names(namespace)
+                    screen.module = AppModule(program.code)
+                    screen.recovery.names(screen.module.execute(program.code))
             if program.code is not None:
                 self._restore = {}
         except (KeyboardInterrupt, GeneratorExit):
+            screen.close()
             raise
         except BaseException as exc:  # noqa: BLE001 - report user errors to this session
             # Drop partial output, controls and subscriptions together. A bad

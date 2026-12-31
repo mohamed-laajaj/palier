@@ -23,6 +23,7 @@ from . import __version__
 from .config import load_project
 from .diagnostics import Failure, Journal, claim, observing, original
 from .hashing import csp_sha256_b64
+from .tables import is_duckdb_timestamp
 from .ui.snapshot import SnapshotError, capture
 
 _MD_SHORTCODES = {
@@ -741,7 +742,15 @@ def _decode_arrow_table(
                 "numeric": bool(is_num),
             }
         )
-        col_lists.append([_cell_to_json(v) for v in sliced.column(idx).to_pylist()])
+        column = sliced.column(idx)
+        if is_duckdb_timestamp(field):
+            sentinels = {2**63 - 1: "infinity", -(2**63 - 1): "-infinity"}
+            col_lists.append([
+                sentinels.get(cell.value) or _cell_to_json(cell.as_py()) if cell.is_valid else None
+                for cell in column
+            ])
+        else:
+            col_lists.append([_cell_to_json(v) for v in column.to_pylist()])
 
     num_out = sliced.num_rows
     rows = [[col_lists[c][r] for c in range(len(columns))] for r in range(num_out)]

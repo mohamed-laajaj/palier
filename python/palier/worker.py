@@ -24,6 +24,7 @@ from .dataset.parquet import source_revision as _file_revision
 from .diagnostics import Journal, claim, observing, report, without_frames
 from .errors import PalierError
 from .knobs import env_bool, env_str, resolve_isolation, validate_worker_env
+from .reactive.identity import APP_MODULE_PREFIX
 from .ui.jobs import WorkerLoop
 from .ui.session import Program, ReactiveSession
 from .user import UserContext
@@ -728,6 +729,9 @@ class Worker:
         for name in self._module_paths.keys() - modules.keys():
             del self._module_paths[name]
         for name, module in modules.items():
+            if name.startswith(APP_MODULE_PREFIX):
+                # The entry is watched separately and may be absent during an atomic save.
+                continue
             filename = getattr(module, "__file__", None)
             if not isinstance(filename, str) or not filename:
                 self._module_paths.pop(name, None)
@@ -755,7 +759,7 @@ class Worker:
         root = self.path.parent.resolve()
         to_drop: list[str] = []
         for name, mod in list(sys.modules.items()):
-            if name in ("__main__", "palier") or name.startswith("palier."):
+            if name in ("__main__", "palier") or name.startswith(("palier.", APP_MODULE_PREFIX)):
                 continue
             mod_file = getattr(mod, "__file__", None)
             if isinstance(mod_file, str) and mod_file:

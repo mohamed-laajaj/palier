@@ -21,6 +21,7 @@ from ..reactive import Derived, Signal, State
 from ..reactive.owner import Owner, current_owner
 from ..row_ids import RowIds
 from ..tables import ipc_buffer, table_view
+from ..validation import _numeric_scalar
 from .screen import Props, Screen, TableRoot, current
 from .selection import Domain, linked
 from .warehouse import Warehouse, configured
@@ -173,7 +174,7 @@ def table(
         p.text(p.derived(lambda: f"{len(orders.selection())} checked"))
     """
     screen = current()
-    display: Props = {"border": border, "height": height, "searchable": searchable}
+    display: Props = {"border": border, "height": _numeric_scalar(height), "searchable": searchable}
     filters = data.filter_inputs if isinstance(data, (Dataset, Warehouse)) else frozenset()
     if remote not in (False, True, "auto"):
         raise ValueError("Expected remote=True, False or 'auto'.")
@@ -202,6 +203,7 @@ def table(
             raise TypeError("remote=True requires a SQL dataset.")
         budget = 0 if remote is True else (16 << 20 if max_local_bytes is None else max_local_bytes)
         target = data.source.target_batch_bytes if target_batch_bytes is None else target_batch_bytes
+        budget, target = _numeric_scalar(budget), _numeric_scalar(target)
         if type(budget) is not int or budget < 0 or type(target) is not int or not 1 <= target <= 2 << 20:
             raise ValueError("Invalid max_local_bytes or target_batch_bytes.")
         ident, selected = remote_table(data, row_key, key, span, display, budget, target)
@@ -214,6 +216,8 @@ def table(
 
     def prepare(rows: Any) -> Domain:
         view = table_view(rows)
+        if isinstance(data, (Dataset, Warehouse)):
+            view = data._restore_schema(view)
         if row_key is not None and row_key not in view.column_names:
             raise ValueError(f"Unknown row_key {row_key!r}.")
         if highlight is not None and highlight._category not in view.column_names:
@@ -300,6 +304,7 @@ def _chart_style(fmt: str | None, unit: str | None) -> Props:
 
 
 def _target(out: Props, threshold: float | None, label: str | None) -> None:
+    threshold = _numeric_scalar(threshold)
     if threshold is None:
         return
     if type(threshold) not in (int, float) or not math.isfinite(threshold):

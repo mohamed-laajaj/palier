@@ -358,8 +358,9 @@ def test_chart_sum_keeps_unobserved_groups_but_not_real_zero(mount):
 
 def test_dense_daily_continuity_and_explicit_gap_overflow():
     from datetime import date, timedelta
+
     from palier.errors import PalierError
-    days = [dict(x=date(2000,1,1)+timedelta(days=i), y=i) for i in range(5000)]
+    days = [{"x": date(2000, 1, 1) + timedelta(days=i), "y": i} for i in range(5000)]
     assert chart_props("line", days, "x","y",None,"","",300,cadence="day")["breaks"] == []
     for row in days[::2]:
         row["y"] = None

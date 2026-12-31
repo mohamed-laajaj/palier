@@ -9,6 +9,19 @@ from .errors import PalierError
 _JS_SAFE_INTEGER = 2**53 - 1
 
 
+def _numeric_scalar(value: Any) -> Any:
+    """Normalize only numeric scalars, not arrays, booleans or temporal values."""
+    if type(value).__module__.split(".")[0] == "numpy":
+        import numpy as np
+
+        if isinstance(value, np.generic):
+            if value.dtype.kind in ("i", "u"):
+                return int(value)
+            if value.dtype.kind == "f":
+                return float(value)
+    return value
+
+
 def _unwrap(value: Any) -> Any:
     if hasattr(value, "item") and not isinstance(value, (dict, list, tuple, set)):
         try:
@@ -63,6 +76,7 @@ def _need(condition: bool, message: str) -> None:
 
 
 def _number(raw: Any, like: type, *, name: str = "") -> int | float:
+    raw = _numeric_scalar(raw)
     prefix = f"{name}: " if name else ""
     if isinstance(raw, int) and not isinstance(raw, bool):
         _need(

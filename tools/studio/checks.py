@@ -145,30 +145,41 @@ def studio(browser, folder):
     existing = folder / "theme.css"
     existing.write_bytes(b"/* personal theme */")
     new = folder / "theme-2.css"
-    with serve_cli(str(cli), folder, os.environ.copy(), studio=True) as port:
-        with client(browser, f"http://127.0.0.1:{port}/") as page:
-            expect(page.locator("#language")).to_have_value("fr")
-            expect(page.locator("#save")).to_have_text("Enregistrer")
-            frame = page.frame_locator("#app")
-            expect(frame.locator(".metric-value").first).to_have_text("12 345,67 €")
-            page.locator("#sheet").set_input_files(downloaded)
-            expect(page.locator("#name")).to_have_value("Blue Lake")
-            page.locator("#save").click()
-            page.get_by_text("Fichiers du projet", exact=True).click()
-            expect(page.locator("#restore")).to_be_visible()
-            assert load_project(script).theme == new.name
-            assert "Blue Lake" in unquote(new.read_text(encoding="utf-8"))
-            assert script.read_bytes() == code and existing.read_bytes() == b"/* personal theme */"
-            page.goto(f"http://127.0.0.1:{port}/?lang=en")
-            expect(page.locator("#language")).to_have_value("en")
-            expect(page.locator("#name")).to_have_value("Blue Lake")
-            page.locator("#language").select_option("en")
-            page.get_by_text("Project files", exact=True).click()
-            expect(page.locator("#restore")).to_have_text("Restore original theme")
-            page.locator("#restore").click()
-            expect(page.locator("#restore")).to_be_hidden()
-            assert config.read_bytes() == original and not new.exists()
-    return {"offline": True, "import": True, "save": True, "restore": True, "languages": ["en", "fr"]}
+    with (
+        serve_cli(str(cli), folder, os.environ.copy(), studio=True) as port,
+        client(browser, f"http://127.0.0.1:{port}/") as page,
+    ):
+        expect(page.locator("#language")).to_have_value("fr")
+        expect(page.locator("#save")).to_have_text("Enregistrer")
+        frame = page.frame_locator("#app")
+        expect(frame.locator(".metric-value").first).to_have_text("12 345,67 €")
+        page.locator("#sheet").set_input_files(downloaded)
+        expect(page.locator("#name")).to_have_value("Blue Lake")
+        page.locator("#save").click()
+        page.get_by_text("Fichiers du projet", exact=True).click()
+        expect(page.locator("#restore")).to_be_visible()
+        assert load_project(script).theme == new.name
+        assert "Blue Lake" in unquote(new.read_text(encoding="utf-8"))
+        assert (
+            script.read_bytes() == code
+            and existing.read_bytes() == b"/* personal theme */"
+        )
+        page.goto(f"http://127.0.0.1:{port}/?lang=en")
+        expect(page.locator("#language")).to_have_value("en")
+        expect(page.locator("#name")).to_have_value("Blue Lake")
+        page.locator("#language").select_option("en")
+        page.get_by_text("Project files", exact=True).click()
+        expect(page.locator("#restore")).to_have_text("Restore original theme")
+        page.locator("#restore").click()
+        expect(page.locator("#restore")).to_be_hidden()
+        assert config.read_bytes() == original and not new.exists()
+    return {
+        "offline": True,
+        "import": True,
+        "save": True,
+        "restore": True,
+        "languages": ["en", "fr"],
+    }
 
 
 _PATH_SEGMENT_RE = re.compile(r"[ML]\s*(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)")

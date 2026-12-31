@@ -10,6 +10,8 @@ from types import FunctionType
 from typing import Any
 from weakref import ref
 
+APP_MODULE_PREFIX = "_palier_app_"
+
 
 class _Instance:
     """Key by identity, not user-defined equality or an address that can be reused."""
@@ -38,7 +40,10 @@ def reader_key(func: Callable[..., Any], *, cache_key: str | None = None, notify
         # A callable instance can carry a private connection. Never merge
         # different instances simply because their __call__ shares bytecode.
         return _Instance(func)
-    identity = (func.__module__, func.__qualname__, func.__code__)
+    module = func.__module__
+    if module and module.startswith(APP_MODULE_PREFIX):
+        module = "__main__"  # The compiled program, not its mount, owns shared readers.
+    identity = (module, func.__qualname__, func.__code__)
     if cache_key is not None:
         return (*identity, "explicit", cache_key)
     try:

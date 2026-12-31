@@ -34,6 +34,8 @@ p.download("Download CSV", data=table.filtered, format="csv")
 
 A table's search and sort affect its export, not other outputs. Checking a row does not limit the download. For an offline snapshot, expose a bounded ordinary projection such as `p.table(visible.limit(5000))`.
 
+Remove `remote=True`, `remote="auto"` and automatic paging options, including `max_local_bytes` on the source. `--max-table-rows` caps the rows embedded in HTML, not the rows fetched from SQL.
+
 ## Result lifetime and disk use
 
 Each result has an opaque session version. Pages, selections and exports reference that version. A new projection clears the selection. A running export can finish reading its original result after the grid moves on. Expired results (`result_ttl`, 300 s by default) return HTTP 410 on new pages or exports and must be refreshed, not silently rebuilt from changing source data; an already open reader keeps its lease until closed, then releases storage.
@@ -77,7 +79,7 @@ Local materialized tables and remote paged tables do not share every quota. See 
 
 Automatic mode estimates with `EXPLAIN`. An unusable estimate takes the remote path. If the estimate is too low, the reader preserves the rows already fetched and spills rather than rerunning the query. A private Parquet result supplies subsequent reads and variants.
 
-For DuckDB `TIMESTAMP_NS`, handle infinite values in SQL **before** conversion to Arrow. Otherwise a grid or export can show a finite date instead. Use `CAST(ts AS VARCHAR)` to retain the literal or `WHERE isfinite(ts)` when excluding those rows is intended.
+Palier marks DuckDB `TIMESTAMP_NS` fields so the grid, CSV and local HTML show `infinity` and `-infinity` rather than dates in 2262 or 1677. XLSX rejects a view containing either value before sending the file. Use `CAST(ts AS VARCHAR)` to keep the literal or `WHERE isfinite(ts)` to omit those rows. Ordinary Arrow timestamps at the same endpoints remain dates. If you convert the data yourself, preserve the field metadata or cast in SQL first.
 
 ### PostgreSQL
 

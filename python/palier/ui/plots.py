@@ -19,6 +19,7 @@ from ..errors import PalierError
 from ..hashing import hash_source
 from ..reactive import Derived, Signal, State
 from ..tables import to_arrow
+from ..validation import _numeric_scalar
 from . import plot_plans as plans
 from .data import Chart, NumberSignal, TextSignal, _chart_style, _target
 from .screen import Props, current
@@ -173,7 +174,7 @@ def _categories(table: Any, x: str, select: str | None, *, original: str | None 
 
 
 def _base(mark: str, x: str, y: str, height: int, style: Props, keys: list[Any], values: list[Any]) -> Props:
-    return dict(mark=mark, x_label=x, y_label=y, x_kind="category", height=height,
+    return dict(mark=mark, x_label=x, y_label=y, x_kind="category", height=_numeric_scalar(height),
                 x=[_plain(k) for k in keys], series=[{"name": y, "values": values}], **style)
 
 
@@ -203,6 +204,7 @@ def waterfall(
 ) -> Chart | None:
     """Signed movements in source order. Opening and closing balances are not movements."""
     style = _chart_style(format, unit)
+    start = _numeric_scalar(start)
     if type(start) not in (int, float) or not math.isfinite(start):
         raise ValueError("start must be finite.")
     fr = current().french
@@ -254,6 +256,7 @@ def bullet(
 ) -> Chart | None:
     """Compare actual amounts to a target column or a fixed target on a common scale."""
     style = _chart_style(format, unit)
+    target = _numeric_scalar(target)
     if not isinstance(target, str) and (type(target) not in (int, float) or not math.isfinite(target)):
         raise ValueError("target must be finite or a numeric column name.")
     name = target if isinstance(target, str) else ("Objectif" if current().french else "Target")
@@ -347,6 +350,7 @@ def histogram(
     select: str | None = None, bind: State[Selection[Any]] | None = None,
 ) -> Chart | None:
     """Equal-width bins [left, right), including the maximum in the last bin."""
+    bins = _numeric_scalar(bins)
     if type(bins) is not int or not 1 <= bins <= 200 or select not in (None, x):
         raise ValueError("Use 1 to 200 bins and select=x.")
     style = _chart_style(format, unit)

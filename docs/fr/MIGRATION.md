@@ -88,7 +88,9 @@ table = p.table(vue)
 p.download("Exporter", data=table.filtered, format="xlsx")
 ```
 
-Vérifiez **South / Stool → 900 € et 2 commandes**. Pour un filtre multiple, une sélection vide signifie « tout » par défaut. Utilisez `empty="none"` pour demander zéro ligne. La liste Python `[]` n’autorise jamais une ligne. Pour une barre liée, utilisez `barres = p.bar(zone, x="product", y="ca", select="product")` puis `zone.where(product=barres.selection)`.
+Vérifiez **South / Stool → 900 € et 2 commandes**. Pour un filtre multiple, une sélection vide signifie « tout » par défaut. Utilisez `empty="none"` pour demander zéro ligne. La liste Python `[]` n’autorise jamais une ligne. Pour une barre liée, utilisez `barres = p.bar(zone, x="product", y="revenue", select="product")` puis `zone.where(product=barres.selection)`.
+
+Pour un rapport HTML hors ligne, remplacez `remote=True` ou `remote="auto"` par une projection ordinaire bornée, par exemple `p.table(vue.limit(5000))`. Retirez les options de pagination automatique. `--max-table-rows` limite la copie intégrée au HTML, pas la requête SQL.
 
 Pour passer à SQL, remplacez la source par un nom déclaré dans `[warehouses.ventes]` et conservez les noms de colonnes. Les opérations prises en charge s’exécutent dans l’entrepôt. Les menus SQL arrivent de façon asynchrone, triés avec les valeurs nulles en dernier. Ne dépendez pas de l’ordre de lecture d’un fichier pour choisir une valeur initiale. Un export ordinaire ne couvre que la projection reçue. Pour figer toute la vue SQL sur disque et la parcourir par pages, voir [le mode distant](REMOTE_TABLES.md). Voir [les limites et les politiques SQL](REACTIVITY.txt).
 

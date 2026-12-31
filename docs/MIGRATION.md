@@ -43,6 +43,8 @@ With quantity 7 the amount is 175.00 €. Toggling details changes the structure
 
 ## Keep one filter plan
 
+For offline HTML, replace `remote=True` or `remote="auto"` with an ordinary bounded projection such as `p.table(orders.limit(5000))`. Remove automatic paging options. `--max-table-rows` limits the embedded copy, not the SQL query.
+
 Install the data extra and place [sales.csv](../examples/reactive/sales.csv) next to this script.
 
 ```python

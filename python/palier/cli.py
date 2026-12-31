@@ -229,9 +229,21 @@ def run(args: argparse.Namespace) -> int:
 
     command = [_find_server(), args.host, str(args.port), sys.executable, str(args.script)]
     try:
-        return _run_managed(command, env=env)
+        parent = env.get("TMPDIR") if os.name == "posix" else env.get("TEMP") or env.get("TMP")
+        root = tempfile.mkdtemp(prefix="palier-instance-", dir=parent or None)
+        owned = os.lstat(root)
+        env["_PALIER_UPLOAD_ROOT"] = os.path.abspath(root)
+        try:
+            return _run_managed(command, env=env)
+        finally:
+            if not os.path.samestat(owned, os.lstat(root)):
+                raise OSError("The upload directory was replaced.")
+            shutil.rmtree(root)
     except KeyboardInterrupt:
         return EXIT_OK
+    except OSError as exc:
+        print(f"palier: could not run server or manage upload_dir: {exc}", file=sys.stderr)
+        return EXIT_COULD_NOT_TELL
 
 
 def _parse_query_params(raw_params: list[str] | None) -> dict[str, list[str]]:
@@ -419,7 +431,10 @@ def main(argv: list[str] | None = None) -> None:
     export_html_cmd.add_argument("--param", action="append", default=[], metavar="KEY=VALUE", help="set a keyed control (repeatable)")
     export_html_cmd.add_argument("--timeout", type=float, default=15, help="seconds to wait for async reads (default: 15)")
     export_html_cmd.add_argument("--strict", action="store_true", help="reject partial exports and adapted charts")
-    export_html_cmd.add_argument("--max-table-rows", type=int, default=5000, help="maximum rows embedded per table (default: 5000)")
+    export_html_cmd.add_argument(
+        "--max-table-rows", type=int, default=5000,
+        help="maximum embedded rows per table (default: 5000); does not limit SQL or enable remote=True",
+    )
     export_html_cmd.add_argument("--json", action="store_true", help="emit export stats as JSON")
     export_html_cmd.add_argument("script", type=Path)
     export_html_cmd.set_defaults(action=export_html_cli)

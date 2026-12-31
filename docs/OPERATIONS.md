@@ -69,8 +69,8 @@ PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv
 
 - `--no-uv` keeps your pinned environment. Otherwise `uv` can resolve PEP 723 dependencies at startup. On POSIX, send one `SIGTERM` to the outer `palier run` only: `uv` forwards it to the inner launcher. Signalling the whole group can force shutdown. Test your supervisor and launcher together.
 - `PALIER_WATCH=0` stops an edited file from reloading every session. Workers ignore queued reloads once they receive the shutdown request, but cannot undo a reload already in progress. This does not freeze code. A restarted worker, and every new session with `--isolate-sessions` or `--run-timeout`, reads the files again. Keep one immutable directory per version to avoid serving two versions at once.
-- Give each instance a private, existing `TMPDIR` (`TMP` or `TEMP` on Windows). Uploads and paged results are written there. If the folder is missing, the server stops at start with a Rust panic that names `upload_dir`.
-- Palier never scans `TMPDIR` or guesses dead PIDs at startup, because doing so would risk deleting an active instance's directory (for example across containers sharing a volume). To remove an instance's temporary files even after `palier-server` receives `SIGKILL`, give each instance its own ephemeral directory with `tools/operations/instance_tmp.py` (or a service manager such as systemd `PrivateTmp=yes` / container ephemeral storage):
+- Give each instance a private, existing `TMPDIR` (`TMP` or `TEMP` on Windows). A missing directory stops startup with an `upload_dir` error.
+- `palier run` creates a private root for uploads and paged results. It removes only that root when `palier-server` exits, even after `SIGKILL`. It never scans `TMPDIR` or guesses dead PIDs. For a separate supervisor, use `tools/operations/instance_tmp.py` or a systemd service with `PrivateTmp=yes` and `KillMode=control-group`:
 
 ```sh
 cd /srv/palier/app
@@ -358,7 +358,7 @@ The database carries no schema version: keep the backup taken before each upgrad
 |---|---|---|
 | A worker crashes | It restarts. A checkpoint may restore simple states. Even with `PALIER_WORKER_CHECKPOINT=0`, the same tab may restore compatible controls if identity still matches; not commands, forms, uploads or table selections | Check `worker_exits` and standard error |
 | The server or host restarts | All sessions are lost; browsers get new ones | Reconcile writes that were in progress |
-| The server is killed (`SIGKILL`, out of memory) | A `palier-uploads-*` folder stays in `TMPDIR` and the next start does not remove it | Launch each instance under `tools/operations/instance_tmp.py --parent ...` (or systemd `PrivateTmp=yes`) so only that instance's owned root is removed on exit; otherwise delete the folder only when no instance uses that `TMPDIR` |
+| The server is killed (`SIGKILL`, out of memory) | A surviving `palier run` cleans its private root. A direct server or a killed launcher may leave files behind. | Use systemd `PrivateTmp=yes` and `KillMode=control-group`. Never delete a directory still in use. |
 | `palier run` itself is killed (`kill -9`, out of memory) | Its server runs in its own process group and keeps serving; the next start fails with `Address already in use` | Find `palier-server` with `ps`, send it `SIGTERM`, then start. A supervisor that kills by process group does not reach it |
 | A write has an unknown outcome | A lost response is not proof of failure | Check the system of record before repeating. See [changes and retries](THREAT_MODEL.md#changes-and-retries) |
 | Several instances run behind one address | They do not share sessions | Use session affinity; a reconnection elsewhere starts a new session |

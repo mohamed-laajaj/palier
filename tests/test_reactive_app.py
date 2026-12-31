@@ -362,6 +362,7 @@ def test_project_reload_reparses_sources_and_survives_bad_toml(tmp_path, monkeyp
 def test_reload_excludes_packages_and_namespaces_in_arbitrary_virtualenvs(tmp_path, monkeypatch):
     import sys
     from types import ModuleType, SimpleNamespace
+
     from palier.worker import Worker, is_local_project_file
 
     env = tmp_path / "outils-python"

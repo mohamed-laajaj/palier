@@ -2,7 +2,7 @@
 
 [English](../MODULES.md) · [Accueil](README.md) · [Guide du moteur](REACTIVITY.txt) · [Erreurs applicatives](ERRORS.md)
 
-Palier exécute `app.py` une fois par session, dans un processus worker qui sert plusieurs sessions. Le script voit `__name__ == "__main__"` : un bloc `if __name__ == "__main__":` s’exécute donc. Le module `__main__` du processus reste pourtant le worker, et chaque session crée sa propre copie de chaque classe déclarée dans le script. Une bibliothèque qui retrouve une classe par le nom de son module ne cherche pas au bon endroit.
+Palier exécute `app.py` dans un module privé à chaque montage. Le bloc `if __name__ == "__main__":` en tête de script s’exécute sans remplacer le `__main__` du worker. Les classes et fonctions référencent le module privé. Palier le retire du registre à la fermeture, au rechargement ou en cas d’échec du montage.
 
 Dans une session, ces classes se comportent comme d’habitude : instances, méthodes, `isinstance`, membres d’`Enum`, dataclasses. Elles peuvent servir d’entrées à un `@p.query` avec cache : Palier les identifie par l’objet classe, jamais par son nom, et le résultat est réutilisé dans la session qui a créé la classe.
 
@@ -10,9 +10,8 @@ Dans une session, ces classes se comportent comme d’habitude : instances, mét
 
 | Déclaré dans `app.py` | Résultat |
 |---|---|
-| Une dataclass avec `from __future__ import annotations` et un `ClassVar`, un `InitVar` ou `KW_ONLY` | Le marqueur n’est pas reconnu. Il devient un champ ordinaire, sans erreur. |
-| `typing.get_type_hints(Report)`, ou une bibliothèque qui résout les annotations de la même façon | `NameError` |
-| `pickle.dumps(Period.MONTH)`, ou une bibliothèque qui sérialise un tel objet avec pickle | `PicklingError` |
+| Annotations différées, `ClassVar`, `InitVar`, `KW_ONLY` et `typing.get_type_hints(Report)` | Résolus dans le module du montage. |
+| `pickle.dumps(Period.MONTH)` | La relecture fonctionne pendant ce montage uniquement. Pour conserver les données ou changer de processus, utilisez un module importé. |
 | Une classe en entrée d’un `@p.query` avec `scope="user"` ou `scope="global"` | La requête s’exécute, mais deux sessions ne partagent jamais son résultat. Un `RuntimeWarning` nomme la requête et la classe. |
 
 Une classe déclarée dans un module importé par le script n’a aucune de ces limites.

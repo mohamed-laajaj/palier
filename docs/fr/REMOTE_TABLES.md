@@ -73,7 +73,9 @@ p.metric("Commandes sélectionnées", p.derived(lambda: len(table.selection().ke
 p.download("Exporter la vue", data=table.filtered, format="csv")
 ```
 
-Le tri et la recherche du tableau s’appliquent à l’export, pas aux autres vues du graphe. Les cases cochées ne restreignent pas le téléchargement. Pour un instantané HTML hors ligne, publiez une projection ordinaire de taille maîtrisée, par exemple `p.table(vue.limit(5000))`.
+Le tri et la recherche du tableau s’appliquent à l’export, pas aux autres vues du graphe. Les cases cochées ne restreignent pas le téléchargement. Pour un instantané HTML hors ligne, publiez une projection ordinaire de taille maîtrisée, par exemple `p.table(visible.limit(5000))`.
+
+Retirez `remote=True`, `remote="auto"` et les options de pagination automatique, dont `max_local_bytes` sur la source. `--max-table-rows` limite les lignes intégrées au HTML, pas celles que lit la requête SQL.
 
 ## Ce qui est figé
 
@@ -89,7 +91,7 @@ En mode automatique, `EXPLAIN` fournit une estimation avant lecture. Faute d’e
 
 Le worker termine ce fichier avant la première page. Il conserve au plus deux variantes récentes de tri et recherche par résultat. Les demandes identiques attendent le même calcul ; les pages des autres variantes restent disponibles. Prévoyez du disque pour le fichier, les variantes, les lecteurs encore ouverts et les tris temporaires. Une modification ultérieure de la source ne modifie pas le fichier.
 
-Pour une colonne DuckDB `TIMESTAMP_NS`, traitez les valeurs infinies en SQL **avant** la conversion vers Arrow. Sinon, la grille ou le fichier exporté peut afficher une date finie. Utilisez `CAST(ts AS VARCHAR)` pour conserver le texte ou `WHERE isfinite(ts)` si vous souhaitez exclure ces lignes.
+Palier marque les colonnes DuckDB `TIMESTAMP_NS` pour que la grille, le CSV et le HTML local affichent `infinity` et `-infinity` plutôt que des dates en 2262 ou 1677. Si la vue contient une de ces valeurs, Palier refuse l’export XLSX avant l’envoi du fichier. Utilisez `CAST(ts AS VARCHAR)` pour conserver le texte ou `WHERE isfinite(ts)` pour exclure ces lignes. Les mêmes valeurs en Arrow ordinaire restent des dates. Si vous convertissez les données vous-même, conservez les métadonnées des champs ou convertissez les dates en texte en SQL.
 
 ### PostgreSQL
 

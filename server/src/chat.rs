@@ -56,15 +56,28 @@ struct Source {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Part {
-    Text { text: String },
-    Block { block: String, summary: String, after_seq: u64, frozen: bool },
+    Text {
+        text: String,
+    },
+    Block {
+        block: String,
+        summary: String,
+        after_seq: u64,
+        frozen: bool,
+    },
     Proposal(Card),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Decision {
-    Proposed, Running, Rejected, Expired, Done, Failed, Unknown,
+    Proposed,
+    Running,
+    Rejected,
+    Expired,
+    Done,
+    Failed,
+    Unknown,
 }
 
 impl Decision {
@@ -98,7 +111,9 @@ struct Card {
 // The label of a journal line, so that a visitor can quote it. Its narrow
 // shape leaves no room for a message. The outer None refuses the event.
 fn reference(e: &Value) -> Option<Option<String>> {
-    let Some(value) = e.get("reference") else { return Some(None) };
+    let Some(value) = e.get("reference") else {
+        return Some(None);
+    };
     let text = value.as_str()?;
     let code = text.strip_prefix("E-")?;
     let valid = code.len() == 8 && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'));
@@ -108,26 +123,39 @@ fn reference(e: &Value) -> Option<Option<String>> {
 // Events are broadcast as received. Never forward a command, arguments or
 // an exception hidden in extra fields, even if the snapshot would omit them.
 fn card_fields(e: &Value, extra: &[&str]) -> Option<()> {
-    e.as_object()?.keys().all(|k| {
-        matches!(k.as_str(), "op" | "seq" | "conversation" | "run" | "proposal_id" | "status")
-            || extra.contains(&k.as_str())
-    }).then_some(())
+    e.as_object()?
+        .keys()
+        .all(|k| {
+            matches!(
+                k.as_str(),
+                "op" | "seq" | "conversation" | "run" | "proposal_id" | "status"
+            ) || extra.contains(&k.as_str())
+        })
+        .then_some(())
 }
 
 impl Card {
     fn read(e: &Value) -> Option<Self> {
         card_fields(e, &["label", "title", "detail", "tone"])?;
         let tone = e["tone"].as_str()?;
-        if !matches!(tone, "default" | "danger") { return None; }
+        if !matches!(tone, "default" | "danger") {
+            return None;
+        }
         match &e["detail"] {
-            Value::String(text) => { plain(text, 2048, true)?; }
+            Value::String(text) => {
+                plain(text, 2048, true)?;
+            }
             Value::Array(rows) if rows.len() <= 12 => {
                 let mut bytes = 0;
                 for row in rows {
-                    let [key, value] = row.as_array()?.as_slice() else { return None };
+                    let [key, value] = row.as_array()?.as_slice() else {
+                        return None;
+                    };
                     bytes += plain(key.as_str()?, 128, false)?.len();
                     bytes += plain(value.as_str()?, 512, true)?.len();
-                    if bytes > 2048 { return None; }
+                    if bytes > 2048 {
+                        return None;
+                    }
                 }
             }
             _ => return None,
@@ -165,19 +193,34 @@ impl Turn {
         let turn = field(e, "turn", 64)?;
         let question = field(e, "question", 8192)?;
         let intent = e["intent"].as_str().unwrap_or_default();
-        if intent.len() > 384 { return None; }
+        if intent.len() > 384 {
+            return None;
+        }
         let mut files = Vec::new();
         if let Some(names) = e.get("files") {
             for name in names.as_array()? {
                 let name = name.as_str()?;
-                if files.len() == 4 || name.len() > 1024 { return None; }
+                if files.len() == 4 || name.len() > 1024 {
+                    return None;
+                }
                 files.push(name.to_owned());
             }
         }
         Some(Self {
-            turn: turn.into(), run: run.into(), intent: intent.into(), question: question.into(), files,
-            parts: vec![], status: "running".into(), historical: false, progress: None, reference: None, sources: vec![],
-            stopping: false, bytes: 0, previous: vec![],
+            turn: turn.into(),
+            run: run.into(),
+            intent: intent.into(),
+            question: question.into(),
+            files,
+            parts: vec![],
+            status: "running".into(),
+            historical: false,
+            progress: None,
+            reference: None,
+            sources: vec![],
+            stopping: false,
+            bytes: 0,
+            previous: vec![],
         })
     }
 
@@ -186,14 +229,18 @@ impl Turn {
         turn.intent.clear();
         turn.historical = record["historical"].as_bool()?;
         let status = record["status"].as_str()?;
-        if !matches!(status, "done" | "interrupted" | "failed" | "incomplete" | "refused" | "running")
-            || (turn.historical && status == "running")
+        if !matches!(
+            status,
+            "done" | "interrupted" | "failed" | "incomplete" | "refused" | "running"
+        ) || (turn.historical && status == "running")
         {
             return None;
         }
         turn.status = status.into();
         for source in record["sources"].as_array()? {
-            if turn.sources.len() == MAX_SOURCES { return None; }
+            if turn.sources.len() == MAX_SOURCES {
+                return None;
+            }
             turn.sources.push(Source::read(source)?);
         }
         let mut blocks = 0;
@@ -201,27 +248,39 @@ impl Turn {
             if let Some(text) = part.get("text") {
                 let text = text.as_str()?;
                 turn.bytes += text.len();
-                if text.is_empty() || turn.bytes > MAX_TEXT || matches!(turn.parts.last(), Some(Part::Text { .. })) {
+                if text.is_empty()
+                    || turn.bytes > MAX_TEXT
+                    || matches!(turn.parts.last(), Some(Part::Text { .. }))
+                {
                     return None;
                 }
                 turn.parts.push(Part::Text { text: text.into() });
             } else if part.get("block").is_some() {
                 let block = field(part, "block", 64)?;
                 let summary = part["summary"].as_str()?;
-                if part["frozen"] != true || blocks == MAX_BLOCKS || summary.len() > 2048
-                    || turn.parts.iter().any(|p| matches!(p, Part::Block { block: id, .. } if id == block))
+                if part["frozen"] != true
+                    || blocks == MAX_BLOCKS
+                    || summary.len() > 2048
+                    || turn
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, Part::Block { block: id, .. } if id == block))
                 {
                     return None;
                 }
                 blocks += 1;
                 turn.parts.push(Part::Block {
-                    block: block.into(), after_seq: seq, frozen: true, summary: summary.into(),
+                    block: block.into(),
+                    after_seq: seq,
+                    frozen: true,
+                    summary: summary.into(),
                 });
             } else {
                 let card = Card::read(part)?;
                 if turn.cards().count() == MAX_PROPOSALS
                     || turn.cards().any(|c| c.proposal_id == card.proposal_id)
-                    || (turn.historical && matches!(card.status, Decision::Proposed | Decision::Running))
+                    || (turn.historical
+                        && matches!(card.status, Decision::Proposed | Decision::Running))
                     || (card.status == Decision::Proposed && !matches!(status, "done" | "running"))
                 {
                     return None;
@@ -232,12 +291,17 @@ impl Turn {
         // While a retry is streaming, earlier receipts can be placed later.
         // Keep them for transition checks, not in the visible transcript.
         if let Some(previous) = record.get("previous") {
-            if status != "running" { return None; }
+            if status != "running" {
+                return None;
+            }
             for item in previous.as_array()? {
                 let card = Card::read(item)?;
                 if turn.cards().count() + turn.previous.len() == MAX_PROPOSALS
                     || card.status == Decision::Proposed
-                    || turn.cards().chain(turn.previous.iter()).any(|c| c.proposal_id == card.proposal_id)
+                    || turn
+                        .cards()
+                        .chain(turn.previous.iter())
+                        .any(|c| c.proposal_id == card.proposal_id)
                 {
                     return None;
                 }
@@ -256,18 +320,31 @@ impl Turn {
 
     fn propose(&mut self, e: &Value) -> Option<()> {
         let card = Card::read(e)?;
-        if self.cards().any(|c| c.proposal_id == card.proposal_id) { return None; }
-        if let Some(i) = self.previous.iter().position(|c| c.proposal_id == card.proposal_id) {
+        if self.cards().any(|c| c.proposal_id == card.proposal_id) {
+            return None;
+        }
+        if let Some(i) = self
+            .previous
+            .iter()
+            .position(|c| c.proposal_id == card.proposal_id)
+        {
             let old = &self.previous[i];
             // A running job can finish while a replacement answer is streaming.
-            if old.status != card.status && !old.status.permits(card.status, false) { return None; }
-            if old.label != card.label || old.title != card.title || old.detail != card.detail
-                || old.tone != card.tone || card.status == Decision::Proposed
+            if old.status != card.status && !old.status.permits(card.status, false) {
+                return None;
+            }
+            if old.label != card.label
+                || old.title != card.title
+                || old.detail != card.detail
+                || old.tone != card.tone
+                || card.status == Decision::Proposed
             {
                 return None;
             }
             self.previous.swap_remove(i);
-        } else if card.status != Decision::Proposed || self.cards().count() + self.previous.len() >= MAX_PROPOSALS {
+        } else if card.status != Decision::Proposed
+            || self.cards().count() + self.previous.len() >= MAX_PROPOSALS
+        {
             return None;
         }
         self.parts.push(Part::Proposal(card));
@@ -276,23 +353,39 @@ impl Turn {
 }
 
 fn field<'a>(event: &'a Value, key: &str, max: usize) -> Option<&'a str> {
-    event.get(key)?.as_str().filter(|s| !s.is_empty() && s.len() <= max)
+    event
+        .get(key)?
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= max)
 }
 
 fn plain(text: &str, limit: usize, optional: bool) -> Option<String> {
-    (text.len() <= limit && (optional || !text.trim().is_empty())
-        && !text.chars().any(char::is_control)).then(|| text.to_owned())
+    (text.len() <= limit
+        && (optional || !text.trim().is_empty())
+        && !text.chars().any(char::is_control))
+    .then(|| text.to_owned())
 }
 
 // Same intentionally narrow URL vocabulary as ui/_chat_meta.py. A citation
 // is a link for the reader, never a request made by the server.
 fn source_url(url: &str) -> Option<String> {
-    if url.len() > 2048 { return None; }
+    if url.len() > 2048 {
+        return None;
+    }
     let (scheme, rest) = url.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") { return None; }
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
     for (i, ch) in rest.bytes().enumerate() {
         if ch == b'%' {
-            if !rest.as_bytes().get(i+1..i+3)?.iter().all(u8::is_ascii_hexdigit) { return None; }
+            if !rest
+                .as_bytes()
+                .get(i + 1..i + 3)?
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+            {
+                return None;
+            }
         } else if !ch.is_ascii_alphanumeric() && !b"-._~:/?#[]@!$&'()*+,;=".contains(&ch) {
             return None;
         }
@@ -304,20 +397,27 @@ fn source_url(url: &str) -> Option<String> {
         suffix
     } else {
         let host = authority.split(':').next()?;
-        if host.is_empty() || host.len() > 253 { return None; }
+        if host.is_empty() || host.len() > 253 {
+            return None;
+        }
         if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             host.parse::<std::net::Ipv4Addr>().ok()?;
-        } else if host.split('.').any(|s| s.is_empty() || s.len() > 63
-            || s.starts_with('-') || s.ends_with('-')
-            || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-        {
+        } else if host.split('.').any(|s| {
+            s.is_empty()
+                || s.len() > 63
+                || s.starts_with('-')
+                || s.ends_with('-')
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }) {
             return None;
         }
         &authority[host.len()..]
     };
     if !suffix.is_empty() {
         let port = suffix.strip_prefix(':')?;
-        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 { return None; }
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+            return None;
+        }
     }
     Some(url.to_owned())
 }
@@ -325,31 +425,45 @@ fn source_url(url: &str) -> Option<String> {
 impl Transcript {
     fn apply(&mut self, e: &Value) -> Option<()> {
         let seq = e["seq"].as_u64()?;
-        if seq != self.seq + 1 { return None; }
+        if seq != self.seq + 1 {
+            return None;
+        }
         let run = field(e, "run", 64)?;
         let op = e["op"].as_str()?;
         if op == "chat_restore" {
             // Only initialize a fresh projection. A stored frame cannot
             // replace an existing turn or turn a terminal receipt into a button.
-            if self.seq != self.turns.len() as u64 || self.turns.len() >= MAX_TURNS
+            if self.seq != self.turns.len() as u64
+                || self.turns.len() >= MAX_TURNS
                 || self.turns.back().is_some_and(|t| t.status == "running")
             {
                 return None;
             }
             let turn = Turn::restore(&e["record"], seq)?;
-            if turn.run != run || self.turns.iter().any(|t| t.run == run || t.turn == turn.turn) {
+            if turn.run != run
+                || self
+                    .turns
+                    .iter()
+                    .any(|t| t.run == run || t.turn == turn.turn)
+            {
                 return None;
             }
             self.turns.push_back(turn);
         } else if op == "chat_start" {
-            if self.turns.back().is_some_and(|t| t.status == "running") { return None; }
+            if self.turns.back().is_some_and(|t| t.status == "running") {
+                return None;
+            }
             let mut next = Turn::new(e)?;
             if self.turns.back().is_some_and(|t| t.turn == next.turn) {
-                if self.turns.back()?.historical { return None; }
+                if self.turns.back()?.historical {
+                    return None;
+                }
                 let old = self.turns.pop_back()?;
                 for part in old.parts {
                     if let Part::Proposal(mut card) = part {
-                        if card.status == Decision::Proposed { card.status = Decision::Expired; }
+                        if card.status == Decision::Proposed {
+                            card.status = Decision::Expired;
+                        }
                         next.previous.push(card);
                     }
                 }
@@ -368,37 +482,50 @@ impl Transcript {
                 _ => None,
             })?;
             // A historical projection can learn a later outcome, never a capability.
-            let settled = turn.historical && matches!(
-                (card.status, next),
-                (Decision::Expired, Decision::Unknown | Decision::Rejected | Decision::Done | Decision::Failed)
-                | (Decision::Unknown, Decision::Done | Decision::Failed)
-            );
-            if !settled && !card.status.permits(next, turn.status == "done") { return None; }
+            let settled = turn.historical
+                && matches!(
+                    (card.status, next),
+                    (
+                        Decision::Expired,
+                        Decision::Unknown | Decision::Rejected | Decision::Done | Decision::Failed
+                    ) | (Decision::Unknown, Decision::Done | Decision::Failed)
+                );
+            if !settled && !card.status.permits(next, turn.status == "done") {
+                return None;
+            }
             card.status = next;
             card.reference = cause;
         } else if op == "chat_freeze" {
             let block = field(e, "block", 64)?;
             let previous = self.turns.iter_mut().find(|t| t.run == run)?;
             let frozen = previous.parts.iter_mut().find_map(|part| match part {
-                Part::Block { block: id, frozen, .. } if id == block => Some(frozen),
+                Part::Block {
+                    block: id, frozen, ..
+                } if id == block => Some(frozen),
                 _ => None,
             })?;
             *frozen = true;
         } else {
             let current = self.turns.back_mut()?;
-            if current.run != run || current.status != "running" { return None; }
+            if current.run != run || current.status != "running" {
+                return None;
+            }
             match op {
                 "chat_proposal" => current.propose(e)?,
                 "chat_status" => {
                     current.progress = Some(plain(e["message"].as_str()?, 512, false)?);
                 }
                 "chat_source" => {
-                    if current.sources.len() >= MAX_SOURCES { return None; }
+                    if current.sources.len() >= MAX_SOURCES {
+                        return None;
+                    }
                     current.sources.push(Source::read(e)?);
                 }
                 "chat_delta" => {
                     let text = field(e, "text", 16384)?;
-                    if current.bytes + text.len() > MAX_TEXT { return None; }
+                    if current.bytes + text.len() > MAX_TEXT {
+                        return None;
+                    }
                     current.bytes += text.len();
                     if let Some(Part::Text { text: tail }) = current.parts.last_mut() {
                         tail.push_str(text);
@@ -413,18 +540,27 @@ impl Transcript {
                         Part::Block { block, .. } => Some(block),
                         _ => None,
                     });
-                    if summary.len() > 2048 || blocks.clone().count() >= MAX_BLOCKS
+                    if summary.len() > 2048
+                        || blocks.clone().count() >= MAX_BLOCKS
                         || blocks.into_iter().any(|id| id == block)
                     {
                         return None;
                     }
                     current.parts.push(Part::Block {
-                        block: block.into(), summary: summary.into(), after_seq: seq, frozen: false,
+                        block: block.into(),
+                        summary: summary.into(),
+                        after_seq: seq,
+                        frozen: false,
                     });
                 }
                 "chat_end" => {
                     let status = e["status"].as_str()?;
-                    if !matches!(status, "done" | "interrupted" | "failed" | "incomplete" | "refused") { return None; }
+                    if !matches!(
+                        status,
+                        "done" | "interrupted" | "failed" | "incomplete" | "refused"
+                    ) {
+                        return None;
+                    }
                     current.reference = reference(e)?;
                     current.progress = None;
                     current.status = status.into();
@@ -444,28 +580,40 @@ pub struct ChatBus {
 
 impl Default for ChatBus {
     fn default() -> Self {
-        Self { chats: Mutex::default(), updates: broadcast::channel(BACKLOG).0 }
+        Self {
+            chats: Mutex::default(),
+            updates: broadcast::channel(BACKLOG).0,
+        }
     }
 }
 
 impl ChatBus {
     pub fn publish(&self, event: Value) {
-        let Some(id) = field(&event, "conversation", 64) else { return };
+        let Some(id) = field(&event, "conversation", 64) else {
+            return;
+        };
         let mut chats = self.chats.lock().unwrap();
         if event["op"] == "chat_clear" {
-            if chats.remove(id).is_none() { return; }
+            if chats.remove(id).is_none() {
+                return;
+            }
         } else if let Some(chat) = chats.get_mut(id) {
-            if chat.apply(&event).is_none() { return; }
+            if chat.apply(&event).is_none() {
+                return;
+            }
         } else {
             let mut first = Transcript::default();
-            if chats.len() >= MAX_CHATS || first.apply(&event).is_none() { return; }
+            if chats.len() >= MAX_CHATS || first.apply(&event).is_none() {
+                return;
+            }
             chats.insert(id.to_owned(), first);
         }
         // Never forward the store document directly: subscribers see only
         // the same validated, public Turn fields as on a reconnect.
         let wire = if event["op"] == "chat_restore" {
             serde_json::json!({"op":"chat_restore","conversation":id,"seq":event["seq"],
-                               "run":event["run"],"record":chats[id].turns.back()}).to_string()
+                               "run":event["run"],"record":chats[id].turns.back()})
+            .to_string()
         } else {
             event.to_string()
         };
@@ -474,8 +622,12 @@ impl ChatBus {
 
     pub fn request_stop(&self, id: &str, run: &str) -> bool {
         let mut chats = self.chats.lock().unwrap();
-        let Some(turn) = chats.get_mut(id).and_then(|t| t.turns.back_mut()) else { return false };
-        if turn.run != run || turn.status != "running" || turn.stopping { return false; }
+        let Some(turn) = chats.get_mut(id).and_then(|t| t.turns.back_mut()) else {
+            return false;
+        };
+        if turn.run != run || turn.status != "running" || turn.stopping {
+            return false;
+        }
         turn.stopping = true;
         true
     }
@@ -484,7 +636,9 @@ impl ChatBus {
         let mut chats = self.chats.lock().unwrap();
         if !chats.is_empty() {
             chats.clear();
-            let _ = self.updates.send(r#"{"op":"chat_snapshot","chats":{}}"#.into());
+            let _ = self
+                .updates
+                .send(r#"{"op":"chat_snapshot","chats":{}}"#.into());
         }
     }
 
@@ -492,7 +646,11 @@ impl ChatBus {
     pub fn subscribe(&self, initial: bool) -> (Option<Arc<str>>, broadcast::Receiver<Arc<str>>) {
         let chats = self.chats.lock().unwrap();
         let snapshot = (!initial || !chats.is_empty()).then(|| {
-            format!(r#"{{"op":"chat_snapshot","chats":{}}}"#, serde_json::to_string(&*chats).unwrap()).into()
+            format!(
+                r#"{{"op":"chat_snapshot","chats":{}}}"#,
+                serde_json::to_string(&*chats).unwrap()
+            )
+            .into()
         });
         (snapshot, self.updates.subscribe())
     }
@@ -543,7 +701,11 @@ mod tests {
         let mut record = archive();
         record["intent"] = json!("private-intent");
         record["parts"][0]["args"] = json!("private-argument");
-        annotation(&bus, 1, json!({"op":"chat_restore","record":record,"scope":"private-id"}));
+        annotation(
+            &bus,
+            1,
+            json!({"op":"chat_restore","record":record,"scope":"private-id"}),
+        );
         let wire = reader.try_recv().unwrap();
         assert!(!wire.contains("private"));
         let restored: Value = serde_json::from_str(&wire).unwrap();
@@ -556,7 +718,13 @@ mod tests {
         start(&bus, 2, "t", "retry");
         assert!(matches!(reader.try_recv(), Err(TryRecvError::Empty)));
         start(&bus, 2, "fresh", "new");
-        assert_eq!(snapshot(&bus)["chats"]["c"]["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            snapshot(&bus)["chats"]["c"]["turns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -568,37 +736,67 @@ mod tests {
             annotation(&bus, 2, decision("id", "proposed"));
             annotation(&bus, 2, decision("id", outcome));
             annotation(&bus, 3, decision("id", "running"));
-            assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][2]["status"], outcome);
+            assert_eq!(
+                snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][2]["status"],
+                outcome
+            );
         }
     }
 
     #[test]
     fn a_failure_reference_survives_reconnection_and_cannot_carry_a_message() {
-        for invalid in [json!("ValueError: private"), json!("E-0a1b2c3d"), json!("E-0A1B2C3D private"), json!(7), json!(null)] {
+        for invalid in [
+            json!("ValueError: private"),
+            json!("E-0a1b2c3d"),
+            json!("E-0A1B2C3D private"),
+            json!(7),
+            json!(null),
+        ] {
             let bus = ChatBus::default();
             let (_, mut reader) = bus.subscribe(true);
             start(&bus, 1, "t", "r");
             annotation(&bus, 2, proposal("id"));
             reader.try_recv().unwrap();
             reader.try_recv().unwrap();
-            annotation(&bus, 3, json!({"op":"chat_end","status":"failed","reference":invalid}));
+            annotation(
+                &bus,
+                3,
+                json!({"op":"chat_end","status":"failed","reference":invalid}),
+            );
             assert!(matches!(reader.try_recv(), Err(TryRecvError::Empty)));
             annotation(&bus, 3, json!({"op":"chat_end","status":"done"}));
             annotation(&bus, 4, decision("id", "running"));
             let mut failed = decision("id", "failed");
             failed["reference"] = invalid;
             annotation(&bus, 5, failed.clone());
-            assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][0]["status"], "running");
+            assert_eq!(
+                snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][0]["status"],
+                "running"
+            );
             failed["reference"] = json!("E-0A1B2C3D");
             annotation(&bus, 5, failed);
-            assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][0]["reference"], "E-0A1B2C3D");
+            assert_eq!(
+                snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][0]["reference"],
+                "E-0A1B2C3D"
+            );
         }
         let bus = ChatBus::default();
         let (_, _reader) = bus.subscribe(true);
         start(&bus, 1, "t", "r");
-        assert!(snapshot(&bus)["chats"]["c"]["turns"][0].get("reference").is_none());
-        annotation(&bus, 2, json!({"op":"chat_end","status":"failed","reference":"E-0A1B2C3D"}));
-        assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["reference"], "E-0A1B2C3D");
+        assert!(
+            snapshot(&bus)["chats"]["c"]["turns"][0]
+                .get("reference")
+                .is_none()
+        );
+        annotation(
+            &bus,
+            2,
+            json!({"op":"chat_end","status":"failed","reference":"E-0A1B2C3D"}),
+        );
+        assert_eq!(
+            snapshot(&bus)["chats"]["c"]["turns"][0]["reference"],
+            "E-0A1B2C3D"
+        );
     }
 
     #[test]
@@ -606,12 +804,16 @@ mod tests {
         let bus = ChatBus::default();
         let (_, mut reader) = bus.subscribe(true);
         for (path, value) in [
-            ("/historical", json!(null)), ("/status", json!("running")),
-            ("/parts/2/status", json!("proposed")), ("/parts/2/status", json!("running")),
-            ("/parts/1/frozen", json!(false)), ("/parts/1/summary", json!("x".repeat(2049))),
+            ("/historical", json!(null)),
+            ("/status", json!("running")),
+            ("/parts/2/status", json!("proposed")),
+            ("/parts/2/status", json!("running")),
+            ("/parts/1/frozen", json!(false)),
+            ("/parts/1/summary", json!("x".repeat(2049))),
             ("/parts/0/text", json!("x".repeat(MAX_TEXT + 1))),
-            ("/sources/0/url", json!("file:///local")), ("/run", json!("different")),
-            ("/files", json!(["a","b","c","d","e"])),
+            ("/sources/0/url", json!("file:///local")),
+            ("/run", json!("different")),
+            ("/files", json!(["a", "b", "c", "d", "e"])),
         ] {
             let mut record = archive();
             *record.pointer_mut(path).unwrap() = value;
@@ -626,7 +828,9 @@ mod tests {
         let bus = ChatBus::default();
         for n in 0..100 {
             let id = format!("retired-{n}");
-            bus.publish(json!({"op":"chat_restore","seq":1,"conversation":id,"run":"r","record":archive()}));
+            bus.publish(
+                json!({"op":"chat_restore","seq":1,"conversation":id,"run":"r","record":archive()}),
+            );
             bus.publish(json!({"op":"chat_clear","conversation":id}));
         }
         let mut record = archive();
@@ -646,7 +850,7 @@ mod tests {
     #[test]
     fn archive_windows_obey_the_same_limits_as_live_conversations() {
         let bus = ChatBus::default();
-        for n in 1..=MAX_TURNS+1 {
+        for n in 1..=MAX_TURNS + 1 {
             let mut record = archive();
             record["turn"] = json!(format!("turn-{n}"));
             record["run"] = json!(format!("r{n}"));
@@ -657,7 +861,10 @@ mod tests {
         }
         let cut = snapshot(&bus);
         assert_eq!(cut["chats"].as_object().unwrap().len(), MAX_CHATS);
-        assert_eq!(cut["chats"]["c"]["turns"].as_array().unwrap().len(), MAX_TURNS);
+        assert_eq!(
+            cut["chats"]["c"]["turns"].as_array().unwrap().len(),
+            MAX_TURNS
+        );
     }
 
     #[test]
@@ -667,7 +874,11 @@ mod tests {
             let (_, mut slow) = bus.subscribe(true);
             start(&bus, 1, "t", "r");
             annotation(&bus, 2, json!({"op":"chat_delta","text":"before"}));
-            annotation(&bus, 3, json!({"op":"chat_block_reserve","block":"b","summary":"total"}));
+            annotation(
+                &bus,
+                3,
+                json!({"op":"chat_block_reserve","block":"b","summary":"total"}),
+            );
             annotation(&bus, 4, proposal("id"));
             annotation(&bus, 5, json!({"op":"chat_delta","text":"after"}));
             annotation(&bus, 6, decision("id", "running")); // not before chat_end
@@ -679,22 +890,33 @@ mod tests {
             assert_eq!(parts[2]["status"], "proposed");
             assert_eq!(parts[3]["text"], "after");
             let executed = !matches!(outcome, "rejected" | "expired");
-            annotation(&bus, 7, decision("id", if executed { "running" } else { outcome }));
+            annotation(
+                &bus,
+                7,
+                decision("id", if executed { "running" } else { outcome }),
+            );
             start(&bus, 8, "t2", "r2");
             for seq in 9..=90 {
-                bus.publish(json!({"op":"chat_delta","seq":seq,"conversation":"c","run":"r2","text":"a"}));
+                bus.publish(
+                    json!({"op":"chat_delta","seq":seq,"conversation":"c","run":"r2","text":"a"}),
+                );
             }
             assert!(matches!(slow.try_recv(), Err(TryRecvError::Lagged(_))));
             let (cut, mut next) = bus.subscribe(false);
             let resumed: Value = serde_json::from_str(&cut.unwrap()).unwrap();
-            assert_eq!(resumed["chats"]["c"]["turns"][0]["parts"][2]["status"],
-                       if executed { "running" } else { outcome });
+            assert_eq!(
+                resumed["chats"]["c"]["turns"][0]["parts"][2]["status"],
+                if executed { "running" } else { outcome }
+            );
             annotation(&bus, 91, decision("id", "running"));
             annotation(&bus, 91, decision("id", "proposed"));
             annotation(&bus, 91, decision("id", "rejected"));
             if executed {
                 annotation(&bus, 91, decision("id", outcome));
-                assert_eq!(serde_json::from_str::<Value>(&next.try_recv().unwrap()).unwrap()["status"], outcome);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&next.try_recv().unwrap()).unwrap()["status"],
+                    outcome
+                );
                 annotation(&bus, 92, decision("id", "done"));
             }
             assert!(matches!(next.try_recv(), Err(TryRecvError::Empty)));
@@ -745,11 +967,18 @@ mod tests {
         start(&bus, 1, "t", "r");
         let (_, mut rx) = bus.subscribe(false);
         for (field, bad) in [
-            ("label", json!("é".repeat(129))), ("title", json!("a\n")),
-            ("tone", json!("link")), ("args", json!([123])), ("command", json!("fn")),
-            ("proposal_id", json!("")), ("status", json!("done")), ("status", json!({"proposed":null})),
-            ("detail", json!("a".repeat(2049))), ("detail", json!([["a", 3]])),
-            ("detail", json!(vec![["a","b"]; 13])), ("detail", json!(vec![["a", &"b".repeat(512)]; 4])),
+            ("label", json!("é".repeat(129))),
+            ("title", json!("a\n")),
+            ("tone", json!("link")),
+            ("args", json!([123])),
+            ("command", json!("fn")),
+            ("proposal_id", json!("")),
+            ("status", json!("done")),
+            ("status", json!({"proposed":null})),
+            ("detail", json!("a".repeat(2049))),
+            ("detail", json!([["a", 3]])),
+            ("detail", json!(vec![["a", "b"]; 13])),
+            ("detail", json!(vec![["a", &"b".repeat(512)]; 4])),
         ] {
             let mut item = proposal("a");
             item[field] = bad;
@@ -758,7 +987,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         for seq in 2..10 {
             annotation(&bus, seq, proposal(&seq.to_string()));
-            annotation(&bus, seq+1, proposal(&seq.to_string())); // duplicate
+            annotation(&bus, seq + 1, proposal(&seq.to_string())); // duplicate
         }
         annotation(&bus, 10, proposal("ninth"));
         annotation(&bus, 10, json!({"op":"chat_end","status":"done"}));
@@ -770,7 +999,10 @@ mod tests {
         let log = &snapshot(&bus)["chats"]["c"];
         assert_eq!(log["seq"], 10);
         assert_eq!(log["turns"][0]["status"], "done");
-        assert_eq!(log["turns"][0]["parts"].as_array().unwrap().len(), MAX_PROPOSALS);
+        assert_eq!(
+            log["turns"][0]["parts"].as_array().unwrap().len(),
+            MAX_PROPOSALS
+        );
     }
 
     #[test]
@@ -779,10 +1011,18 @@ mod tests {
         let (_, mut slow) = bus.subscribe(true);
         start(&bus, 1, "t", "r");
         annotation(&bus, 2, json!({"op":"chat_delta","text":"a"}));
-        annotation(&bus, 3, json!({"op":"chat_source","label":"Orders","detail":"June",
-                                   "url":"https://example.org:443/a%20b?x=3#t"}));
+        annotation(
+            &bus,
+            3,
+            json!({"op":"chat_source","label":"Orders","detail":"June",
+                                   "url":"https://example.org:443/a%20b?x=3#t"}),
+        );
         for seq in 4..=100 {
-            annotation(&bus, seq, json!({"op":"chat_status","message":seq.to_string()}));
+            annotation(
+                &bus,
+                seq,
+                json!({"op":"chat_status","message":seq.to_string()}),
+            );
         }
         assert!(matches!(slow.try_recv(), Err(TryRecvError::Lagged(_))));
         let (cut, mut next) = bus.subscribe(false);
@@ -794,7 +1034,10 @@ mod tests {
         annotation(&bus, 102, json!({"op":"chat_end","status":"interrupted"}));
         annotation(&bus, 103, json!({"op":"chat_status","message":"late"}));
         annotation(&bus, 103, json!({"op":"chat_source","label":"late"}));
-        assert_eq!(serde_json::from_str::<Value>(&next.try_recv().unwrap()).unwrap()["seq"], 101);
+        assert_eq!(
+            serde_json::from_str::<Value>(&next.try_recv().unwrap()).unwrap()["seq"],
+            101
+        );
         let final_log = snapshot(&bus);
         let last = &final_log["chats"]["c"]["turns"][0];
         assert!(last.get("progress").is_none());
@@ -824,20 +1067,43 @@ mod tests {
         ] {
             annotation(&bus, 2, event);
         }
-        for url in ["javascript:x", "data:image/png;base64,abc", "//example.org", "/img", "http:",
-                    "https:///x", "https://a@b", "http://host:65536", "https://host/%", "http://a\\b",
-                    "https://a/<img>", "https://a/\t", &format!("http://a/{}", "a".repeat(2040))] {
+        for url in [
+            "javascript:x",
+            "data:image/png;base64,abc",
+            "//example.org",
+            "/img",
+            "http:",
+            "https:///x",
+            "https://a@b",
+            "http://host:65536",
+            "https://host/%",
+            "http://a\\b",
+            "https://a/<img>",
+            "https://a/\t",
+            &format!("http://a/{}", "a".repeat(2040)),
+        ] {
             annotation(&bus, 2, json!({"op":"chat_source","label":"a","url":url}));
         }
         assert!(matches!(updates.try_recv(), Err(TryRecvError::Empty)));
-        annotation(&bus, 2, json!({"op":"chat_status","message":"é".repeat(256)}));
+        annotation(
+            &bus,
+            2,
+            json!({"op":"chat_status","message":"é".repeat(256)}),
+        );
         for seq in 3..=11 {
-            annotation(&bus, seq, json!({"op":"chat_source","label":"a".repeat(256),
-                "detail":"é".repeat(512),"url":"http://[::1]:8000/"}));
+            annotation(
+                &bus,
+                seq,
+                json!({"op":"chat_source","label":"a".repeat(256),
+                "detail":"é".repeat(512),"url":"http://[::1]:8000/"}),
+            );
         }
         let log = &snapshot(&bus)["chats"]["c"];
         assert_eq!(log["seq"], 10);
-        assert_eq!(log["turns"][0]["sources"].as_array().unwrap().len(), MAX_SOURCES);
+        assert_eq!(
+            log["turns"][0]["sources"].as_array().unwrap().len(),
+            MAX_SOURCES
+        );
     }
 
     #[test]
@@ -849,15 +1115,24 @@ mod tests {
         assert!(initial.is_none());
         start(bus, 1, "t", "r");
         for seq in 2..=10_001 {
-            bus.publish(json!({"op":"chat_delta","conversation":"c","seq":seq,"run":"r","text":"é"}));
+            bus.publish(
+                json!({"op":"chat_delta","conversation":"c","seq":seq,"run":"r","text":"é"}),
+            );
         }
-        assert!(matches!(slow.try_recv(), Err(TryRecvError::Lagged(n)) if n == 10_001 - BACKLOG as u64));
+        assert!(
+            matches!(slow.try_recv(), Err(TryRecvError::Lagged(n)) if n == 10_001 - BACKLOG as u64)
+        );
         let (cut, mut next) = bus.subscribe(false);
-        bus.publish(json!({"op":"chat_end","conversation":"c","seq":10002,"run":"r","status":"done"}));
+        bus.publish(
+            json!({"op":"chat_end","conversation":"c","seq":10002,"run":"r","status":"done"}),
+        );
         let projection: Value = serde_json::from_str(&cut.unwrap()).unwrap();
         let log = &projection["chats"]["c"];
         assert_eq!(log["seq"], 10001);
-        assert_eq!(log["turns"][0]["parts"], json!([{"text":"é".repeat(10_000)}]));
+        assert_eq!(
+            log["turns"][0]["parts"],
+            json!([{"text":"é".repeat(10_000)}])
+        );
         let tail: Value = serde_json::from_str(&next.try_recv().unwrap()).unwrap();
         assert_eq!(tail["seq"], 10002);
         assert!(matches!(next.try_recv(), Err(TryRecvError::Empty)));
@@ -875,28 +1150,36 @@ mod tests {
             json!({"op":"chat_delta","text":"after"}),
             json!({"op":"chat_end","status":"done"}),
             json!({"op":"chat_freeze","block":"b"}),
-        ].iter_mut().enumerate() {
-            event["seq"] = json!(i+2);
+        ]
+        .iter_mut()
+        .enumerate()
+        {
+            event["seq"] = json!(i + 2);
             event["run"] = json!("r");
             event["conversation"] = json!("c");
             bus.publish(event.take());
         }
-        assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["parts"],json!([
-            {"text":"before"},{"block":"b","summary":"KPI","after_seq":3,"frozen":true},{"text":"after"}
-        ]));
-        start(&bus, 7, "t","r2");
-        assert!(!bus.request_stop("c","r"));
-        assert!(!bus.request_stop("other","r2"));
-        assert!(bus.request_stop("c","r2"));
-        assert!(!bus.request_stop("c","r2"));
+        assert_eq!(
+            snapshot(&bus)["chats"]["c"]["turns"][0]["parts"],
+            json!([
+                {"text":"before"},{"block":"b","summary":"KPI","after_seq":3,"frozen":true},{"text":"after"}
+            ])
+        );
+        start(&bus, 7, "t", "r2");
+        assert!(!bus.request_stop("c", "r"));
+        assert!(!bus.request_stop("other", "r2"));
+        assert!(bus.request_stop("c", "r2"));
+        assert!(!bus.request_stop("c", "r2"));
         bus.publish(json!({"op":"chat_delta","seq":8,"conversation":"c","run":"r","text":"late"}));
-        bus.publish(json!({"op":"chat_end","seq":8,"conversation":"c","run":"r2","status":"interrupted"}));
+        bus.publish(
+            json!({"op":"chat_end","seq":8,"conversation":"c","run":"r2","status":"interrupted"}),
+        );
         let now = snapshot(&bus);
         let turns = now["chats"]["c"]["turns"].as_array().unwrap();
-        assert_eq!(turns.len(),1);
-        assert_eq!(turns[0]["status"],"interrupted");
-        assert_eq!(turns[0]["parts"],json!([]));
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["status"], "interrupted");
+        assert_eq!(turns[0]["parts"], json!([]));
         bus.publish(json!({"op":"chat_clear","conversation":"c"}));
-        assert_eq!(snapshot(&bus)["chats"],json!({}));
+        assert_eq!(snapshot(&bus)["chats"], json!({}));
     }
 }

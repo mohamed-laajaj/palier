@@ -683,7 +683,7 @@ function sameView(prev, data) {
   if (data.kind === "slider" && Array.isArray(prev.props.value) !== Array.isArray(data.props.value)) return false;
   // Relabelling a range input while a key or pointer is down must not detach it.
   return CONTROL_ATTRIBUTES.every(key =>
-    (data.kind === "slider" && key === "label") ||
+    (data.kind === "slider" && ["label", "min", "max", "step"].includes(key)) ||
     JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
 }
 
@@ -711,6 +711,7 @@ function set(data) {
     const moved = known.data.parent !== data.parent || compare(known.data.order, data.order);
     const previous = known.data;
     known.data = data;
+    if (data.kind === "slider" && !compatibleEdit(previous, data)) known.view.cancelPending();
     known.view.update?.(props);
     feedback.changed(previous, known.view, data);
     widen(known);
@@ -744,9 +745,10 @@ function set(data) {
     preview: active => { if (!stale()) feedback.preview(data.id, active); },
     send(value) {
       if (stale()) return false;
-      const current = elements.get(data.id)?.data;
+      const mounted = elements.get(data.id);
+      const current = mounted?.data;
       // A late slider tick may outlive its node, but not a change of value domain.
-      if (!current || (current !== data && data.kind === "slider" && !compatibleEdit(data, current))) return false;
+      if (!current || (data.kind === "slider" && (mounted !== entry || current.props.disabled))) return false;
       const {form, submit} = current.props;
       if (form) {
         drafts.set(form, {...drafts.get(form), [data.id]: value});

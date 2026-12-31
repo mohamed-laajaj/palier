@@ -19,6 +19,8 @@ from ..diagnostics import declared, public_message, report
 from ..reactive import Owner, ReactiveError, Runtime, Signal, State, observe
 from ..reactive.owner import current_owner
 from ..user import UserContext
+from ..validation import _numeric_scalar
+from ._modules import AppModule
 from .jobs import Broker, Jobs
 from .recovery import Recovery
 from .urls import UrlBindings
@@ -68,6 +70,7 @@ class Screen:
     ) -> None:
         self.project, self.inspect, self.watch_file = project, inspect, watch_file
         self.exporting = exporting
+        self.module: AppModule | None = None
         self.studio = None if exporting else os.environ.get("PALIER_STUDIO_ORIGIN")
         self.runtime = Runtime()
         self.jobs = Jobs(self.runtime, user, broker, wake)
@@ -250,6 +253,7 @@ class Screen:
         order = self.reserve()
         if key is not None and (not isinstance(key, str) or not key.strip()):
             raise ValueError("Expected a non-empty key.")
+        span = _numeric_scalar(span)
         if span is not None and (type(span) is not int or not 1 <= span <= 12):
             raise ValueError("span must be an integer between 1 and 12.")
         ident = f"k:{key}" if key is not None else f"v:{order[-1]}"
@@ -367,6 +371,9 @@ class Screen:
         self.assets.clear()
         self._resident_assets &= live_assets
         for ident in self._removed:
+            if ident in self._dirty and self.kinds.get(ident) == "slider" and ident.startswith("k:"):
+                # A keyed slider rebuilt in a view can update its domain in place.
+                continue
             yield {"op": "del", "id": ident}
         self._removed.clear()
         if self.page is not None:
@@ -460,6 +467,9 @@ class Screen:
             if self.chat is not None:
                 step(self.chat.jobs.close)
                 step(self.chat.jobs._release_lease)
+            if self.module is not None:
+                step(self.module.close)
+                self.module = None
             self.controls.clear()
             self._invalidators.clear()
             self._url_states.clear()

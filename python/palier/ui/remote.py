@@ -127,7 +127,10 @@ def remote_table(
     if source.snapshot and source.statement is None:
         data.pin()
     if screen.exporting:
-        raise ValueError("Use a bounded .limit() table for an offline snapshot.")
+        raise ValueError(
+            'Offline HTML cannot use remote=True or remote="auto". Use p.table(data.limit(5000)) '
+            "without remote options. --max-table-rows only caps embedded rows, not the SQL query."
+        )
 
     def plan() -> Props:
         data._epoch()

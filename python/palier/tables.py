@@ -13,6 +13,25 @@ from .errors import PalierError
 from .hashing import DOMAIN_TABLE, Hasher
 
 
+def duckdb_schema(schema: pa.Schema, columns: frozenset[str] | None = None) -> pa.Schema:
+    """DuckDB reserves two otherwise valid Arrow nanosecond timestamps for infinity."""
+    return pa.schema([
+        field.with_metadata({**(field.metadata or {}), b"palier:logical": b"duckdb:timestamp_ns"})
+        if field.type == pa.timestamp("ns") and (columns is None or field.name in columns) else field
+        for field in schema
+    ], metadata=schema.metadata)
+
+
+def duckdb_table(table: pa.Table, columns: frozenset[str] | None = None) -> pa.Table:
+    schema = duckdb_schema(table.schema, columns)
+    return table if table.schema.equals(schema, check_metadata=True) else table.cast(schema)
+
+
+def is_duckdb_timestamp(field: pa.Field) -> bool:
+    return (field.type == pa.timestamp("ns")
+            and (field.metadata or {}).get(b"palier:logical") == b"duckdb:timestamp_ns")
+
+
 def _is_missing(value: Any, pd: Any = None) -> bool:
     """Return True for scalar missing markers without tripping on non-scalar objects."""
     if value is None:
@@ -107,6 +126,8 @@ def to_arrow(value: Any, index: bool = True) -> pa.Table:
 
     # DuckDB relations and generic Arrow-capable objects (skip Pandas so _from_pandas handles index/mixed dtypes).
     if not mod.startswith("pandas"):
+        if mod.split(".")[0] in ("duckdb", "_duckdb") and hasattr(value, "to_arrow_table"):
+            return duckdb_table(value.to_arrow_table())
         if callable(getattr(value, "arrow", None)):
             return _as_table(value.arrow())
         if callable(getattr(value, "to_arrow", None)):

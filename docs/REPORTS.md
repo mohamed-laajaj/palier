@@ -6,6 +6,8 @@ For an in-memory table, exports follow the active search and sort, not the check
 
 ## Replacing an HTML report
 
+Use `p.table(data.limit(5000))` for SQL, without `remote=True`, `remote="auto"` or automatic paging options. `--max-table-rows` limits the HTML payload per table (default 5000), not the SQL query. For DuckDB `TIMESTAMP_NS` infinities, see the [XLSX restrictions](REMOTE_TABLES.md#duckdb).
+
 `palier export html` writes a regular file beside the destination, then renames it into place. A failed write leaves the previous report intact. Both the directory and an existing report must be writable. A symbolic link keeps pointing to the updated target; other hard links still open the previous report.
 
 On POSIX, replacement keeps the owner and ordinary permission bits. If the original group cannot be restored (for example after moving a file from a shared folder), the new file can keep the directory’s default group **only if** group and other permissions match, as in `0600` or `0644`. Otherwise the export fails and the old report remains intact. Choose a new output path or, if appropriate, use `chgrp` to assign the report to a group you belong to.

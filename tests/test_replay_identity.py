@@ -885,6 +885,31 @@ if (scenario === "same_account_slider_remount_preserves_last_value") {
   assert.equal(ws.sent[1]["k:level"], 12);
 }
 
+if (scenario === "dynamic_slider_domain") {
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "1".repeat(32), true, CTX_A);
+  snap(ws, "g1", 1, [sliderEl()]);
+  const level = findInput("k:level");
+  level.focus();
+  level.value = "11";
+  level.dispatch("input");
+  level.value = "90";
+  level.dispatch("input");
+  const next = sliderEl(12);
+  Object.assign(next.props, { min: 2, max: 20, step: 2 });
+  ws.recv({ op: "run", run: { busy: true, native: stamp("g1", 1) } });
+  ws.recv({ op: "set", ...next });
+  ws.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 2), base: 1, event: ws.sent[0].__palier_event__.id } } });
+  flushTimers(100);
+  assert.equal(findInput("k:level"), level);
+  assert.equal(document.activeElement, level);
+  assert.equal(ws.sent.length, 1);
+  level.value = "14";
+  level.dispatch("input");
+  assert.equal(ws.sent[1]["k:level"], 14);
+}
+
 if (scenario === "diff_context_blocks_delayed_slider_tick") {
   sessionStore.setItem(SESSION_KEY, "1".repeat(32));
   sessionStore.setItem(CTX_KEY, CTX_A);
@@ -1303,6 +1328,7 @@ def _run_node(scenario: str) -> None:
         "back_during_mount",
         "replace_during_mount",
         "same_account_slider_remount_preserves_last_value",
+        "dynamic_slider_domain",
         "diff_context_blocks_delayed_slider_tick",
         "diff_context_purges_all_vectors",
         "missing_context_fails_closed",

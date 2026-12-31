@@ -6,6 +6,8 @@ Pour une table en mémoire, l’export suit la recherche et le tri actifs, pas l
 
 ## Remplacer un rapport HTML
 
+Pour SQL, utilisez `p.table(data.limit(5000))` sans `remote=True`, `remote="auto"` ni option de pagination automatique. `--max-table-rows` limite les lignes intégrées par table au HTML (5000 par défaut), pas la requête SQL. Pour les valeurs infinies de DuckDB `TIMESTAMP_NS`, consultez les [limites XLSX](REMOTE_TABLES.md#duckdb).
+
 `palier export html` écrit un fichier ordinaire à côté de la destination puis le renomme. Si l’écriture échoue, l’ancien rapport reste intact. Le dossier et le rapport existant doivent être accessibles en écriture. Un lien symbolique continue de pointer vers la cible mise à jour ; les autres liens physiques ouvrent toujours l’ancien rapport.
 
 Sur les systèmes POSIX, le remplacement conserve le propriétaire et les permissions ordinaires. Si le groupe d’origine ne peut pas être rétabli (après un déplacement depuis un dossier partagé, par exemple), le nouveau fichier peut garder le groupe par défaut du dossier **uniquement si** les permissions du groupe et des autres sont identiques, comme pour `0600` ou `0644`. Sinon l’export échoue et le rapport précédent reste intact. Choisissez un nouveau chemin de sortie ou, si cela convient, utilisez `chgrp` pour attribuer le rapport à l’un de vos groupes.

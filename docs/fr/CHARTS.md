@@ -26,6 +26,8 @@ Avec `p.metric(delta=...)`, la flèche suit le signe du premier montant ou de la
 
 ## Choisir une représentation
 
+Les paramètres `y_ref`, `start`, `target` et `size` acceptent les scalaires numériques finis NumPy, y compris ceux issus de pandas. `bins` exige un entier de 1 à 200. Les booléens, tableaux et durées ne sont pas des nombres dans ces paramètres.
+
 | Question | Appel | Clé d’un filtre facultatif |
 |---|---|---|
 | Comment la mesure évolue-t-elle ? | `p.line(d, x="date", y="revenue", points=True)` | `select="date"` |

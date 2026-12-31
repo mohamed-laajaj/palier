@@ -6,8 +6,8 @@ use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, BodyDataStream, Bytes};
@@ -23,8 +23,8 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, broadcast};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{OwnedSemaphorePermit, broadcast};
 
 #[derive(Clone, Copy)]
 struct PeerIp(Option<IpAddr>);
@@ -46,7 +46,6 @@ impl ConnPermit {
 struct RequestTrace {
     trace_id: String,
 }
-
 
 use crate::app::{
     App, AuthMode, DISK_UPLOAD_THRESHOLD, ServerConfig, UploadPayload, UploadResult,
@@ -77,26 +76,128 @@ const CACHE_NO_STORE: &str = "no-store";
 
 pub fn router(app: Arc<App>) -> Router {
     let prefix = app.config.base_path.clone();
-    let routes = Router::new().route("/", get(|h: HeaderMap, State(app): State<Arc<App>>| async move { prefixed_asset(h, "text/html", PAGE, &app.config.base_path) }))
-        .route("/style.css", get(|h: HeaderMap, State(app): State<Arc<App>>| async move { prefixed_asset(h, "text/css", include_str!("../web/style.css"), &app.config.base_path) }))
-        .route("/chat.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/chat.js"))))
-        .route("/chat_text.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/chat_text.js"))))
-        .route("/chat_input.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/chat_input.js"))))
-        .route("/chat_history.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/chat_history.js"))))
-        .route("/native.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/native.js"))))
-        .route("/app.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/app.js"))))
-        .route("/widgets.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/widgets.js"))))
-        .route("/chart.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/chart.js"))))
-        .route("/analysis.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/analysis.js"))))
-        .route("/chart_tools.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/chart_tools.js"))))
-        .route("/plot_adapter.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/plot_adapter.js"))))
-        .route("/table.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/table.js"))))
-        .route("/dom.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/dom.js"))))
-        .route("/layout.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/layout.js"))))
-        .route("/theme.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/theme.js"))))
-        .route("/a11y.js", get(|h: HeaderMap| asset_with_headers(h, "text/javascript", include_str!("../web/a11y.js"))))
-        .route("/fonts/geist.woff2", get(|h: HeaderMap| font(h, include_bytes!("../web/fonts/geist.woff2"))))
-        .route("/fonts/geist-mono.woff2", get(|h: HeaderMap| font(h, include_bytes!("../web/fonts/geist-mono.woff2"))))
+    let routes = Router::new()
+        .route(
+            "/",
+            get(|h: HeaderMap, State(app): State<Arc<App>>| async move {
+                prefixed_asset(h, "text/html", PAGE, &app.config.base_path)
+            }),
+        )
+        .route(
+            "/style.css",
+            get(|h: HeaderMap, State(app): State<Arc<App>>| async move {
+                prefixed_asset(
+                    h,
+                    "text/css",
+                    include_str!("../web/style.css"),
+                    &app.config.base_path,
+                )
+            }),
+        )
+        .route(
+            "/chat.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/chat.js"))
+            }),
+        )
+        .route(
+            "/chat_text.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/chat_text.js"))
+            }),
+        )
+        .route(
+            "/chat_input.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/chat_input.js"))
+            }),
+        )
+        .route(
+            "/chat_history.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/chat_history.js"))
+            }),
+        )
+        .route(
+            "/native.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/native.js"))
+            }),
+        )
+        .route(
+            "/app.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/app.js"))
+            }),
+        )
+        .route(
+            "/widgets.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/widgets.js"))
+            }),
+        )
+        .route(
+            "/chart.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/chart.js"))
+            }),
+        )
+        .route(
+            "/analysis.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/analysis.js"))
+            }),
+        )
+        .route(
+            "/chart_tools.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/chart_tools.js"))
+            }),
+        )
+        .route(
+            "/plot_adapter.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/plot_adapter.js"))
+            }),
+        )
+        .route(
+            "/table.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/table.js"))
+            }),
+        )
+        .route(
+            "/dom.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/dom.js"))
+            }),
+        )
+        .route(
+            "/layout.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/layout.js"))
+            }),
+        )
+        .route(
+            "/theme.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/theme.js"))
+            }),
+        )
+        .route(
+            "/a11y.js",
+            get(|h: HeaderMap| {
+                asset_with_headers(h, "text/javascript", include_str!("../web/a11y.js"))
+            }),
+        )
+        .route(
+            "/fonts/geist.woff2",
+            get(|h: HeaderMap| font(h, include_bytes!("../web/fonts/geist.woff2"))),
+        )
+        .route(
+            "/fonts/geist-mono.woff2",
+            get(|h: HeaderMap| font(h, include_bytes!("../web/fonts/geist-mono.woff2"))),
+        )
         .route("/health", get(|| async { "ok" }))
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
@@ -104,27 +205,42 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/table/{sid}/{name}/export", get(table_export))
         .route("/table/{sid}/{name}/arrow", get(table_arrow))
         .route("/asset/{sid}/{name}", get(session_asset))
-        .route("/upload/{sid}", post(upload_file).layer(DefaultBodyLimit::disable()))
+        .route(
+            "/upload/{sid}",
+            post(upload_file).layer(DefaultBodyLimit::disable()),
+        )
         .route("/session-check", get(session_check))
         .route("/ws", get(connect))
         .layer(middleware::from_fn_with_state(app.clone(), check_host))
         .with_state(app);
-    if prefix.is_empty() { return routes; }
+    if prefix.is_empty() {
+        return routes;
+    }
     let base = format!("{prefix}/");
-    Router::new().nest(&base, routes)
-        .route(&prefix, get(move |uri: axum::http::Uri| async move {
+    Router::new().nest(&base, routes).route(
+        &prefix,
+        get(move |uri: axum::http::Uri| async move {
             let suffix = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
             axum::response::Redirect::temporary(&format!("{base}{suffix}"))
-        }))
+        }),
+    )
 }
 
 fn prefixed_asset(h: HeaderMap, kind: &str, body: &str, prefix: &str) -> Response {
     // Rewrite only absolute resource URLs. Replacing all quote-slash pairs
     // also corrupts self-closing SVG elements in the page shell.
-    let bytes = Bytes::from(body.replace("href=\"/", &format!("href=\"{prefix}/"))
-        .replace("src=\"/", &format!("src=\"{prefix}/"))
-        .replace("url(\"/", &format!("url(\"{prefix}/")));
-    cached_response(&h, format!("{kind}; charset=utf-8"), CACHE_REVALIDATE, &bytes, || Body::from(bytes.clone()))
+    let bytes = Bytes::from(
+        body.replace("href=\"/", &format!("href=\"{prefix}/"))
+            .replace("src=\"/", &format!("src=\"{prefix}/"))
+            .replace("url(\"/", &format!("url(\"{prefix}/")),
+    );
+    cached_response(
+        &h,
+        format!("{kind}; charset=utf-8"),
+        CACHE_REVALIDATE,
+        &bytes,
+        || Body::from(bytes.clone()),
+    )
 }
 
 async fn ready(State(app): State<Arc<App>>) -> Response {
@@ -132,7 +248,11 @@ async fn ready(State(app): State<Arc<App>>) -> Response {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "5")],
-            if app.is_draining() { "draining" } else { "no Python worker is ready" },
+            if app.is_draining() {
+                "draining"
+            } else {
+                "no Python worker is ready"
+            },
         )
             .into_response()
     } else {
@@ -147,12 +267,18 @@ async fn metrics(
     Extension(PeerIp(ip)): Extension<PeerIp>,
 ) -> Response {
     let permitted = if let Some(token) = &app.config.metrics_token {
-        headers.get(header::AUTHORIZATION).is_some_and(|v| ct_eq(v.as_bytes(), format!("Bearer {token}").as_bytes()))
+        headers
+            .get(header::AUTHORIZATION)
+            .is_some_and(|v| ct_eq(v.as_bytes(), format!("Bearer {token}").as_bytes()))
     } else {
-        ip.is_some_and(|ip| ip.is_loopback()) && !headers.contains_key("forwarded")
-            && !headers.contains_key("x-forwarded-for") && !headers.contains_key("x-real-ip")
+        ip.is_some_and(|ip| ip.is_loopback())
+            && !headers.contains_key("forwarded")
+            && !headers.contains_key("x-forwarded-for")
+            && !headers.contains_key("x-real-ip")
     };
-    if !permitted { return StatusCode::FORBIDDEN.into_response(); }
+    if !permitted {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let wants_prom = params
         .get("format")
         .is_some_and(|f| f.eq_ignore_ascii_case("prometheus"))
@@ -202,35 +328,41 @@ fn verify_session_owner(
     Ok(())
 }
 
-fn check_session_owner(app: &App, headers: &HeaderMap, peer_ip: Option<IpAddr>, sid: &str) -> Result<(), StatusCode> {
+fn check_session_owner(
+    app: &App,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    sid: &str,
+) -> Result<(), StatusCode> {
     if app.config.auth_mode == AuthMode::None {
         return Ok(());
     }
     // Validate credentials before looking up `sid` so unauthenticated callers cannot probe session IDs.
     let _ = extract_user_with_peer(&app.config, headers, peer_ip)?;
-    match app.with_session(sid, |session| verify_session_owner(app, headers, peer_ip, session)) {
+    match app.with_session(sid, |session| {
+        verify_session_owner(app, headers, peer_ip, session)
+    }) {
         Some(res) => res,
         None => Err(StatusCode::NOT_FOUND),
     }
 }
 
 fn rate_limit_key(app: &App, headers: &HeaderMap, peer_ip: Option<IpAddr>, sid: &str) -> String {
-    if app.config.auth_mode != AuthMode::None {
-        if let Ok(Some(user)) = extract_user_with_peer(&app.config, headers, peer_ip) {
-            if user.authenticated && !user.id.is_empty() {
-                return format!("user:{}", user.id);
-            }
-        }
+    if app.config.auth_mode != AuthMode::None
+        && let Ok(Some(user)) = extract_user_with_peer(&app.config, headers, peer_ip)
+        && user.authenticated
+        && !user.id.is_empty()
+    {
+        return format!("user:{}", user.id);
     }
     if !app.local_only {
-        if app.config.trusts_proxy_headers(peer_ip) {
-            if let Some(ip) = header_str(headers, &["x-forwarded-for", "x-real-ip"])
+        if app.config.trusts_proxy_headers(peer_ip)
+            && let Some(ip) = header_str(headers, &["x-forwarded-for", "x-real-ip"])
                 .and_then(|raw| raw.split(',').next())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                return format!("ip:{ip}");
-            }
+        {
+            return format!("ip:{ip}");
         }
         if let Some(ip) = peer_ip {
             return format!("ip:{ip}");
@@ -295,10 +427,19 @@ fn cached_response(
     if let Ok(val) = HeaderValue::from_str(&etag) {
         headers.insert(header::ETAG, val);
     }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(cache_control),
+    );
     headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(POLICY),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     if etag_matches(req_headers, &etag) {
         return (StatusCode::NOT_MODIFIED, headers).into_response();
@@ -393,12 +534,14 @@ fn extract_safe_request_id(headers: &HeaderMap) -> Option<&str> {
 
 /// Extract or generate W3C trace context `(trace_id_32hex, traceparent_header)`.
 pub fn extract_or_generate_trace(headers: &HeaderMap) -> (String, String) {
-    if let Some(raw) = headers.get(&HEADER_TRACEPARENT).and_then(|v| v.to_str().ok()) {
-        if let Some((trace_id, flags)) = parse_w3c_traceparent(raw) {
-            let span_id = random_hex_nonzero::<8>();
-            let header = format!("00-{trace_id}-{span_id}-{flags}");
-            return (trace_id, header);
-        }
+    if let Some(raw) = headers
+        .get(&HEADER_TRACEPARENT)
+        .and_then(|v| v.to_str().ok())
+        && let Some((trace_id, flags)) = parse_w3c_traceparent(raw)
+    {
+        let span_id = random_hex_nonzero::<8>();
+        let header = format!("00-{trace_id}-{span_id}-{flags}");
+        return (trace_id, header);
     }
     if let Some(req_id) = extract_safe_request_id(headers) {
         let trace_id = if is_nonzero_hex(req_id, 32) {
@@ -446,15 +589,25 @@ async fn check_host(State(app): State<Arc<App>>, mut request: Request, next: Nex
     request.extensions_mut().insert(permit_holder.clone());
     request.extensions_mut().insert(RequestTrace { trace_id });
     let host = host_of(request.headers()).unwrap_or_default();
-    let mut response = if app.local_only && !matches!(name_of(host), "localhost" | "127.0.0.1" | "[::1]") {
-        (StatusCode::FORBIDDEN, "unknown host").into_response()
-    } else {
-        next.run(request).await
-    };
+    let mut response =
+        if app.local_only && !matches!(name_of(host), "localhost" | "127.0.0.1" | "[::1]") {
+            (StatusCode::FORBIDDEN, "unknown host").into_response()
+        } else {
+            next.run(request).await
+        };
     if let Some(parents) = &app.config.frame_ancestors
-        && response.headers().get(header::CONTENT_SECURITY_POLICY).is_some_and(|v| v == POLICY)
-        && let Ok(policy) = HeaderValue::from_str(&POLICY.replace("frame-ancestors 'none'", &format!("frame-ancestors {parents}"))) {
-        response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
+        && response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .is_some_and(|v| v == POLICY)
+        && let Ok(policy) = HeaderValue::from_str(&POLICY.replace(
+            "frame-ancestors 'none'",
+            &format!("frame-ancestors {parents}"),
+        ))
+    {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, policy);
         response.headers_mut().remove(header::X_FRAME_OPTIONS);
     }
     drop(permit_holder);
@@ -492,7 +645,11 @@ fn safe_filename(raw: &str) -> String {
         .chars()
         .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n' | '/' | '\0') && !c.is_control())
         .collect();
-    if cleaned.is_empty() { "download.bin".into() } else { cleaned }
+    if cleaned.is_empty() {
+        "download.bin".into()
+    } else {
+        cleaned
+    }
 }
 
 /// RFC 6266 + RFC 5987 attachment Content-Disposition with ASCII fallback and UTF-8 filename*.
@@ -500,16 +657,39 @@ fn content_disposition_attachment(raw: &str) -> HeaderValue {
     let clean = safe_filename(raw);
     let ascii: String = clean
         .chars()
-        .map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let fallback = if ascii.trim_matches('_').is_empty() { "download.bin" } else { ascii.as_str() };
+    let fallback = if ascii.trim_matches('_').is_empty() {
+        "download.bin"
+    } else {
+        ascii.as_str()
+    };
     let header_str = if clean.is_ascii() {
         format!("attachment; filename=\"{fallback}\"")
     } else {
         let mut encoded = String::with_capacity(clean.len() * 3);
         for b in clean.as_bytes() {
             let safe = b.is_ascii_alphanumeric()
-                || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'&'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                );
             if safe {
                 encoded.push(*b as char);
             } else {
@@ -523,7 +703,10 @@ fn content_disposition_attachment(raw: &str) -> HeaderValue {
 }
 
 fn parse_bool(raw: &str) -> bool {
-    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn parse_col_filter_part(part: &str) -> Option<(usize, String)> {
@@ -551,7 +734,11 @@ fn push_filter_spec(raw: &str, out: &mut Vec<(usize, String)>) -> Result<(), Str
     }
     if trimmed.contains(',') {
         let comma_parts: Vec<&str> = trimmed.split(',').collect();
-        if comma_parts.len() > 1 && comma_parts.iter().all(|p| parse_col_filter_part(p).is_some()) {
+        if comma_parts.len() > 1
+            && comma_parts
+                .iter()
+                .all(|p| parse_col_filter_part(p).is_some())
+        {
             for part in comma_parts {
                 if let Some(parsed) = parse_col_filter_part(part) {
                     out.push(parsed);
@@ -587,9 +774,21 @@ fn parse_table_params(params: Vec<(String, String)>) -> Result<ParsedTableParams
 
     for (k, v) in params {
         match k.as_str() {
-            "offset" => if let Ok(n) = v.parse() { offset = n; },
-            "limit" => if let Ok(n) = v.parse() { limit = n; },
-            "sort" => if let Ok(n) = v.parse() { sort = Some(n); },
+            "offset" => {
+                if let Ok(n) = v.parse() {
+                    offset = n;
+                }
+            }
+            "limit" => {
+                if let Ok(n) = v.parse() {
+                    limit = n;
+                }
+            }
+            "sort" => {
+                if let Ok(n) = v.parse() {
+                    sort = Some(n);
+                }
+            }
             "desc" => desc = parse_bool(&v),
             "q" => {
                 let t = v.trim();
@@ -614,21 +813,34 @@ fn parse_table_params(params: Vec<(String, String)>) -> Result<ParsedTableParams
         }
     }
 
-    let order = sort.map(|column| Order { column, descending: desc });
+    let order = sort.map(|column| Order {
+        column,
+        descending: desc,
+    });
     Ok(ParsedTableParams {
         offset,
         limit,
         order,
-        filter: TableFilter { query, column_filters },
+        filter: TableFilter {
+            query,
+            column_filters,
+        },
         format,
         filename,
     })
 }
 
 async fn remote_response(
-    app: Arc<App>, sid: String, name: String, parsed: ParsedTableParams, export: bool,
+    app: Arc<App>,
+    sid: String,
+    name: String,
+    parsed: ParsedTableParams,
+    export: bool,
 ) -> Response {
-    if !app.with_session(&sid, |s| s.remote_result(&name)).unwrap_or(false) {
+    if !app
+        .with_session(&sid, |s| s.remote_result(&name))
+        .unwrap_or(false)
+    {
         return StatusCode::NOT_FOUND.into_response();
     }
     let xlsx = export && parsed.format == "xlsx";
@@ -646,14 +858,21 @@ async fn remote_response(
     };
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     if !export {
         return match reader.page().await {
             Ok(page) => (headers, Json(page)).into_response(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => StatusCode::GONE.into_response(),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+            }
             Err(e) => {
-                if let Some(value) = crate::remote::reference(&e).and_then(|v| HeaderValue::from_str(v).ok()) {
+                if let Some(value) =
+                    crate::remote::reference(&e).and_then(|v| HeaderValue::from_str(v).ok())
+                {
                     headers.insert("x-palier-error-reference", value);
                 }
                 (StatusCode::BAD_GATEWAY, headers).into_response()
@@ -661,21 +880,33 @@ async fn remote_response(
         };
     }
     let (mime, name) = if xlsx {
-        ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "export.xlsx")
+        (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "export.xlsx",
+        )
     } else {
         ("text/csv; charset=utf-8", "export.csv")
     };
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    headers.insert(header::CONTENT_DISPOSITION, content_disposition_attachment(parsed.filename.as_deref().unwrap_or(name)));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        content_disposition_attachment(parsed.filename.as_deref().unwrap_or(name)),
+    );
     match reader.export(xlsx).await {
         Ok(body) => (headers, body).into_response(),
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => (
-            StatusCode::GONE, "This snapshot has expired. Refresh the table before exporting."
-        ).into_response(),
+            StatusCode::GONE,
+            "This snapshot has expired. Refresh the table before exporting.",
+        )
+            .into_response(),
         Err(e) if e.kind() == io::ErrorKind::InvalidInput => (
-            StatusCode::BAD_REQUEST, "This view exceeds XLSX limits or has unsupported cells. Filter it or use CSV."
-        ).into_response(),
+            StatusCode::BAD_REQUEST,
+            "This view exceeds XLSX limits or has unsupported cells. Filter it or use CSV.",
+        )
+            .into_response(),
         Err(_) => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
@@ -709,7 +940,10 @@ async fn table_page(
         Ok(Ok(page)) => {
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            resp_headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            resp_headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
             (resp_headers, Json(page)).into_response()
         }
         Ok(Err(error)) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
@@ -731,9 +965,13 @@ fn streaming_export(mut export: TableExport) -> Result<Body, arrow_schema::Arrow
         let result = tokio::task::spawn_blocking(move || {
             let bytes = export.next_chunk()?;
             Ok::<_, arrow_schema::ArrowError>((bytes, export))
-        }).await;
+        })
+        .await;
         Some(match result {
-            Ok(Ok((bytes, export))) => (Ok(Bytes::from(bytes)), (!export.finished()).then_some(export)),
+            Ok(Ok((bytes, export))) => (
+                Ok(Bytes::from(bytes)),
+                (!export.finished()).then_some(export),
+            ),
             Ok(Err(err)) => (Err(io::Error::other(err)), None),
             Err(err) => (Err(io::Error::other(err)), None),
         })
@@ -769,16 +1007,27 @@ async fn table_export(
             true,
         ),
         other => {
-            return (StatusCode::BAD_REQUEST, format!("unsupported export format: {other}"))
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("unsupported export format: {other}"),
+            )
                 .into_response();
         }
     };
-    let raw_filename = parsed.filename.as_deref().unwrap_or(default_name).to_owned();
+    let raw_filename = parsed
+        .filename
+        .as_deref()
+        .unwrap_or(default_name)
+        .to_owned();
     let exported = tokio::task::spawn_blocking(move || {
         if is_xlsx {
-            table.export_xlsx(parsed.order, &parsed.filter).and_then(streaming_export)
+            table
+                .export_xlsx(parsed.order, &parsed.filter)
+                .and_then(streaming_export)
         } else {
-            table.export_csv(parsed.order, &parsed.filter).and_then(streaming_export)
+            table
+                .export_csv(parsed.order, &parsed.filter)
+                .and_then(streaming_export)
         }
     })
     .await;
@@ -787,9 +1036,15 @@ async fn table_export(
         Ok(Ok(bytes)) => {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-            headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
             headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            headers.insert(header::CONTENT_DISPOSITION, content_disposition_attachment(&raw_filename));
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                content_disposition_attachment(&raw_filename),
+            );
             (headers, bytes).into_response()
         }
         Ok(Err(error)) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
@@ -832,7 +1087,10 @@ async fn table_arrow(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/vnd.apache.arrow.stream"),
             );
-            resp_headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+            resp_headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
             resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             if let Ok(val) = HeaderValue::from_str(&rows.to_string()) {
                 resp_headers.insert(HEADER_ARROW_ROWS, val);
@@ -863,16 +1121,32 @@ async fn session_asset(
     let mime = HeaderValue::from_str(&asset.mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     headers.insert(header::CONTENT_TYPE, mime);
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     // sandbox every served asset so active content (e.g. SVG/HTML) can NEVER execute scripts!
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
     let lower_mime = asset.mime.to_ascii_lowercase();
-    let active_content = lower_mime.contains("svg") || lower_mime.contains("html") || lower_mime.contains("xml");
+    let active_content =
+        lower_mime.contains("svg") || lower_mime.contains("html") || lower_mime.contains("xml");
     if let Some(ref filename) = asset.filename {
-        headers.insert(header::CONTENT_DISPOSITION, content_disposition_attachment(filename));
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            content_disposition_attachment(filename),
+        );
     } else if active_content {
-        headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
     }
     (headers, asset.data.clone()).into_response()
 }
@@ -947,7 +1221,9 @@ async fn stream_upload_body(
         if chunk.is_empty() {
             continue;
         }
-        let next_total = total.checked_add(chunk.len()).ok_or(StreamUploadError::TooLarge)?;
+        let next_total = total
+            .checked_add(chunk.len())
+            .ok_or(StreamUploadError::TooLarge)?;
         if next_total > max_bytes {
             drop(spooled);
             return Err(StreamUploadError::TooLarge);
@@ -1001,7 +1277,10 @@ async fn stream_upload_body(
         if let Some(ref mut g) = guard {
             g.disarm();
         }
-        Ok(UploadPayload::File { path: final_path, size: total })
+        Ok(UploadPayload::File {
+            path: final_path,
+            size: total,
+        })
     } else {
         Ok(UploadPayload::Memory(buf))
     }
@@ -1024,7 +1303,10 @@ async fn upload_file(
     if let Err(retry_after) = app.check_rate_limit(&rate_limit_key(&app, &headers, peer_ip, &sid)) {
         return too_many_requests(retry_after);
     }
-    let Some(limit) = app.with_session(&sid, |s| s.upload_limit(&query.control, &query.token)).flatten() else {
+    let Some(limit) = app
+        .with_session(&sid, |s| s.upload_limit(&query.control, &query.token))
+        .flatten()
+    else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let limit = limit.min(MAX_UPLOAD);
@@ -1032,26 +1314,52 @@ async fn upload_file(
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > limit
     {
-        if cl > limit {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "upload exceeds maximum allowed size")
-                .into_response();
-        }
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "upload exceeds maximum allowed size",
+        )
+            .into_response();
     }
-    let name = safe_filename(if query.name.is_empty() { "upload.bin" } else { &query.name });
-    let mime = if query.mime.is_empty() { "application/octet-stream".into() } else { query.mime };
+    let name = safe_filename(if query.name.is_empty() {
+        "upload.bin"
+    } else {
+        &query.name
+    });
+    let mime = if query.mime.is_empty() {
+        "application/octet-stream".into()
+    } else {
+        query.mime
+    };
     let file_id = match app.new_upload_id() {
         Ok(id) => format!("{}-{id}", query.token),
-        Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+        Err(error) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
+        }
     };
-    let payload = match stream_upload_body(app.upload_dir().to_path_buf(), file_id.clone(), body, limit).await {
+    let payload = match stream_upload_body(
+        app.upload_dir().to_path_buf(),
+        file_id.clone(),
+        body,
+        limit,
+    )
+    .await
+    {
         Ok(p) => p,
         Err(StreamUploadError::TooLarge) => {
-            return (StatusCode::PAYLOAD_TOO_LARGE, "upload exceeds maximum allowed size")
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "upload exceeds maximum allowed size",
+            )
                 .into_response();
         }
         Err(StreamUploadError::Read(msg)) => {
-            return (StatusCode::BAD_REQUEST, format!("upload stream error: {msg}")).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("upload stream error: {msg}"),
+            )
+                .into_response();
         }
         Err(StreamUploadError::Io(err)) => {
             return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
@@ -1061,14 +1369,20 @@ async fn upload_file(
         UploadPayload::Memory(b) => b.len(),
         UploadPayload::File { size, .. } => *size,
     };
-    match app.upload_streamed(&sid, file_id, name.clone(), mime.clone(), payload).await {
+    match app
+        .upload_streamed(&sid, file_id, name.clone(), mime.clone(), payload)
+        .await
+    {
         Ok(UploadResult::Ok(id)) => {
-            Json(serde_json::json!({"id": id, "name": name, "size": size, "type": mime})).into_response()
+            Json(serde_json::json!({"id": id, "name": name, "size": size, "type": mime}))
+                .into_response()
         }
         Ok(UploadResult::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Ok(UploadResult::QuotaExceeded) => {
-            (StatusCode::PAYLOAD_TOO_LARGE, "session upload quota exceeded").into_response()
-        }
+        Ok(UploadResult::QuotaExceeded) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "session upload quota exceeded",
+        )
+            .into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
     }
 }
@@ -1084,7 +1398,10 @@ impl ConnectionDeadline {
     fn from_exp(exp_secs: u64, now_since_epoch: Duration) -> Self {
         let remaining = Duration::from_secs(exp_secs).saturating_sub(now_since_epoch);
         let monotonic = tokio::time::Instant::now().checked_add(remaining);
-        Self { exp_secs, monotonic }
+        Self {
+            exp_secs,
+            monotonic,
+        }
     }
 
     fn is_expired(&self) -> bool {
@@ -1170,7 +1487,10 @@ enum CloseReason {
 
 /// Extract authenticated user metadata according to `config.auth_mode` and verified peer IP.
 #[cfg(test)]
-pub fn extract_user(config: &ServerConfig, headers: &HeaderMap) -> Result<Option<UserInfo>, StatusCode> {
+pub fn extract_user(
+    config: &ServerConfig,
+    headers: &HeaderMap,
+) -> Result<Option<UserInfo>, StatusCode> {
     extract_user_with_peer(config, headers, None)
 }
 
@@ -1189,7 +1509,8 @@ fn extract_auth_with_peer(
                 return Err(StatusCode::FORBIDDEN);
             }
             if let Some(ref secret) = config.proxy_secret {
-                let supplied = header_str(headers, &["x-palier-proxy-secret"]).ok_or(StatusCode::FORBIDDEN)?;
+                let supplied =
+                    header_str(headers, &["x-palier-proxy-secret"]).ok_or(StatusCode::FORBIDDEN)?;
                 if !ct_eq(supplied.as_bytes(), secret.as_bytes()) {
                     return Err(StatusCode::FORBIDDEN);
                 }
@@ -1245,9 +1566,20 @@ fn extract_user_from_headers(headers: &HeaderMap) -> UserInfo {
     let raw_email = header_str(headers, &["x-forwarded-email", "x-auth-request-email"]);
     let raw_name = header_str(
         headers,
-        &["x-forwarded-preferred-username", "x-auth-request-preferred-username", "x-forwarded-name"],
+        &[
+            "x-forwarded-preferred-username",
+            "x-auth-request-preferred-username",
+            "x-forwarded-name",
+        ],
     );
-    let raw_groups = header_str(headers, &["x-forwarded-groups", "x-auth-request-groups", "x-forwarded-roles"]);
+    let raw_groups = header_str(
+        headers,
+        &[
+            "x-forwarded-groups",
+            "x-auth-request-groups",
+            "x-forwarded-roles",
+        ],
+    );
 
     if raw_id.is_none() && raw_email.is_none() {
         return UserInfo::default();
@@ -1258,7 +1590,7 @@ fn extract_user_from_headers(headers: &HeaderMap) -> UserInfo {
     let name = raw_name.map(str::to_owned).unwrap_or_else(|| id.clone());
     let roles = raw_groups
         .map(|g| {
-            g.split(|c| c == ',' || c == ';')
+            g.split([',', ';'])
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
@@ -1266,11 +1598,20 @@ fn extract_user_from_headers(headers: &HeaderMap) -> UserInfo {
         })
         .unwrap_or_default();
 
-    UserInfo { authenticated: true, id, email, name, roles }
+    UserInfo {
+        authenticated: true,
+        id,
+        email,
+        name,
+        roles,
+    }
 }
 
 fn extract_jwt_token(headers: &HeaderMap) -> Option<String> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         let trimmed = auth.trim();
         if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
             let tok = trimmed[7..].trim();
@@ -1281,12 +1622,12 @@ fn extract_jwt_token(headers: &HeaderMap) -> Option<String> {
     }
     if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie_hdr.split(';') {
-            if let Some((k, v)) = part.trim().split_once('=') {
-                if k.trim() == "palier_token" {
-                    let tok = v.trim();
-                    if !tok.is_empty() {
-                        return Some(tok.to_owned());
-                    }
+            if let Some((k, v)) = part.trim().split_once('=')
+                && k.trim() == "palier_token"
+            {
+                let tok = v.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_owned());
                 }
             }
         }
@@ -1378,7 +1719,11 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<(UserInfo, Option<u64>), StatusCode> {
+fn verify_jwt(
+    token: &str,
+    config: &ServerConfig,
+    now_secs: u64,
+) -> Result<(UserInfo, Option<u64>), StatusCode> {
     let mut parts = token.split('.');
     let header_b64 = parts.next().ok_or(StatusCode::UNAUTHORIZED)?;
     let payload_b64 = parts.next().ok_or(StatusCode::UNAUTHORIZED)?;
@@ -1391,28 +1736,55 @@ fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<(User
     let payload_bytes = base64url_decode(payload_b64).ok_or(StatusCode::UNAUTHORIZED)?;
     let sig_bytes = base64url_decode(sig_b64).ok_or(StatusCode::UNAUTHORIZED)?;
 
-    let header_val: Value = serde_json::from_slice(&header_bytes).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let header_val: Value =
+        serde_json::from_slice(&header_bytes).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let denied = StatusCode::UNAUTHORIZED;
-    if header_val.get("crit").is_some() { return Err(denied); }
+    if header_val.get("crit").is_some() {
+        return Err(denied);
+    }
     let input = format!("{header_b64}.{payload_b64}");
     match (&config.jwks, &config.jwt_secret, header_val["alg"].as_str()) {
         (None, Some(secret), Some("HS256")) if !secret.is_empty() => {
-            if !ct_eq(&sig_bytes, &hmac_sha256(secret.as_bytes(), input.as_bytes())) { return Err(denied); }
+            if !ct_eq(
+                &sig_bytes,
+                &hmac_sha256(secret.as_bytes(), input.as_bytes()),
+            ) {
+                return Err(denied);
+            }
         }
         (Some(set), None, Some("RS256")) => {
-            let kid = header_val["kid"].as_str().filter(|s| !s.is_empty()).ok_or(denied)?;
-            let mut candidates = set["keys"].as_array().ok_or(denied)?.iter().filter(|k| k["kid"] == kid);
+            let kid = header_val["kid"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(denied)?;
+            let mut candidates = set["keys"]
+                .as_array()
+                .ok_or(denied)?
+                .iter()
+                .filter(|k| k["kid"] == kid);
             let key = candidates.next().ok_or(denied)?;
-            if candidates.next().is_some() || key["kty"] != "RSA"
+            if candidates.next().is_some()
+                || key["kty"] != "RSA"
                 || key.get("alg").is_some_and(|v| v != "RS256")
                 || key.get("use").is_some_and(|v| v != "sig")
-                || key.get("key_ops").is_some_and(|v| !v.as_array().is_some_and(|ops| ops.iter().any(|op| op == "verify"))) {
+                || key.get("key_ops").is_some_and(|v| {
+                    !v.as_array()
+                        .is_some_and(|ops| ops.iter().any(|op| op == "verify"))
+                })
+            {
                 return Err(denied);
             }
             let part = |name: &str| key[name].as_str().and_then(base64url_decode).ok_or(denied);
-            ring::signature::RsaPublicKeyComponents { n: part("n")?, e: part("e")? }
-                .verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, input.as_bytes(), &sig_bytes)
-                .map_err(|_| denied)?;
+            ring::signature::RsaPublicKeyComponents {
+                n: part("n")?,
+                e: part("e")?,
+            }
+            .verify(
+                &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+                input.as_bytes(),
+                &sig_bytes,
+            )
+            .map_err(|_| denied)?;
         }
         _ => return Err(denied),
     }
@@ -1424,14 +1796,22 @@ fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<(User
         return Err(denied);
     }
     if let Some(issuer) = &config.jwt_issuer
-        && claims.get("iss").and_then(Value::as_str) != Some(issuer) { return Err(denied); }
+        && claims.get("iss").and_then(Value::as_str) != Some(issuer)
+    {
+        return Err(denied);
+    }
     if let Some(aud) = &config.jwt_audience
-        && !claims.get("aud").is_some_and(|v| v == aud || v.as_array().is_some_and(|a| a.iter().any(|s| s == aud))) {
+        && !claims
+            .get("aud")
+            .is_some_and(|v| v == aud || v.as_array().is_some_and(|a| a.iter().any(|s| s == aud)))
+    {
         return Err(denied);
     }
     let mut expires_at = None;
     if let Some(exp) = claims.get("exp") {
-        let exp_secs = exp.as_u64().or_else(|| exp.as_i64().and_then(|v| u64::try_from(v).ok()))
+        let exp_secs = exp
+            .as_u64()
+            .or_else(|| exp.as_i64().and_then(|v| u64::try_from(v).ok()))
             .ok_or(StatusCode::UNAUTHORIZED)?;
         if now_secs >= exp_secs {
             return Err(StatusCode::UNAUTHORIZED);
@@ -1439,14 +1819,20 @@ fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<(User
         expires_at = Some(exp_secs);
     }
     if let Some(nbf) = claims.get("nbf") {
-        let nbf_secs = nbf.as_u64().or_else(|| nbf.as_i64().and_then(|v| u64::try_from(v).ok()))
+        let nbf_secs = nbf
+            .as_u64()
+            .or_else(|| nbf.as_i64().and_then(|v| u64::try_from(v).ok()))
             .ok_or(StatusCode::UNAUTHORIZED)?;
         if now_secs < nbf_secs {
             return Err(StatusCode::UNAUTHORIZED);
         }
     }
 
-    let email = claims.get("email").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let email = claims
+        .get("email")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let id = claims
         .get("sub")
         .and_then(Value::as_str)
@@ -1460,10 +1846,21 @@ fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<(User
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| id.clone());
-    if id.is_empty() { return Err(denied); }
+    if id.is_empty() {
+        return Err(denied);
+    }
     let roles = extract_jwt_roles(&claims);
 
-    Ok((UserInfo { authenticated: true, id, email, name, roles }, expires_at))
+    Ok((
+        UserInfo {
+            authenticated: true,
+            id,
+            email,
+            name,
+            roles,
+        },
+        expires_at,
+    ))
 }
 
 fn extract_jwt_roles(claims: &serde_json::Map<String, Value>) -> Vec<String> {
@@ -1480,7 +1877,7 @@ fn extract_jwt_roles(claims: &serde_json::Map<String, Value>) -> Vec<String> {
             .map(str::to_owned)
             .collect(),
         Some(Value::String(s)) => s
-            .split(|c| c == ',' || c == ';' || c == ' ')
+            .split([',', ';', ' '])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
@@ -1517,7 +1914,10 @@ async fn session_check(
 ) -> Response {
     let respond = |status: StatusCode, mismatch: bool| {
         let mut out = HeaderMap::new();
-        out.insert(header::CACHE_CONTROL, HeaderValue::from_static(CACHE_NO_STORE));
+        out.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(CACHE_NO_STORE),
+        );
         if mismatch {
             out.insert(HEADER_SESSION_MISMATCH, HeaderValue::from_static("1"));
         }
@@ -1551,8 +1951,10 @@ async fn session_check(
         .unwrap_or_else(|| rate_limit_key(&app, &headers, peer_ip, "session-check"));
     if let Err(retry_after) = app.check_rate_limit(&limit_key) {
         let mut resp = too_many_requests(retry_after);
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(CACHE_NO_STORE));
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(CACHE_NO_STORE),
+        );
         return resp;
     }
     let incoming_owner = user
@@ -1622,8 +2024,10 @@ async fn connect(
             query.entry(k).or_default().push(v);
         }
     }
-    let (sid, resumed, snapshot, updates) =
-        match app.join(wanted, query, user, Some(session_trace_id.clone())).await {
+    let (sid, resumed, snapshot, updates) = match app
+        .join(wanted, query, user, Some(session_trace_id.clone()))
+        .await
+    {
         Ok(joined) => joined,
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
             let mut resp_headers = HeaderMap::new();
@@ -1661,7 +2065,16 @@ async fn connect(
     }
     upgrade
         .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| serve(attached, resumed, snapshot, session_trace_id, expiry, socket))
+        .on_upgrade(move |socket| {
+            serve(
+                attached,
+                resumed,
+                snapshot,
+                session_trace_id,
+                expiry,
+                socket,
+            )
+        })
 }
 
 async fn serve(
@@ -1673,7 +2086,16 @@ async fn serve(
     socket: WebSocket,
 ) {
     let (writer, reader) = socket.split();
-    serve_io(attached, resumed, snapshot, session_trace_id, expiry, writer, reader).await;
+    serve_io(
+        attached,
+        resumed,
+        snapshot,
+        session_trace_id,
+        expiry,
+        writer,
+        reader,
+    )
+    .await;
 }
 
 async fn serve_io<W, R, E>(
@@ -1796,7 +2218,8 @@ async fn serve_io<W, R, E>(
                                 _ => None,
                             })
                             .unwrap_or_else(|| session_trace_id.clone());
-                        app.send_events(&sid, Value::Object(map), Some(event_trace)).await;
+                        app.send_events(&sid, Value::Object(map), Some(event_trace))
+                            .await;
                     }
                 }
             }
@@ -1928,7 +2351,10 @@ async fn serve_io<W, R, E>(
     };
     match exit {
         CloseReason::Oversize => {
-            let frame = CloseFrame { code: 1009, reason: "message too large".into() };
+            let frame = CloseFrame {
+                code: 1009,
+                reason: "message too large".into(),
+            };
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
                 writer.send(Message::Close(Some(frame))),
@@ -1970,7 +2396,8 @@ mod tests {
     }
 
     fn base64url_encode(data: &[u8]) -> String {
-        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
         let mut i = 0;
         while i + 3 <= data.len() {
@@ -2008,9 +2435,15 @@ mod tests {
 
     #[test]
     fn only_the_same_origin_may_connect() {
-        assert!(same_origin(&headers("localhost:8600", Some("http://localhost:8600"))));
+        assert!(same_origin(&headers(
+            "localhost:8600",
+            Some("http://localhost:8600")
+        )));
         assert!(same_origin(&headers("localhost:8600", None)));
-        assert!(!same_origin(&headers("localhost:8600", Some("https://evil.example"))));
+        assert!(!same_origin(&headers(
+            "localhost:8600",
+            Some("https://evil.example")
+        )));
         assert!(!same_origin(&headers("localhost:8600", Some("null"))));
     }
 
@@ -2030,7 +2463,10 @@ mod tests {
 
     #[test]
     fn header_auth_extracts_user_and_falls_back_to_anonymous() {
-        let cfg = ServerConfig { auth_mode: AuthMode::Headers, ..Default::default() };
+        let cfg = ServerConfig {
+            auth_mode: AuthMode::Headers,
+            ..Default::default()
+        };
         let empty = HeaderMap::new();
         let anon = extract_user(&cfg, &empty).unwrap().unwrap();
         assert!(!anon.authenticated);
@@ -2040,7 +2476,10 @@ mod tests {
         hdrs.insert("x-forwarded-user", "u42".parse().unwrap());
         hdrs.insert("x-forwarded-email", "alex@example.org".parse().unwrap());
         hdrs.insert("x-forwarded-preferred-username", "Alex".parse().unwrap());
-        hdrs.insert("x-forwarded-groups", "admin, analytics; analyst".parse().unwrap());
+        hdrs.insert(
+            "x-forwarded-groups",
+            "admin, analytics; analyst".parse().unwrap(),
+        );
         let user = extract_user(&cfg, &hdrs).unwrap().unwrap();
         assert!(user.authenticated);
         assert_eq!(user.id, "u42");
@@ -2057,7 +2496,11 @@ mod tests {
             jwt_secret: Some(secret.into()),
             ..Default::default()
         };
-        let future_exp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let future_exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
         let tok = sign_hs256(
             r#"{"alg":"HS256","typ":"JWT"}"#,
             &format!(
@@ -2068,7 +2511,10 @@ mod tests {
 
         // Bearer header
         let mut hdrs = HeaderMap::new();
-        hdrs.insert(header::AUTHORIZATION, format!("Bearer {tok}").parse().unwrap());
+        hdrs.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {tok}").parse().unwrap(),
+        );
         let user = extract_user(&cfg, &hdrs).unwrap().unwrap();
         assert!(user.authenticated);
         assert_eq!(user.id, "usr-7");
@@ -2078,7 +2524,10 @@ mod tests {
 
         // Cookie fallback
         let mut cookie_hdrs = HeaderMap::new();
-        cookie_hdrs.insert(header::COOKIE, format!("foo=1; palier_token={tok}").parse().unwrap());
+        cookie_hdrs.insert(
+            header::COOKIE,
+            format!("foo=1; palier_token={tok}").parse().unwrap(),
+        );
         let cookie_user = extract_user(&cfg, &cookie_hdrs).unwrap().unwrap();
         assert_eq!(cookie_user.id, "usr-7");
 
@@ -2089,7 +2538,10 @@ mod tests {
             b"wrong-secret",
         );
         let mut bad_hdrs = HeaderMap::new();
-        bad_hdrs.insert(header::AUTHORIZATION, format!("Bearer {bad_sig}").parse().unwrap());
+        bad_hdrs.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {bad_sig}").parse().unwrap(),
+        );
         assert_eq!(extract_user(&cfg, &bad_hdrs), Err(StatusCode::UNAUTHORIZED));
 
         // Expired token
@@ -2099,11 +2551,17 @@ mod tests {
             secret.as_bytes(),
         );
         let mut exp_hdrs = HeaderMap::new();
-        exp_hdrs.insert(header::AUTHORIZATION, format!("Bearer {expired}").parse().unwrap());
+        exp_hdrs.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {expired}").parse().unwrap(),
+        );
         assert_eq!(extract_user(&cfg, &exp_hdrs), Err(StatusCode::UNAUTHORIZED));
 
         // Missing token
-        assert_eq!(extract_user(&cfg, &HeaderMap::new()), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(
+            extract_user(&cfg, &HeaderMap::new()),
+            Err(StatusCode::UNAUTHORIZED)
+        );
     }
 
     #[test]
@@ -2119,12 +2577,25 @@ mod tests {
         assert_eq!(p1.filter.query.as_deref(), Some("Paris"));
         assert_eq!(
             p1.filter.column_filters,
-            vec![(0, "active".into()), (2, "retail".into()), (3, "1,000".into())]
+            vec![
+                (0, "active".into()),
+                (2, "retail".into()),
+                (3, "1,000".into())
+            ]
         );
-        assert_eq!(p1.order, Some(Order { column: 1, descending: true }));
+        assert_eq!(
+            p1.order,
+            Some(Order {
+                column: 1,
+                descending: true
+            })
+        );
 
         let p2 = parse_table_params(vec![("filter".into(), "0:a,1:b".into())]).unwrap();
-        assert_eq!(p2.filter.column_filters, vec![(0, "a".into()), (1, "b".into())]);
+        assert_eq!(
+            p2.filter.column_filters,
+            vec![(0, "a".into()), (1, "b".into())]
+        );
 
         assert!(parse_table_params(vec![("filter".into(), "badcol:x".into())]).is_err());
         assert!(parse_table_params(vec![("filter".into(), "nocolon".into())]).is_err());
@@ -2134,7 +2605,9 @@ mod tests {
     #[test]
     fn content_disposition_supports_rfc5987_unicode_filenames() {
         assert_eq!(
-            content_disposition_attachment("report.csv").to_str().unwrap(),
+            content_disposition_attachment("report.csv")
+                .to_str()
+                .unwrap(),
             r#"attachment; filename="report.csv""#
         );
         let hdr = content_disposition_attachment("résumé 2026.xlsx");
@@ -2160,7 +2633,10 @@ mod tests {
         // AuthMode::None always allows
         let (_c0, app_none) = spawn_test_app(ServerConfig::default());
         let sess_owned = Session::with_owner(Some("alice".into()));
-        assert_eq!(verify_session_owner(&app_none, &HeaderMap::new(), None, &sess_owned), Ok(()));
+        assert_eq!(
+            verify_session_owner(&app_none, &HeaderMap::new(), None, &sess_owned),
+            Ok(())
+        );
 
         // AuthMode::Headers: matching owner succeeds, different user or anonymous gets 403
         let (_c1, app_hdr) = spawn_test_app(ServerConfig {
@@ -2169,12 +2645,21 @@ mod tests {
         });
         let mut h_alice = HeaderMap::new();
         h_alice.insert("x-forwarded-user", "alice".parse().unwrap());
-        assert_eq!(verify_session_owner(&app_hdr, &h_alice, None, &sess_owned), Ok(()));
+        assert_eq!(
+            verify_session_owner(&app_hdr, &h_alice, None, &sess_owned),
+            Ok(())
+        );
 
         let mut h_bob = HeaderMap::new();
         h_bob.insert("x-forwarded-user", "bob".parse().unwrap());
-        assert_eq!(verify_session_owner(&app_hdr, &h_bob, None, &sess_owned), Err(StatusCode::FORBIDDEN));
-        assert_eq!(verify_session_owner(&app_hdr, &HeaderMap::new(), None, &sess_owned), Err(StatusCode::FORBIDDEN));
+        assert_eq!(
+            verify_session_owner(&app_hdr, &h_bob, None, &sess_owned),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            verify_session_owner(&app_hdr, &HeaderMap::new(), None, &sess_owned),
+            Err(StatusCode::FORBIDDEN)
+        );
 
         // AuthMode::Jwt: valid matching JWT passes, mismatched JWT -> 403, missing JWT -> 401
         let secret = "unit-test-jwt-secret";
@@ -2183,7 +2668,11 @@ mod tests {
             jwt_secret: Some(secret.into()),
             ..Default::default()
         });
-        let exp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let exp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
         let tok_alice = sign_hs256(
             r#"{"alg":"HS256","typ":"JWT"}"#,
             &format!(r#"{{"sub":"alice","exp":{exp}}}"#),
@@ -2195,13 +2684,28 @@ mod tests {
             secret.as_bytes(),
         );
         let mut hj_alice = HeaderMap::new();
-        hj_alice.insert(header::AUTHORIZATION, format!("Bearer {tok_alice}").parse().unwrap());
-        assert_eq!(verify_session_owner(&app_jwt, &hj_alice, None, &sess_owned), Ok(()));
+        hj_alice.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {tok_alice}").parse().unwrap(),
+        );
+        assert_eq!(
+            verify_session_owner(&app_jwt, &hj_alice, None, &sess_owned),
+            Ok(())
+        );
 
         let mut hj_bob = HeaderMap::new();
-        hj_bob.insert(header::AUTHORIZATION, format!("Bearer {tok_bob}").parse().unwrap());
-        assert_eq!(verify_session_owner(&app_jwt, &hj_bob, None, &sess_owned), Err(StatusCode::FORBIDDEN));
-        assert_eq!(verify_session_owner(&app_jwt, &HeaderMap::new(), None, &sess_owned), Err(StatusCode::UNAUTHORIZED));
+        hj_bob.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {tok_bob}").parse().unwrap(),
+        );
+        assert_eq!(
+            verify_session_owner(&app_jwt, &hj_bob, None, &sess_owned),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            verify_session_owner(&app_jwt, &HeaderMap::new(), None, &sess_owned),
+            Err(StatusCode::UNAUTHORIZED)
+        );
     }
 
     #[tokio::test]
@@ -2211,9 +2715,14 @@ mod tests {
 
         // 1. Small upload stays in memory (no temp files written)
         let small = vec![b'a'; 1024];
-        let p_small = stream_upload_body(dir.clone(), "small1".into(), Body::from(small.clone()), MAX_UPLOAD)
-            .await
-            .unwrap();
+        let p_small = stream_upload_body(
+            dir.clone(),
+            "small1".into(),
+            Body::from(small.clone()),
+            MAX_UPLOAD,
+        )
+        .await
+        .unwrap();
         match p_small {
             UploadPayload::Memory(v) => assert_eq!(v, small),
             UploadPayload::File { .. } => panic!("small upload must stay in memory"),
@@ -2238,7 +2747,11 @@ mod tests {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = std::fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+                    let mode = std::fs::symlink_metadata(&path)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
                     assert_eq!(mode, 0o600);
                 }
                 let _ = std::fs::remove_file(&path);
@@ -2258,8 +2771,14 @@ mod tests {
             .err()
             .expect("must reject oversized stream");
         assert!(matches!(err, StreamUploadError::TooLarge));
-        assert!(!dir.join("over1.tmp").exists(), "partial .tmp file must be cleaned up");
-        assert!(!dir.join("over1.upload").exists(), "no .upload file may remain");
+        assert!(
+            !dir.join("over1.tmp").exists(),
+            "partial .tmp file must be cleaned up"
+        );
+        assert!(
+            !dir.join("over1.upload").exists(),
+            "no .upload file may remain"
+        );
     }
 
     #[tokio::test]
@@ -2272,18 +2791,30 @@ mod tests {
         let hdrs = headers("localhost:8600", Some("http://localhost:8600"));
 
         let raw = |text: &str| serde_json::value::RawValue::from_string(text.to_owned()).unwrap();
-        app.apply(crate::frames::FromWorker::Set {
-            sid: sid.clone(), id: "field".into(), parent: "main".into(), order: raw("[0]"),
-            kind: "upload".into(), widget: true,
-            props: raw(r#"{"token":"test","disabled":false,"max_bytes":10}"#),
-        }, vec![]);
+        app.apply(
+            crate::frames::FromWorker::Set {
+                sid: sid.clone(),
+                id: "field".into(),
+                parent: "main".into(),
+                order: raw("[0]"),
+                kind: "upload".into(),
+                widget: true,
+                props: raw(r#"{"token":"test","disabled":false,"max_bytes":10}"#),
+            },
+            vec![],
+        );
         // First 10 calls consume the burst
         for _ in 0..10 {
             let resp = upload_file(
                 State(app.clone()),
                 Extension(PeerIp(None)),
                 Path(sid.clone()),
-                Query(UploadQuery { control: "field".into(), token: "test".into(), name: "a.txt".into(), mime: "text/plain".into() }),
+                Query(UploadQuery {
+                    control: "field".into(),
+                    token: "test".into(),
+                    name: "a.txt".into(),
+                    mime: "text/plain".into(),
+                }),
                 hdrs.clone(),
                 Body::from("hi"),
             )
@@ -2296,7 +2827,12 @@ mod tests {
             State(app.clone()),
             Extension(PeerIp(None)),
             Path(sid.clone()),
-            Query(UploadQuery { control: "field".into(), token: "test".into(), name: "a.txt".into(), mime: "text/plain".into() }),
+            Query(UploadQuery {
+                control: "field".into(),
+                token: "test".into(),
+                name: "a.txt".into(),
+                mime: "text/plain".into(),
+            }),
             hdrs.clone(),
             Body::from("hi"),
         )
@@ -2312,21 +2848,56 @@ mod tests {
 
         // Exposed in both JSON /metrics and Prometheus format
         assert_eq!(app.metrics()["palier_rate_limited_requests_total"], 1);
-        assert!(app.metrics_prometheus().contains("palier_rate_limited_requests_total 1"));
+        assert!(
+            app.metrics_prometheus()
+                .contains("palier_rate_limited_requests_total 1")
+        );
 
         // Verify /metrics handler returns JSON by default and Prometheus when Accept: text/plain
         let local = Extension(PeerIp(Some("127.0.0.1".parse().unwrap())));
         let public = Extension(PeerIp(Some("192.0.2.1".parse().unwrap())));
-        assert_eq!(metrics(State(app.clone()), HeaderMap::new(), Query(HashMap::new()), public).await.status(), StatusCode::FORBIDDEN);
-        let json_resp = metrics(State(app.clone()), HeaderMap::new(), Query(HashMap::new()), local).await;
+        assert_eq!(
+            metrics(
+                State(app.clone()),
+                HeaderMap::new(),
+                Query(HashMap::new()),
+                public
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let json_resp = metrics(
+            State(app.clone()),
+            HeaderMap::new(),
+            Query(HashMap::new()),
+            local,
+        )
+        .await;
         assert_eq!(json_resp.status(), StatusCode::OK);
-        assert!(json_resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("application/json"));
+        assert!(
+            json_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("application/json")
+        );
 
         let mut prom_hdrs = HeaderMap::new();
         prom_hdrs.insert(header::ACCEPT, "text/plain; version=0.0.4".parse().unwrap());
         let prom_resp = metrics(State(app.clone()), prom_hdrs, Query(HashMap::new()), local).await;
         assert_eq!(prom_resp.status(), StatusCode::OK);
-        assert!(prom_resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("text/plain"));
+        assert!(
+            prom_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("text/plain")
+        );
     }
 
     #[tokio::test]
@@ -2343,51 +2914,147 @@ mod tests {
             name: "Alice".into(),
             roles: vec!["manager".into()],
         };
-        let (sid, _, _, _rx) = app.join(None, HashMap::new(), Some(alice), None).await.unwrap();
+        let (sid, _, _, _rx) = app
+            .join(None, HashMap::new(), Some(alice), None)
+            .await
+            .unwrap();
         let ip = || Extension(PeerIp(Some(IpAddr::from([127, 0, 0, 1]))));
 
-        let mk = |origin: Option<&str>, user: Option<&str>, secret: Option<&str>, s: Option<&str>| {
-            let mut h = headers("localhost:8600", origin);
-            if let Some(sec) = secret {
-                h.insert("x-palier-proxy-secret", sec.parse().unwrap());
-            }
-            if let Some(u) = user {
-                h.insert("x-forwarded-user", u.parse().unwrap());
-            }
-            if let Some(id) = s {
-                h.insert(HEADER_SESSION_ID, id.parse().unwrap());
-            }
-            h
-        };
+        let mk =
+            |origin: Option<&str>, user: Option<&str>, secret: Option<&str>, s: Option<&str>| {
+                let mut h = headers("localhost:8600", origin);
+                if let Some(sec) = secret {
+                    h.insert("x-palier-proxy-secret", sec.parse().unwrap());
+                }
+                if let Some(u) = user {
+                    h.insert("x-forwarded-user", u.parse().unwrap());
+                }
+                if let Some(id) = s {
+                    h.insert(HEADER_SESSION_ID, id.parse().unwrap());
+                }
+                h
+            };
 
-        let foreign = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("bob"), Some("s3cr3t-proxy"), Some(&sid))).await;
+        let foreign = session_check(
+            State(app.clone()),
+            ip(),
+            mk(
+                Some("http://localhost:8600"),
+                Some("bob"),
+                Some("s3cr3t-proxy"),
+                Some(&sid),
+            ),
+        )
+        .await;
         assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
-        assert_eq!(foreign.headers().get(HEADER_SESSION_MISMATCH).and_then(|v| v.to_str().ok()), Some("1"));
-        assert_eq!(foreign.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some(CACHE_NO_STORE));
+        assert_eq!(
+            foreign
+                .headers()
+                .get(HEADER_SESSION_MISMATCH)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            foreign
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(CACHE_NO_STORE)
+        );
 
-        let anon = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), None, Some("s3cr3t-proxy"), Some(&sid))).await;
+        let anon = session_check(
+            State(app.clone()),
+            ip(),
+            mk(
+                Some("http://localhost:8600"),
+                None,
+                Some("s3cr3t-proxy"),
+                Some(&sid),
+            ),
+        )
+        .await;
         assert_eq!(anon.status(), StatusCode::FORBIDDEN);
-        assert_eq!(anon.headers().get(HEADER_SESSION_MISMATCH).and_then(|v| v.to_str().ok()), Some("1"));
+        assert_eq!(
+            anon.headers()
+                .get(HEADER_SESSION_MISMATCH)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
 
-        let same = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("alice"), Some("s3cr3t-proxy"), Some(&sid))).await;
+        let same = session_check(
+            State(app.clone()),
+            ip(),
+            mk(
+                Some("http://localhost:8600"),
+                Some("alice"),
+                Some("s3cr3t-proxy"),
+                Some(&sid),
+            ),
+        )
+        .await;
         assert_eq!(same.status(), StatusCode::NO_CONTENT);
         assert!(same.headers().get(HEADER_SESSION_MISMATCH).is_none());
-        assert_eq!(same.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some(CACHE_NO_STORE));
+        assert_eq!(
+            same.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some(CACHE_NO_STORE)
+        );
 
-        let missing = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("bob"), Some("s3cr3t-proxy"), Some("ffffffffffffffffffffffffffffffff"))).await;
+        let missing = session_check(
+            State(app.clone()),
+            ip(),
+            mk(
+                Some("http://localhost:8600"),
+                Some("bob"),
+                Some("s3cr3t-proxy"),
+                Some("ffffffffffffffffffffffffffffffff"),
+            ),
+        )
+        .await;
         assert_eq!(missing.status(), StatusCode::NO_CONTENT);
         assert!(missing.headers().get(HEADER_SESSION_MISMATCH).is_none());
 
-        let bad_secret = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("bob"), Some("wrong"), Some(&sid))).await;
+        let bad_secret = session_check(
+            State(app.clone()),
+            ip(),
+            mk(
+                Some("http://localhost:8600"),
+                Some("bob"),
+                Some("wrong"),
+                Some(&sid),
+            ),
+        )
+        .await;
         assert_eq!(bad_secret.status(), StatusCode::FORBIDDEN);
         assert!(bad_secret.headers().get(HEADER_SESSION_MISMATCH).is_none());
 
-        let cross_origin = session_check(State(app.clone()), ip(), mk(Some("https://evil.invalid"), Some("bob"), Some("s3cr3t-proxy"), Some(&sid))).await;
+        let cross_origin = session_check(
+            State(app.clone()),
+            ip(),
+            mk(
+                Some("https://evil.invalid"),
+                Some("bob"),
+                Some("s3cr3t-proxy"),
+                Some(&sid),
+            ),
+        )
+        .await;
         assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
-        assert!(cross_origin.headers().get(HEADER_SESSION_MISMATCH).is_none());
+        assert!(
+            cross_origin
+                .headers()
+                .get(HEADER_SESSION_MISMATCH)
+                .is_none()
+        );
 
         let (_c_none, app_none) = spawn_test_app(ServerConfig::default());
-        let open = session_check(State(app_none), ip(), mk(Some("http://localhost:8600"), None, None, Some(&sid))).await;
+        let open = session_check(
+            State(app_none),
+            ip(),
+            mk(Some("http://localhost:8600"), None, None, Some(&sid)),
+        )
+        .await;
         assert_eq!(open.status(), StatusCode::NO_CONTENT);
         assert!(open.headers().get(HEADER_SESSION_MISMATCH).is_none());
     }
@@ -2405,26 +3072,53 @@ mod tests {
             name: "Alice".into(),
             roles: vec![],
         };
-        let (sid, _, _, _rx) = app.join(None, HashMap::new(), Some(alice), None).await.unwrap();
+        let (sid, _, _, _rx) = app
+            .join(None, HashMap::new(), Some(alice), None)
+            .await
+            .unwrap();
 
         let mut bob_hdrs = headers("localhost:8600", Some("http://localhost:8600"));
         bob_hdrs.insert("x-forwarded-user", "bob".parse().unwrap());
 
-        let r_tbl = table_page(State(app.clone()), Extension(PeerIp(None)), Path((sid.clone(), "t1".into())), Query(vec![]), bob_hdrs.clone()).await;
+        let r_tbl = table_page(
+            State(app.clone()),
+            Extension(PeerIp(None)),
+            Path((sid.clone(), "t1".into())),
+            Query(vec![]),
+            bob_hdrs.clone(),
+        )
+        .await;
         assert_eq!(r_tbl.status(), StatusCode::FORBIDDEN);
 
-        let r_exp = table_export(State(app.clone()), Extension(PeerIp(None)), Path((sid.clone(), "t1".into())), Query(vec![]), bob_hdrs.clone()).await;
+        let r_exp = table_export(
+            State(app.clone()),
+            Extension(PeerIp(None)),
+            Path((sid.clone(), "t1".into())),
+            Query(vec![]),
+            bob_hdrs.clone(),
+        )
+        .await;
         assert_eq!(r_exp.status(), StatusCode::FORBIDDEN);
 
-        let r_asset = session_asset(State(app.clone()), Extension(PeerIp(None)), Path((sid.clone(), "a1".into())), bob_hdrs.clone()).await;
+        let r_asset = session_asset(
+            State(app.clone()),
+            Extension(PeerIp(None)),
+            Path((sid.clone(), "a1".into())),
+            bob_hdrs.clone(),
+        )
+        .await;
         assert_eq!(r_asset.status(), StatusCode::FORBIDDEN);
-
 
         let r_up = upload_file(
             State(app.clone()),
             Extension(PeerIp(None)),
             Path(sid.clone()),
-            Query(UploadQuery { control: "field".into(), token: "test".into(), name: "x.txt".into(), mime: "text/plain".into() }),
+            Query(UploadQuery {
+                control: "field".into(),
+                token: "test".into(),
+                name: "x.txt".into(),
+                mime: "text/plain".into(),
+            }),
             bob_hdrs,
             Body::from("secret"),
         )
@@ -2438,7 +3132,9 @@ mod tests {
         body: Vec<u8>,
     }
 
-    async fn spawn_http_server(app: Arc<App>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    async fn spawn_http_server(
+        app: Arc<App>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -2488,10 +3184,16 @@ mod tests {
         let (sid, _, _, rx0) = app.join(None, HashMap::new(), None, None).await.unwrap();
         let mut holders = vec![rx0];
         for _ in 1..16 {
-            let (_, _, _, rx) = app.join(Some(sid.clone()), HashMap::new(), None, None).await.unwrap();
+            let (_, _, _, rx) = app
+                .join(Some(sid.clone()), HashMap::new(), None, None)
+                .await
+                .unwrap();
             holders.push(rx);
         }
-        let err = app.join(Some(sid.clone()), HashMap::new(), None, None).await.unwrap_err();
+        let err = app
+            .join(Some(sid.clone()), HashMap::new(), None, None)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         drop(holders);
     }
@@ -2529,28 +3231,45 @@ mod tests {
         let body = raw[sep + 4..].to_vec();
         let mut lines = head.split("\r\n");
         let status_line = lines.next().unwrap();
-        let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
         let mut headers = HashMap::new();
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
             }
         }
-        RawHttpResponse { status, headers, body }
+        RawHttpResponse {
+            status,
+            headers,
+            body,
+        }
     }
 
     #[tokio::test]
     async fn readiness_requires_an_initialized_python_worker() {
         let app = Arc::new(App::starting(1, ServerConfig::default()));
-        assert_eq!(ready(State(app.clone())).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ready(State(app.clone())).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         let mut child = tokio::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .kill_on_drop(true).spawn().unwrap();
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
         app.install_worker(0, child.stdin.take().unwrap()).await;
         assert_eq!(ready(State(app.clone())).await.status(), StatusCode::OK);
         app.worker_lost(0);
-        assert_eq!(ready(State(app.clone())).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ready(State(app.clone())).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]
@@ -2597,7 +3316,10 @@ mod tests {
         )
         .await;
         assert_eq!(ws_drain.status, 503);
-        assert_eq!(ws_drain.headers.get("retry-after").map(String::as_str), Some("5"));
+        assert_eq!(
+            ws_drain.headers.get("retry-after").map(String::as_str),
+            Some("5")
+        );
         assert_eq!(ws_drain.body, b"draining");
 
         server.abort();
@@ -2605,11 +3327,15 @@ mod tests {
 
     #[tokio::test]
     async fn static_assets_support_etag_and_304() {
-
         let (_c, app) = spawn_test_app(ServerConfig::default());
         let (addr, server) = spawn_http_server(app.clone()).await;
 
-        for retired in ["/edit/edit.js", "/records.js", "/editor.js", "/component/a/b.js"] {
+        for retired in [
+            "/edit/edit.js",
+            "/records.js",
+            "/editor.js",
+            "/component/a/b.js",
+        ] {
             assert_eq!(raw_get(addr, retired, &[]).await.status, 404);
         }
 
@@ -2623,15 +3349,24 @@ mod tests {
             a11y.headers.get("cache-control").map(String::as_str),
             Some("public, max-age=0, must-revalidate")
         );
-        assert_eq!(a11y.headers.get("vary").map(String::as_str), Some("Accept-Encoding"));
+        assert_eq!(
+            a11y.headers.get("vary").map(String::as_str),
+            Some("Accept-Encoding")
+        );
         assert!(a11y.headers.contains_key("content-security-policy"));
 
         // 2. Exact If-None-Match -> 304 Not Modified with empty body + ETag + CSP + Vary
         let not_mod = raw_get(addr, "/a11y.js", &[("If-None-Match", &etag)]).await;
         assert_eq!(not_mod.status, 304);
         assert!(not_mod.body.is_empty());
-        assert_eq!(not_mod.headers.get("etag").map(String::as_str), Some(etag.as_str()));
-        assert_eq!(not_mod.headers.get("vary").map(String::as_str), Some("Accept-Encoding"));
+        assert_eq!(
+            not_mod.headers.get("etag").map(String::as_str),
+            Some(etag.as_str())
+        );
+        assert_eq!(
+            not_mod.headers.get("vary").map(String::as_str),
+            Some("Accept-Encoding")
+        );
         assert!(not_mod.headers.contains_key("content-security-policy"));
 
         // 3. Weak ETag in comma-separated list -> 304 Not Modified
@@ -2657,17 +3392,17 @@ mod tests {
         assert_eq!(font_304.status, 304);
         assert!(font_304.body.is_empty());
 
-
         server.abort();
     }
 
     #[tokio::test]
-    async fn table_arrow_stream_exports_filtered_sorted_morsels_and_enforces_owner_and_rate_limit() {
-        use std::io::Cursor;
+    async fn table_arrow_stream_exports_filtered_sorted_morsels_and_enforces_owner_and_rate_limit()
+    {
+        use crate::frames::FromWorker;
         use arrow_array::{ArrayRef, Float64Array, RecordBatch, StringArray};
         use arrow_ipc::reader::StreamReader;
         use arrow_ipc::writer::StreamWriter;
-        use crate::frames::FromWorker;
+        use std::io::Cursor;
 
         let (_c, app) = spawn_test_app(ServerConfig {
             auth_mode: AuthMode::Headers,
@@ -2681,7 +3416,10 @@ mod tests {
             name: "Alice".into(),
             roles: vec![],
         };
-        let (sid, _, _, _rx) = app.join(None, HashMap::new(), Some(alice), None).await.unwrap();
+        let (sid, _, _, _rx) = app
+            .join(None, HashMap::new(), Some(alice), None)
+            .await
+            .unwrap();
 
         let batch = RecordBatch::try_from_iter([
             (
@@ -2705,7 +3443,13 @@ mod tests {
             writer.write(&batch).unwrap();
             writer.finish().unwrap();
         }
-        app.apply(FromWorker::Table { sid: sid.clone(), name: "sales".into() }, ipc);
+        app.apply(
+            FromWorker::Table {
+                sid: sid.clone(),
+                name: "sales".into(),
+            },
+            ipc,
+        );
 
         let (addr, server) = spawn_http_server(app.clone()).await;
         let path = format!("/table/{sid}/sales/arrow?q=paris&sort=1&desc=true");
@@ -2729,16 +3473,33 @@ mod tests {
             ok.headers.get("content-type").map(String::as_str),
             Some("application/vnd.apache.arrow.stream")
         );
-        assert_eq!(ok.headers.get("cache-control").map(String::as_str), Some("no-store"));
-        assert_eq!(ok.headers.get("x-arrow-rows").map(String::as_str), Some("2"));
-        assert_eq!(ok.headers.get("x-arrow-morsels").map(String::as_str), Some("1"));
+        assert_eq!(
+            ok.headers.get("cache-control").map(String::as_str),
+            Some("no-store")
+        );
+        assert_eq!(
+            ok.headers.get("x-arrow-rows").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            ok.headers.get("x-arrow-morsels").map(String::as_str),
+            Some("1")
+        );
 
         let reader = StreamReader::try_new(Cursor::new(ok.body), None).unwrap();
         let batches: Vec<RecordBatch> = reader.collect::<Result<_, _>>().unwrap();
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 2);
-        let cities = batches[0].column(0).as_any().downcast_ref::<StringArray>().unwrap();
-        let revs = batches[0].column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+        let cities = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let revs = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
         assert_eq!(cities.value(0), "Paris Nord");
         assert_eq!(cities.value(1), "Paris");
         assert_eq!(revs.value(0), 400.0);
@@ -2790,14 +3551,23 @@ mod tests {
 
         let r_gen = raw_get(addr, "/health", &[]).await;
         assert_eq!(r_gen.status, 200);
-        let resp_req_id = r_gen.headers.get("x-request-id").expect("X-Request-Id echoed");
-        let resp_tp = r_gen.headers.get("traceparent").expect("traceparent echoed");
+        let resp_req_id = r_gen
+            .headers
+            .get("x-request-id")
+            .expect("X-Request-Id echoed");
+        let resp_tp = r_gen
+            .headers
+            .get("traceparent")
+            .expect("traceparent echoed");
         assert!(is_nonzero_hex(resp_req_id, 32));
         assert!(resp_tp.starts_with(&format!("00-{resp_req_id}-")));
 
         let r_prop = raw_get(addr, "/health", &[("traceparent", &incoming_tp)]).await;
         assert_eq!(r_prop.status, 200);
-        assert_eq!(r_prop.headers.get("x-request-id").map(String::as_str), Some(incoming_tid));
+        assert_eq!(
+            r_prop.headers.get("x-request-id").map(String::as_str),
+            Some(incoming_tid)
+        );
         let prop_tp = r_prop.headers.get("traceparent").unwrap();
         assert!(prop_tp.starts_with(&format!("00-{incoming_tid}-")));
 
@@ -2871,7 +3641,10 @@ mod tests {
         let (user_no_exp, exp_none) = verify_jwt(&no_exp, &cfg_default, 1_000).unwrap();
         assert_eq!(user_no_exp.id, "alice");
         assert_eq!(exp_none, None);
-        assert_eq!(verify_jwt(&no_exp, &cfg_strict, 1_000), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(
+            verify_jwt(&no_exp, &cfg_strict, 1_000),
+            Err(StatusCode::UNAUTHORIZED)
+        );
 
         let with_exp = sign_hs256(
             r#"{"alg":"HS256","typ":"JWT"}"#,
@@ -2882,8 +3655,14 @@ mod tests {
         assert_eq!(user_exp.id, "alice");
         assert_eq!(exp_some, Some(1_002));
         // RFC 7519 §4.1.4: current time must be strictly before exp.
-        assert_eq!(verify_jwt(&with_exp, &cfg_strict, 1_002), Err(StatusCode::UNAUTHORIZED));
-        assert_eq!(verify_jwt(&with_exp, &cfg_default, 1_002), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(
+            verify_jwt(&with_exp, &cfg_strict, 1_002),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            verify_jwt(&with_exp, &cfg_default, 1_002),
+            Err(StatusCode::UNAUTHORIZED)
+        );
 
         for malformed in [
             r#"{"sub":"alice","exp":null}"#,
@@ -2891,8 +3670,15 @@ mod tests {
             r#"{"sub":"alice","exp":"1002"}"#,
             r#"{"sub":"alice","exp":1002.5}"#,
         ] {
-            let tok = sign_hs256(r#"{"alg":"HS256","typ":"JWT"}"#, malformed, secret.as_bytes());
-            assert_eq!(verify_jwt(&tok, &cfg_default, 1_000), Err(StatusCode::UNAUTHORIZED));
+            let tok = sign_hs256(
+                r#"{"alg":"HS256","typ":"JWT"}"#,
+                malformed,
+                secret.as_bytes(),
+            );
+            assert_eq!(
+                verify_jwt(&tok, &cfg_default, 1_000),
+                Err(StatusCode::UNAUTHORIZED)
+            );
         }
     }
 
@@ -2966,7 +3752,11 @@ mod tests {
             .expect("spawn echo worker");
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        (child, stdout, Arc::new(App::with_config(vec![stdin], config)))
+        (
+            child,
+            stdout,
+            Arc::new(App::with_config(vec![stdin], config)),
+        )
     }
 
     async fn read_worker_json(stdout: &mut tokio::process::ChildStdout) -> Value {
@@ -3012,9 +3802,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!resumed1);
-        let open_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
-            .await
-            .unwrap();
+        let open_frame =
+            tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+                .await
+                .unwrap();
         assert_eq!(open_frame["type"], "open");
 
         let (sid2, resumed2, snap2, updates2) = app
@@ -3023,9 +3814,10 @@ mod tests {
             .unwrap();
         assert_eq!(sid2, sid);
         assert!(resumed2);
-        let resume_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
-            .await
-            .unwrap();
+        let resume_frame =
+            tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+                .await
+                .unwrap();
         assert_eq!(resume_frame["type"], "resume");
 
         let (tx1, rx1) = tokio::sync::watch::channel(false);
@@ -3087,14 +3879,19 @@ mod tests {
         in1_tx
             .send(Ok(Message::Text(r#"{"k:note":"before_exp"}"#.into())))
             .unwrap();
-        let ev_before = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
-            .await
-            .unwrap();
+        let ev_before =
+            tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+                .await
+                .unwrap();
         assert_eq!(ev_before["type"], "events");
         assert_eq!(ev_before["values"]["k:note"], "before_exp");
 
         app.apply(
-            FromWorker::Toast { sid: sid.clone(), body: "live_update".into(), icon: None },
+            FromWorker::Toast {
+                sid: sid.clone(),
+                body: "live_update".into(),
+                icon: None,
+            },
             vec![],
         );
         for rx in [&mut out1_rx, &mut out2_rx] {
@@ -3108,7 +3905,9 @@ mod tests {
         // Expire Connection 1 and queue a late post-expiry command at the same time.
         tx1.send(true).unwrap();
         in1_tx
-            .send(Ok(Message::Text(r#"{"k:cmd":"post_exp_must_not_run"}"#.into())))
+            .send(Ok(Message::Text(
+                r#"{"k:cmd":"post_exp_must_not_run"}"#.into(),
+            )))
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), task1)
             .await
@@ -3130,7 +3929,11 @@ mod tests {
         assert_eq!(app.metrics()["active_sessions"], 1);
         assert_eq!(app.metrics()["detached_sessions"], 0);
         app.apply(
-            FromWorker::Toast { sid: sid.clone(), body: "after_c1_exp".into(), icon: None },
+            FromWorker::Toast {
+                sid: sid.clone(),
+                body: "after_c1_exp".into(),
+                icon: None,
+            },
             vec![],
         );
         let c2_update = tokio::time::timeout(Duration::from_secs(2), out2_rx.recv())
@@ -3143,9 +3946,10 @@ mod tests {
             .send(Ok(Message::Text(r#"{"k:note":"from_conn2"}"#.into())))
             .unwrap();
         // FIFO proof: the very next frame on worker stdin is from Connection 2, never `post_exp_must_not_run`.
-        let ev_next = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
-            .await
-            .unwrap();
+        let ev_next =
+            tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+                .await
+                .unwrap();
         assert_eq!(ev_next["type"], "events");
         assert_eq!(ev_next["values"]["k:note"], "from_conn2");
 
@@ -3198,9 +4002,10 @@ mod tests {
             .join(None, HashMap::new(), Some(alice.clone()), None)
             .await
             .unwrap();
-        let open_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
-            .await
-            .unwrap();
+        let open_frame =
+            tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+                .await
+                .unwrap();
         assert_eq!(open_frame["type"], "open");
 
         let (_tx, rx) = tokio::sync::watch::channel(true);
@@ -3246,9 +4051,10 @@ mod tests {
             .join(None, HashMap::new(), Some(alice), None)
             .await
             .unwrap();
-        let next_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
-            .await
-            .unwrap();
+        let next_frame =
+            tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+                .await
+                .unwrap();
         assert_eq!(next_frame["type"], "open");
     }
 }

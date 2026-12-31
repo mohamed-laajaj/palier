@@ -47,7 +47,7 @@ def section(language):
 
 def example(language, marker):
     """The one indented example of the section which contains this marker."""
-    blocks = re.findall(r"(?:^ {4}.*\n(?:\n(?= {4}))*)+", section(language), re.M)
+    blocks = re.findall(r"(?:^ {4}.*\n(?:\n(?= {4}))*)+", section(language), re.MULTILINE)
     found = [textwrap.dedent(block) for block in blocks if marker in block]
     assert len(found) == 1, (language, marker)
     return found[0]

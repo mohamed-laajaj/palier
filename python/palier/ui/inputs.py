@@ -10,7 +10,7 @@ from typing import Any, Literal, TypeVar, overload
 from ..dataset import ALL, NULL, Selection
 from ..reactive import Derived, Signal, State
 from ..reactive.signal import _Pending
-from ..validation import _between, _number, _options, _string
+from ..validation import _between, _number, _numeric_scalar, _options, _string
 from .screen import Control, Props, current
 
 T = TypeVar("T")
@@ -92,6 +92,7 @@ def _numeric(
             raise TypeError("bind requires a writable state.")
         initial = bind.peek()
     control = f"{'slider' if kind == 'slider' else 'number'}({label!r})"
+    initial, low, high, step = map(_numeric_scalar, (initial, low, high, step))
     dtype = float if any(type(n) is float for n in (initial, low, high, step)) else int
     if low is not None:
         low = _number(low, dtype, name=f"{control} min")

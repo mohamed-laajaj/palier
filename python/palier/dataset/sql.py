@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack
 
 from ..reactive import Signal
 from ..reactive.identity import reader_key
+from ..tables import duckdb_schema, duckdb_table
 from ..user import UserContext
+from ..validation import _numeric_scalar
 from .expressions import Predicate
 from .measures import Measure
 from .selection import ALL, NULL, Selection
@@ -93,6 +95,8 @@ class Source:
         return (self.dialect, self.table, self.max_rows, self._connection)
 
     def __post_init__(self) -> None:
+        for name in ("max_rows", "max_local_bytes", "target_batch_bytes", "result_ttl"):
+            object.__setattr__(self, name, _numeric_scalar(getattr(self, name)))
         if self.max_local_bytes is not None and (type(self.max_local_bytes) is not int or self.max_local_bytes < 0):
             raise ValueError("max_local_bytes must be a non-negative integer.")
         if type(self.target_batch_bytes) is not int or not 1 <= self.target_batch_bytes <= 2 << 20:
@@ -398,7 +402,7 @@ def duckdb(
                     if str(kind) in ("TINYINT", "SMALLINT", "INTEGER", "UTINYINT", "USMALLINT", "UINTEGER")
                 ))
             if consume is None:
-                return relation.to_arrow_table()
+                return duckdb_table(relation.to_arrow_table())
             if getattr(consume, "budget", 0):
                 # EXPLAIN does not run the projection. Unknown cardinality is remote.
                 import json
@@ -412,7 +416,7 @@ def duckdb(
                         32 if str(kind) in ("VARCHAR", "BLOB") else 8 for kind in relation.types
                     ))
             with relation.to_arrow_reader(2048) as reader:
-                return consume(reader.schema, reader)
+                return consume(duckdb_schema(reader.schema), reader)
 
         return await _blocking(
             # DuckDB cannot create a fresh in-memory catalog in read-only mode.

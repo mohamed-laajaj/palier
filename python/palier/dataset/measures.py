@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from ..validation import _numeric_scalar
+
 Operation = Literal["count", "sum", "mean", "min", "max", "count_distinct", "median", "quantile"]
 
 
@@ -19,6 +21,7 @@ class Measure:
     def __post_init__(self) -> None:
         if self.operation not in ("count", "sum", "mean", "min", "max", "count_distinct", "median", "quantile"):
             raise ValueError("Unknown aggregation.")
+        object.__setattr__(self, "fraction", _numeric_scalar(self.fraction))
         if type(self.fraction) not in (int, float) or not 0 <= self.fraction <= 1:
             raise ValueError("Expected a quantile in [0, 1].")
         if self.column is None and self.operation == "count":

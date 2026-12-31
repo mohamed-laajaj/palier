@@ -21,9 +21,10 @@ from typing import Any
 from ..reactive import Derived, ReactiveError, Signal
 from ..reactive.owner import current_owner, evaluating, mounting
 from ..reactive.signal import structural_reads
-from ..tables import to_arrow
+from ..tables import duckdb_table, is_duckdb_timestamp, to_arrow
+from ..validation import _numeric_scalar
 from . import measures
-from .expressions import COMPARE, Predicate, compile_expr
+from .expressions import COMPARE, Expr, Predicate, compile_expr
 from .measures import Measure, Operation
 from .parquet import ParquetPool, Plan
 from .selection import ALL, NULL, Selection
@@ -329,7 +330,10 @@ class Analytics:
         return rows() if evaluating.get() is not None or structural_reads.get() is not None else rows.peek()
 
     def to_arrow(self) -> Any:
-        return self.to_polars().to_arrow()
+        return self._restore_schema(self.to_polars().to_arrow())
+
+    def _restore_schema(self, table: Any) -> Any:
+        return table
 
     def to_pandas(self) -> Any:
         return self.to_polars().to_pandas()
@@ -343,6 +347,7 @@ class Dataset(Analytics):
         self._build = build
         self._dynamic = dynamic
         self._csv = csv
+        self._duckdb_ns: frozenset[str] = frozenset()
         self._work = current_owner().runtime.work
         self._row_readers = 0
         self._filter: tuple[Dataset, Callable[[Plan], Plan]] | None = None
@@ -354,6 +359,9 @@ class Dataset(Analytics):
         self._pool: ParquetPool | None = None
         self.frame.owner._bindings.callback(self._release_rows)
         self._batch: _Aggregates | None = None
+
+    def _restore_schema(self, table: Any) -> Any:
+        return duckdb_table(table, self._duckdb_ns) if self._duckdb_ns else table
 
     def _release_rows(self) -> None:
         self._ticket = None
@@ -396,6 +404,7 @@ class Dataset(Analytics):
                     token += "_"
                 result = self._collect(apply(Plan(base.lazy().with_row_index(token))).lazy, False)
                 indices = result.drop_in_place(token)
+                self._duckdb_ns = parent._duckdb_ns
                 # A full, order-preserving projection always uses the base
                 # reference. Do not retain an identity vector per session.
                 self.row_map = RowMap(
@@ -403,6 +412,7 @@ class Dataset(Analytics):
                 )
                 return result
         plan = self._build()
+        self._duckdb_ns = plan.duckdb_ns
         if plan.pool is None or plan.origin is None:
             return self._collect(plan.lazy, plan.scan)
         ticket = plan.pool.read(plan.origin, plan.steps, lambda: self._collect(plan.lazy, plan.scan), self._work)
@@ -422,7 +432,7 @@ class Dataset(Analytics):
                 # A session may have mutated its exposed DataFrame wrapper.
                 # Only the canonical snapshot can seed a shared child plan.
                 return Plan(self._ticket.result().lazy(), pool=self._pool, origin=self._ticket)
-            return Plan(rows.lazy())
+            return Plan(rows.lazy(), duckdb_ns=self._duckdb_ns)
         return self._build()
 
     def _collect(self, plan: Any, scan: bool) -> Any:
@@ -505,8 +515,16 @@ class Dataset(Analytics):
             pl = _polars()
             signature: list[Any] = []
             schema = plan.lazy.collect_schema()
-            exprs = [compile_expr(v, pl=pl, schema=schema, signature=signature).alias(k) for k, v in named.items()]
-            return plan.step(plan.lazy.with_columns(exprs), "with_columns", tuple(named), tuple(signature))
+            marked = set(plan.duckdb_ns.difference(named))
+            exprs = []
+            for name, value in named.items():
+                if isinstance(value, Signal):
+                    value = value()
+                if isinstance(value, Expr) and value.op == "column" and value.left in plan.duckdb_ns:
+                    marked.add(name)
+                exprs.append(compile_expr(value, pl=pl, schema=schema, signature=signature).alias(name))
+            return plan.step(plan.lazy.with_columns(exprs), "with_columns", tuple(named), tuple(signature),
+                             duckdb_ns=frozenset(marked))
 
         result = self._step(apply, operation="with_columns")
         result._dynamic = True
@@ -523,6 +541,7 @@ class Dataset(Analytics):
         return self._step(ordered, operation="sort")
 
     def limit(self, rows: int) -> Dataset:
+        rows = _numeric_scalar(rows)
         if type(rows) is not int or rows < 0:
             raise ValueError("limit requires a non-negative integer.")
         return self._step(lambda plan: plan.step(plan.lazy.limit(rows), "limit", rows), operation="limit")
@@ -559,7 +578,11 @@ class Groups:
         def grouped(plan: Plan) -> Plan:
             schema = plan.lazy.collect_schema()
             expressions = [_expression(spec, schema).alias(name) for name, spec in named.items()]
-            return plan.step(plan.lazy.group_by(*self.columns, maintain_order=True).agg(expressions))
+            marked = plan.duckdb_ns.intersection(self.columns).union(
+                name for name, spec in named.items()
+                if spec.operation in ("min", "max") and spec.column in plan.duckdb_ns
+            )
+            return plan.step(plan.lazy.group_by(*self.columns, maintain_order=True).agg(expressions), duckdb_ns=marked)
 
         return self.dataset._step(grouped, operation="group_by")
 
@@ -584,14 +607,17 @@ def local(
 
         return Dataset(scan, csv=source.suffix.lower() == ".csv")
 
-    def lazy(value: Any) -> Any:
+    def local_plan(value: Any) -> Plan:
         if isinstance(value, pl.LazyFrame):
-            return value
-        if not isinstance(value, pl.DataFrame):
-            value = pl.from_arrow(to_arrow(value, index=False))
-        return value.lazy()
+            return Plan(value)
+        if isinstance(value, pl.DataFrame):
+            return Plan(value.lazy())
+        arrow = to_arrow(value, index=False)
+        # Polars drops field metadata. Keep provenance with this plan, not the column name globally.
+        marked = frozenset(f.name for f in arrow.schema if is_duckdb_timestamp(f))
+        return Plan(pl.from_arrow(arrow).lazy(), duckdb_ns=marked)
 
     if isinstance(source, Signal):
-        return Dataset(lambda: Plan(lazy(source())), dynamic=True)
-    frame = lazy(source)
-    return Dataset(lambda: Plan(frame))
+        return Dataset(lambda: local_plan(source()), dynamic=True)
+    plan = local_plan(source)
+    return Dataset(lambda: plan)

@@ -2,7 +2,7 @@
 
 [Français](fr/MODULES.md) · [Reactive guide](REACTIVITY.txt) · [Application errors](ERRORS.md)
 
-Palier runs `app.py` once per session, inside a worker process that serves many sessions. The script sees `__name__ == "__main__"`, so an `if __name__ == "__main__":` block runs. The `__main__` module of the process is still the worker, and each session creates its own copy of every class the script declares. A library that finds a class through its module name looks in the wrong place.
+Palier runs `app.py` in a private module for each mount. A top-level `if __name__ == "__main__":` block runs without replacing the worker's `__main__`. Classes and functions refer to the private module, which Palier unregisters when the session closes, reloads or fails to mount.
 
 Inside one session these classes behave as usual: instances, methods, `isinstance`, `Enum` members, dataclasses. They can be inputs of a cached `@p.query`: Palier identifies them by the class object, never by its name, so the result is reused in the session that created the class.
 
@@ -10,9 +10,8 @@ Inside one session these classes behave as usual: instances, methods, `isinstanc
 
 | Declared in `app.py` | Result |
 |---|---|
-| A dataclass with `from __future__ import annotations` and a `ClassVar`, an `InitVar` or `KW_ONLY` | The marker is not recognised. It becomes an ordinary field and no error is raised. |
-| `typing.get_type_hints(Report)`, or a library that resolves annotations the same way | `NameError` |
-| `pickle.dumps(Period.MONTH)`, or a library that pickles such an object | `PicklingError` |
+| Postponed annotations, `ClassVar`, `InitVar`, `KW_ONLY` and `typing.get_type_hints(Report)` | Resolved in that mount's module. |
+| `pickle.dumps(Period.MONTH)` | Round trips within the live mount only. Use an imported module for persistent data or other processes. |
 | A class used as an input of `@p.query` with `scope="user"` or `scope="global"` | The query runs, but two sessions never share its result. A `RuntimeWarning` names the query and the class. |
 
 A class declared in a module that the script imports has none of these limits.

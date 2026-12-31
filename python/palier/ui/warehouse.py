@@ -16,7 +16,9 @@ from ..dataset.measures import Measure, Operation
 from ..dataset.sql import Compiler, Source, SqlMeasure, Statement, aggregate_sql
 from ..reactive import Derived, State
 from ..reactive.owner import current_owner
+from ..tables import duckdb_table
 from ..user import UserContext
+from ..validation import _numeric_scalar
 from .jobs import Context
 from .query import Query, _duration
 from .screen import current
@@ -391,7 +393,11 @@ class Warehouse(Analytics):
             ordering=tuple((name, descending, nulls_last) for name in columns), filter_inputs=self.filter_inputs,
         )
 
+    def _restore_schema(self, table: Any) -> Any:
+        return duckdb_table(table) if self.source.dialect == "duckdb" else table
+
     def _limit_clause(self, rows: int) -> str:
+        rows = _numeric_scalar(rows)
         if type(rows) is not int or not 0 <= rows <= self.source.max_rows:
             raise ValueError("Expected a non-negative limit within max_rows.")
         return f" LIMIT {rows}"

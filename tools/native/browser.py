@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -333,6 +334,43 @@ def panel():
         page.get_by_text("False / Sud", exact=True).wait_for()
         assert page.locator("main select").count() == 0
         return {"committed_toggle": True, "revision_after_open": trace["revision"], "constraint_links": returns}
+
+
+def controls(browser, folder):
+    """Keep a live slider through a view rebuild and close a multiselect from either focus target."""
+    from playwright.sync_api import expect
+
+    folder.mkdir()
+    script = folder / "app.py"
+    script.write_text(
+        """import palier as p
+level = p.state(4)
+@p.view
+def quantity():
+    p.slider("Quantity", 0, level() + 10, bind=level, key="quantity")
+p.text(p.derived(lambda: f"Selected: {level()}"))
+p.select("Regions", ["North", "South"], multiple=True, key="regions")
+""", encoding="utf-8")
+    with serve(script) as url, client(browser, url) as page:
+        slider = page.get_by_role("slider", name="Quantity")
+        slider.focus()
+        node = slider.element_handle()
+        for value in (5, 6):
+            page.keyboard.press("ArrowRight")
+            expect(slider).to_have_attribute("max", str(value + 10))
+            expect(page.get_by_text(f"Selected: {value}", exact=True)).to_be_visible()
+            assert node.evaluate("el => el.isConnected && document.activeElement === el")
+        summary = page.locator("details.multi > summary")
+        expect(summary).to_have_accessible_name(re.compile("^Regions:"))
+        for trigger in (False, True):
+            summary.press("Enter")
+            expect(page.get_by_role("checkbox", name="North")).to_be_focused()
+            if trigger:
+                summary.focus()
+            page.keyboard.press("Escape")
+            expect(summary).to_be_focused()
+            expect(page.locator("details.multi")).not_to_have_attribute("open", "")
+    return {"slider_focus": True, "multiselect_escape": True}
 
 
 def exploration(browser):
@@ -902,7 +940,7 @@ def main():
     parser.add_argument("--chart-captures", type=Path, help="save gallery screenshots by browser")
     cases = ("charts", "locales", "studio", "examples", "chat", "chat_analytics", "chat_actions", "chat_history", "chat_ecosystem",
              "reactive", "billing", "reservations", "exploration", "offline",
-             "remount", "large", "upload", "recovery")
+             "remount", "controls", "large", "upload", "recovery")
     parser.add_argument("--cases", nargs="+", choices=cases, default=cases)
     parser.add_argument("--rows", type=int, default=1_000_000)
     parser.add_argument("--repeats", type=int, default=3)
@@ -954,6 +992,8 @@ def main():
                             item.update(recovery(browser, folder))
                         elif kind == "remount":
                             item.update(remount(browser, folder))
+                        elif kind == "controls":
+                            item.update(controls(browser, folder))
                         elif kind == "exploration":
                             item.update(exploration(browser))
                         elif kind == "offline":

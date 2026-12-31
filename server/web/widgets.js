@@ -83,7 +83,7 @@ function buttonClass(props) {
 
 function multiselect(props, ctx) {
   const summary = h("summary");
-  const list = h("div", { class: "choices" });
+  const list = h("div", { class: "choices", role: "group", "aria-label": props.label });
   const box = h("details", { class: "multi", "aria-label": props.label }, summary, list);
   let chosen = [];
   let scope = null;
@@ -137,6 +137,13 @@ function multiselect(props, ctx) {
     if (focused >= 0) list.querySelectorAll("input")[focused]?.focus();
   };
   summary.addEventListener("click", event => { if (props.disabled) event.preventDefault(); });
+  box.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !box.open) return;
+    event.preventDefault();
+    event.stopPropagation();
+    box.open = false;
+    summary.focus();
+  });
   box.addEventListener("toggle", () => {
     if (box.open) {
       scope?.release();

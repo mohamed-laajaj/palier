@@ -36,7 +36,7 @@ def test_document_targets_exist(path):
             continue
         assert linked.exists(), f"{path.name}: {href}"
     # Also check paths in runnable shell commands, outside Markdown links.
-    for block in re.findall(r"```(?:sh|bash)\n(.*?)\n```", content, re.S):
+    for block in re.findall(r"```(?:sh|bash)\n(.*?)\n```", content, re.DOTALL):
         for command in re.findall(r"\b(?:tools|scripts|tests|examples)/[\w/-]+\.(?:py|sh|mjs)\b", block):
             assert (ROOT / command).is_file(), f"{path.name}: {command}"
     if path.parent == ROOT / "docs":
@@ -68,7 +68,7 @@ def test_studio_assets_and_translations():
     editor.feed((STUDIO / "studio.html").read_text(encoding="utf-8"))
     assert set(editor.scripts) == {path.name for path in STUDIO.glob("*.js")}
     catalog = (STUDIO / "strings.js").read_text(encoding="utf-8")
-    entries = re.findall(r'^\s*("(?:[^"\\]|\\.)+"):\s*("(?:[^"\\]|\\.)+")', catalog, re.M)
+    entries = re.findall(r'^\s*("(?:[^"\\]|\\.)+"):\s*("(?:[^"\\]|\\.)+")', catalog, re.MULTILINE)
     keys = {json.loads(key) for key, _ in entries}
     assert keys and len(keys) == len(entries) and all(json.loads(value).strip() for _, value in entries)
     for name in editor.scripts:
@@ -129,10 +129,21 @@ def test_source_examples_mount_in_isolation(tmp_path, monkeypatch, locale):
             session.close()
 
 
+def test_migration_chart_uses_the_sample_schema(tmp_path, mount):
+    guide = (ROOT / "docs/fr/MIGRATION.md").read_text(encoding="utf-8")
+    snippet = next(block for block in re.findall(r"```python\n(.*?)\n```", guide, re.DOTALL) if "ventes = p.data" in block)
+    chart = re.search(r"`(barres = p\.bar\([^\n`]+\))`", guide)[1]
+    (tmp_path / "sales.csv").write_bytes((ROOT / "examples/reactive/sales.csv").read_bytes())
+    app, ops = mount(snippet + "\n" + chart)
+    app.settle()
+    assert any(op.get("kind") == "chart" for op in ops)
+    assert not any(op.get("kind") == "error" for op in ops)
+
+
 def runnable_snippets():
     for path in GUIDES:
         content = path.read_text(encoding="utf-8")
-        blocks = re.findall(r"```python\n(.*?)\n```", content, re.S)
+        blocks = re.findall(r"```python\n(.*?)\n```", content, re.DOTALL)
         for index, code in enumerate(blocks, 1):
             if "import palier as p" in code:
                 yield pytest.param(path, code, id=f"{path.relative_to(ROOT)}-{index}")

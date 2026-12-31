@@ -11,6 +11,7 @@ from ..config import resolve_locale
 from ..design import Theme
 from ..reactive import Signal, State
 from ..reactive.owner import current_owner
+from ..validation import _numeric_scalar
 from . import outputs
 from .screen import Control, current
 from .view import retained_panel, view
@@ -94,6 +95,7 @@ def grid(
     span: int | None = None,
 ) -> AbstractContextManager[None]:
     """Fixed columns with spans, or up to cols single cells per row at min_width pixels."""
+    cols, min_width = _numeric_scalar(cols), _numeric_scalar(min_width)
     if type(cols) is not int or not 1 <= cols <= 12:
         raise ValueError("grid expects 1 to 12 columns.")
     if align not in ("start", "center", "end", "stretch"):
@@ -289,6 +291,7 @@ def _panels(
     kind_name = "page" if pages else "tab"
 
     def index(value: Any) -> int:
+        value = _numeric_scalar(value)
         if type(value) is not int or not 0 <= value < len(names):
             raise ValueError(
                 f"Invalid {kind_name} index: {value!r} (expected an integer from 0 to {len(names) - 1})."

@@ -207,6 +207,32 @@ def test_two_instances_sigkill_and_clean_stop_only_remove_owned_temp_root(tmp_pa
 
 
 @requires_server
+@pytest.mark.skipif(os.name != "posix", reason="SIGKILL requires POSIX")
+def test_cli_alone_cleans_only_its_own_uploads_after_server_kill(tmp_path):
+    app = tmp_path / "app.py"
+    app.write_text("import palier as p\np.text('ready')\n", encoding="utf-8")
+    parent = tmp_path / "tmp"
+    parent.mkdir()
+    sibling = parent / "palier-instance-other"
+    sibling.mkdir()
+    port = _free_port()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "palier", "run", "--no-uv", "--port", str(port), str(app)],
+        env={**_base_env(), "TMPDIR": str(parent)}, cwd=tmp_path, text=True,
+    )
+    try:
+        _wait_ready(port, proc)
+        (uploads,) = _upload_dirs(parent)
+        assert uploads.parent.parent == parent
+        (uploads / "partial.upload").write_bytes(b"data")
+        os.kill(int(uploads.name.split("-")[2]), signal.SIGKILL)
+        assert proc.wait(timeout=10) != 0
+        assert not uploads.parent.exists() and sibling.exists()
+    finally:
+        _stop_clean(proc)
+
+
+@requires_server
 def test_palier_run_under_instance_tmp_cleans_up_on_sigterm_and_child_sigkill(tmp_path):
     app = tmp_path / "app.py"
     app.write_text("import palier as p\np.text('cli-compat')\n", encoding="utf-8")

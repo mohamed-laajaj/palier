@@ -129,6 +129,43 @@ def test_reload_then_close_release_the_classes_of_each_mount(mount, seen, tmp_pa
     assert [ref() for ref in seen.classes] == [None] * 4 and not session.program.broker.entries
 
 
+def test_postponed_annotations_and_pickle_resolve_only_the_current_mount(mount, twin, seen):
+    main = sys.modules["__main__"]
+    first, ops = mount("""
+        from __future__ import annotations
+        from dataclasses import dataclass, InitVar, KW_ONLY, fields
+        from typing import ClassVar, get_type_hints
+        import pickle, _seen, palier as p
+
+        @dataclass
+        class Record:
+            limit: ClassVar[int] = 2
+            seed: InitVar[int]
+            _: KW_ONLY
+            parent: Record | None = None
+
+        if __name__ == "__main__":
+            assert [f.name for f in fields(Record)] == ["parent"]
+            assert get_type_hints(Record)["parent"] == Record | None
+            assert type(pickle.loads(pickle.dumps(Record(1)))) is Record
+            _seen.calls.append(Record.__module__)
+            p.text("ok")
+    """)
+    second, other = twin(first.program)
+    assert texts(ops) == texts(other) == ["ok"]
+    one, two = seen.calls
+    assert one != two and sys.modules["__main__"] is main
+    first.close()
+    assert one not in sys.modules and two in sys.modules
+    second.close()
+    assert two not in sys.modules
+
+
+def test_failed_mount_does_not_leave_an_app_module(mount, seen):
+    mount("import _seen\n_seen.calls.append(globals()['__name__'])\nraise ValueError('broken')")
+    assert seen.calls[0] not in sys.modules
+
+
 def test_input_key_tells_homonymous_declarations_apart_and_keeps_importable_inputs():
     def declare():
         cls = type("Period", (), {"__module__": "__main__", "__eq__": lambda self, other: True, "__hash__": None})

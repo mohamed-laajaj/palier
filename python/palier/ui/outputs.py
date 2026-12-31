@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from ..dataset import MeasureValue
 from ..reactive import State
+from ..validation import _numeric_scalar
 from .screen import Control, Props, current
 
 
@@ -17,7 +18,7 @@ def _body(fields: Props) -> Props:
 
 def title(body: Any, *, level: int = 1, span: int | None = None) -> None:
     """Heading with inline Markdown; level=1 is the largest. Pass a signal to keep it live."""
-    current().element("title", {"body": body, "level": level}, render=_body, span=span)
+    current().element("title", {"body": body, "level": _numeric_scalar(level)}, render=_body, span=span)
 
 
 def text(body: Any, *, span: int | None = None) -> None:
@@ -83,6 +84,7 @@ def metric(
         control = Control(bind, choose, lambda choice: choice == key, False, replayable=False)
 
     def render(fields: Props) -> Props:
+        fields["value"] = _numeric_scalar(fields["value"])
         if "chart_data" in fields:
             import math
 

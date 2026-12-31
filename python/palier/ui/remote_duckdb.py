@@ -15,6 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..dataset.decimals import portable, storage_schema
+from ..tables import is_duckdb_timestamp
 from ._filters import decimal_key, numeric_text, predicates
 from .jobs import Context
 from .results import (
@@ -32,7 +33,7 @@ from .screen import Props
 from .spool import Snapshot, Spool
 
 
-def _check_excel_temporal(column: Any) -> None:
+def _check_excel_temporal(column: Any, field: pa.Field) -> None:
     """Compare raw extrema: Python dates cannot even decode the infinite sentinels."""
     import pyarrow.compute as pc
 
@@ -41,6 +42,8 @@ def _check_excel_temporal(column: Any) -> None:
     if not bounds["min"].is_valid:
         return
     lo, hi = bounds["min"].value, bounds["max"].value
+    if is_duckdb_timestamp(field) and (lo == -(2**63 - 1) or hi == 2**63 - 1):
+        raise _ExcelLimit
     if not pa.types.is_date32(kind):
         unit = "ms" if pa.types.is_date64(kind) else kind.unit
         day = 86_400 * {"s": 1, "ms": 1000, "us": 10**6, "ns": 10**9}[unit]
@@ -112,11 +115,11 @@ class File:
             for batch in file.iter_batches(batch_size=TILE, columns=checked):
                 if stopped.is_set():
                     raise ValueError("Cancelled")
-                for column in batch.columns:
+                for name, column in zip(checked, batch.columns, strict=True):
                     if pa.types.is_dictionary(column.type):
                         column = column.dictionary_decode()
                     if pa.types.is_temporal(column.type):
-                        _check_excel_temporal(column)
+                        _check_excel_temporal(column, self.schema.field(name))
                     else:
                         check_excel_text(column)
 
@@ -165,7 +168,8 @@ class DuckDBResult(ResultHandle):
                 )
                 writer.write_table(portable(table, storage), row_group_size=TILE)
                 start = end
-        self.base = File(sink.snapshot, indexed if storage != indexed else None)
+        logical = indexed if storage != indexed or any(map(is_duckdb_timestamp, indexed)) else None
+        self.base = File(sink.snapshot, logical)
         if key:
             with import_module("duckdb").connect() as con:
                 checked = con.execute(

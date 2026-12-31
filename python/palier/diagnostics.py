@@ -179,9 +179,9 @@ def follow(error: BaseException, failure: Failure | None, cause: BaseException |
     return error
 
 
-def without_frames(error: BaseException) -> BaseException:
-    """Keep the cause, not the locals of a finished call or another session."""
-    trace(error)
+def freeze_failure(error: BaseException) -> Failure | None:
+    """Capture diagnostics first, then detach the frames of the entire chain."""
+    failure = trace(error)
     pending: list[BaseException | None] = [error]
     seen: set[int] = set()
     while pending:
@@ -189,10 +189,16 @@ def without_frames(error: BaseException) -> BaseException:
         if item is None or id(item) in seen:
             continue
         seen.add(id(item))
-        item.with_traceback(None)
+        BaseException.with_traceback(item, None)
         pending += [item.__cause__, item.__context__]
         if isinstance(item, BaseExceptionGroup):
             pending += item.exceptions
+    return failure
+
+
+def without_frames(error: BaseException) -> BaseException:
+    """Keep the cause, not the locals of a finished call or another session."""
+    freeze_failure(error)
     return error
 
 

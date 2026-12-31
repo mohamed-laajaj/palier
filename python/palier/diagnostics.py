@@ -203,7 +203,17 @@ def contain(error: BaseException) -> Exception:
         return error
     contained = ContainedError(_neutral())
     contained.__cause__ = error
+    # The same exception may be raised again before this result is read.
+    # Its cause remains available, but this delivery owns its occurrence.
+    _set(contained, "_palier_forwarded", trace(error))
     return contained
+
+
+def original(error: BaseException) -> BaseException:
+    """Unwrap for private inspection only, never for incident accounting."""
+    if isinstance(error, ContainedError) and error.__cause__ is not None:
+        return error.__cause__
+    return error
 
 
 # ---- What the operator reads -------------------------------------------------
@@ -236,7 +246,7 @@ def report(error: BaseException, element: str = "", *, shown: str = "") -> None:
     if failure is not None and not failure.located and not failure.shown:
         failure.shown = shown
     if observer := _observer.get():
-        observer((error.__cause__ or error) if isinstance(error, ContainedError) else error, element)
+        observer(error, element)
 
 
 def claim(error: BaseException) -> Failure | None:

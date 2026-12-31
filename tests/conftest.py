@@ -7,10 +7,10 @@ import pytest
 @pytest.fixture
 def causes():
     """(element id, exception) for each failure, as the operator's process sees them."""
-    from palier.diagnostics import observing
+    from palier.diagnostics import observing, original
 
     seen = []
-    with observing(lambda error, element: seen.append((element, error))):
+    with observing(lambda error, element: seen.append((element, original(error)))):
         yield seen
 
 

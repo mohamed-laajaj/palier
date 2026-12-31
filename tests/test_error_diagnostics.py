@@ -379,3 +379,61 @@ def test_an_exported_reference_leads_to_a_line(tmp_path, vault, journal):  # noq
                             path=str(tmp_path / "app.py"))
     [line] = journal()
     assert set(REFERENCE.findall(report)) == {line.split()[0]} and PRIVATE not in report
+
+
+def test_two_completed_jobs_keep_their_own_incidents_even_with_one_exception(journal):
+    issue = ValueError(PRIVATE)
+
+    def finish(where):
+        try:
+            if where == "first":
+                raise issue
+            raise issue
+        except ValueError as exc:
+            return diagnostics.contain(exc)
+
+    first, second = finish("first"), finish("second")
+    assert first.__cause__ is second.__cause__ is issue
+    with observing(lambda error, _: diagnostics.claim(error)):
+        diagnostics.report(first)
+        assert trace(first).claimed and not trace(second).claimed
+        diagnostics.report(second)
+    assert trace(second).claimed and trace(first).reference != trace(second).reference
+    assert not journal()
+
+
+def test_export_keeps_both_references_when_a_later_read_raises_the_same_object(tmp_path, journal):
+    report, _ = export_html("""
+import palier as p
+issue = ValueError("private")
+@p.query
+def first(): raise issue
+@p.query(inputs={"known": first.error})
+def second(known):
+    if known: raise issue
+    return 0
+p.text(p.derived(lambda: first.error() or "Waiting"))
+p.text(p.derived(lambda: second.error() or "Waiting"))
+""", path=str(tmp_path / "app.py"))
+    refs = set(REFERENCE.findall(report))
+    assert len(refs) == 2 and refs == {line.split()[0] for line in journal()}
+
+
+def test_exit_during_background_delivery_replaces_the_aborted_view(visit, journal, vault):  # noqa: F811
+    session, frames = visit("""
+@p.query
+async def rows():
+    await asyncio.to_thread(vault.release.wait, 5)
+    return 17
+@p.derived
+def total():
+    if rows() == 17: raise SystemExit("stop")
+    return 0
+p.text(total)
+p.text("Before")
+""", settle=False)
+    assert "Before" in texts(frames)
+    vault.release.set()
+    session.settle()
+    [line], [incident] = journal(), incidents(frames)
+    assert "SystemExit" in line and told(frames) == {incident["reference"]}

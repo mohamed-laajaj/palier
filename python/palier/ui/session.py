@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, get_ident
@@ -18,6 +19,25 @@ from .jobs import Broker, WorkerLoop
 from .screen import Props, Screen
 
 Changes = dict[State[Any], Any] | Callable[[], None]
+
+
+@contextmanager
+def _view_commit(screen: Screen, *, delivering: bool = False) -> Iterator[None]:
+    """Any entry point can wake an application formula, not just an input."""
+    try:
+        yield
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException as exc:
+        if not screen.runtime.failure:
+            if isinstance(exc, Exception):
+                if delivering and screen.chat:
+                    screen.chat.journal.settle(aborted_batch=True)
+                raise
+            # An application abort (e.g. sys.exit) cannot leave an interactive
+            # but unresponsive screen behind. _flush retires it and reports why.
+            screen.runtime.failure = "A view could not be committed. Open a new session."
+        screen.fatal = exc
 
 
 @dataclass(frozen=True)
@@ -140,7 +160,8 @@ class ReactiveSession:
 
     def mount_blocks(self) -> None:
         if self.screen and self.screen.chat:
-            self.screen.chat.commit()
+            with _view_commit(self.screen):
+                self.screen.chat.commit()
             self._flush()
 
     @property
@@ -168,23 +189,15 @@ class ReactiveSession:
 
     @staticmethod
     def _drain_jobs(screen: Screen) -> None:
-        try:
+        with _view_commit(screen, delivering=True):
             screen.jobs.drain()
-        except Exception as exc:
-            if not screen.runtime.failure:
-                if screen.chat:
-                    screen.chat.journal.settle(aborted_batch=True)
-                raise
-            # A fatal failure is handled by _flush, including pending cards
-            # and other commands that were not in this particular batch.
-            screen.fatal = exc
 
     def resume(self, query: Props | None) -> None:
         screen = self.screen
         if screen is None or query is None:
             self.run()
             return
-        with screen.runtime.batch():
+        with _view_commit(screen), screen.runtime.batch():
             # A matching URL must not recreate selections and rerun a
             # chargeable SQL query solely because the tab reconnected.
             if any(query.get(k, []) != self._sent_query.get(k, []) for k in screen.urls.fields):
@@ -312,7 +325,7 @@ class ReactiveSession:
         if self.screen is None:
             raise RuntimeError("The session is not mounted.")
         screen = self.screen
-        try:
+        with _view_commit(screen):
             if callable(changes):
                 changes()
             else:
@@ -321,16 +334,6 @@ class ReactiveSession:
                         screen.jobs.resume()
                     for state, value in {**screen.changed_files(), **changes}.items():
                         state.set(value)
-        except (KeyboardInterrupt, GeneratorExit):
-            raise
-        except BaseException as exc:
-            if not screen.runtime.failure:
-                if isinstance(exc, Exception):
-                    raise
-                # sys.exit() or an application abort escaped a calculation.
-                # Do not keep a partially published view or lose the cause.
-                screen.runtime.failure = "A view could not be committed. Open a new session."
-            screen.fatal = exc  # A disposed branch cannot display its own command error.
         self._flush()
 
     def _flush(self, *, sync_url: bool = False) -> None:

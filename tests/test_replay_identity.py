@@ -731,6 +731,17 @@ if (scenario === "back_and_forward_restores_field") {
   assert.deepEqual(ws.sent.map(m => [m["k:region"], m.__palier_popstate__]), [[undefined, {region:["Nord"]}]]);
   // The server already holds Nord: it commits without sending the field again.
   assert.equal(region.value, "Nord");
+  // This history entry predates City. Echoing the now mounted default would
+  // insert a new entry and discard Forward, even though no choice was made.
+  ws.recv({op:"run", run:{busy:true, native:stamp("g1", 2)}});
+  ws.recv({op:"query", params:{region:["Nord"], city:["A"]}});
+  ws.recv({op:"run", run:{busy:false, native:{...stamp("g1", 3), base:2, event:ws.sent[0].__palier_event__.id}}});
+  assert.equal(location.search, "?region=Nord");
+  region.value = "Sud"; region.dispatch("change");
+  ws.recv({op:"run", run:{busy:true, native:stamp("g1", 3)}});
+  ws.recv({op:"query", params:{region:["Sud"], city:["A"]}});
+  ws.recv({op:"run", run:{busy:false, native:{...stamp("g1", 4), base:3, event:ws.sent[1].__palier_event__.id}}});
+  assert.equal(location.search, "?region=Sud&city=A");
 }
 
 if (scenario === "back_and_forward_restores_controls") {

@@ -68,14 +68,13 @@ jobs:
             --out "${meta_dir}/precheck-${RUNNER_OS}.json"
           python -m pip install twine "websockets>=14"
           python -m twine check --strict dist/*.whl dist/*.tar.gz
-          options=()
+          options=(--report "${meta_dir}/wheel-check-${RUNNER_OS}.json")
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             python -m pip install playwright
             python -m playwright install --with-deps chromium
             options+=(--browser)
           fi
-          python tools/native/check_wheel.py dist/*.whl \
-            --report "${meta_dir}/wheel-check-${RUNNER_OS}.json" "${options[@]}"
+          python tools/native/check_wheel.py dist/*.whl "${options[@]}"
           python tools/native/release_gate.py record \
             --dist dist \
             --runner-os "$RUNNER_OS" \

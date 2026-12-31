@@ -120,13 +120,13 @@ jobs:
         run: |
           uv run --no-project tools/native/build_wheel.py
           python -m pip install "websockets>=14"
-          options=()
+          options=(--report dist/wheel.json)
           if [[ "$RUNNER_OS" == "Linux" ]]; then
             python -m pip install playwright
             python -m playwright install --with-deps chromium
             options+=(--browser)
           fi
-          python tools/native/check_wheel.py dist/*.whl --report dist/wheel.json "${options[@]}"
+          python tools/native/check_wheel.py dist/*.whl "${options[@]}"
       - uses: actions/upload-artifact@v6
         with:
           name: wheel-${{ matrix.os }}

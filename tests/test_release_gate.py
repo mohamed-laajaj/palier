@@ -693,6 +693,32 @@ def _extract_step_run(job_block: str, step_name: str) -> str:
     return "\n".join(body).strip() + "\n"
 
 
+@pytest.mark.skipif(not shutil.which("bash") or sys.platform == "win32", reason="requires POSIX bash")
+@pytest.mark.parametrize(("workflow", "job", "step"), [
+    ("ci", "wheels", "Build and verify an isolated installation"),
+    ("release", "build", "Check final distributions and record same-SHA manifest"),
+])
+def test_wheel_check_arguments_under_nounset(tmp_path, workflow, job, step):
+    source = (ROOT / f".github/workflows/{workflow}.yml").read_text(encoding="utf-8")
+    script = _extract_step_run(_extract_job_block(source, job), step)
+    # A non-Linux runner must also work in Bash 3.2, where an empty array
+    # trips nounset. Stub all external work, including installs and uploads.
+    stubs = """
+        set -eu
+        uv() { :; }
+        python() {
+          if [[ "$1" == tools/native/check_wheel.py ]]; then printf '%s\n' "$@"; fi
+        }
+    """
+    for runner in ("macOS", "Windows", "Linux"):
+        env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=str(tmp_path), RUNNER_OS=runner,
+                   GITHUB_SHA=COMMIT_SHA, GITHUB_REF_NAME="v1.0.1")
+        args = subprocess.check_output(["bash", "-c", stubs + script], cwd=tmp_path, env=env, text=True).splitlines()
+        assert args[:3] == ["tools/native/check_wheel.py", "dist/*.whl", "--report"]
+        assert args[3].endswith(f"wheel-check-{runner}.json" if workflow == "release" else "dist/wheel.json")
+        assert args[4:] == (["--browser"] if runner == "Linux" else [])
+
+
 def test_workflow_shell_seal_checks_reject_mutations_after_promote_and_before_publish(tmp_path):
     """Interval 2 & publish: replay exact bash verification steps from release.yml on real 1-byte mutations."""
     if sys.platform == "win32" or not shutil.which("bash") or not shutil.which("sha256sum"):

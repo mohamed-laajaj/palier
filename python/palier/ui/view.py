@@ -93,6 +93,7 @@ class _RetainedPanel:
         self.key = next(self.parent.runtime._ids)
         self.position = self.screen.reserve()
         self.path = self.screen.recovery.identity("view", getattr(render, "__qualname__", "view"))
+        self.screen.recovery.unvisited.add(self.path + "/")
         self.parents = self.screen.parents.copy()
         self.parent._bindings.callback(self.discard)
 
@@ -110,6 +111,7 @@ class _RetainedPanel:
             self.child = None
 
     def discard(self) -> None:
+        self.screen.recovery.unvisited.discard(self.path + "/")
         self.active._structures.pop(self.key, None)
         self.parent._deferred_structures.pop(self.key, None)
         self._dispose_child()
@@ -143,6 +145,7 @@ class _RetainedPanel:
         if self.active.peek() != self.index:
             return
         screen = self.screen
+        screen.recovery.unvisited.discard(self.path + "/")
         old_prefix, old_parents = screen.prefix, screen.parents
         screen.prefix, screen.parents = self.position, self.parents.copy()
         self.failed = False

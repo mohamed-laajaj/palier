@@ -623,3 +623,45 @@ def test_stream_completion_is_not_an_extra_data_frame(mount, monkeypatch):
     app.settle()
     assert latest(frames, "loading")["value"] == "False"
     assert spy.seen == [{"value": 7}]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_unvisited_retained_field_survives_reload_without_overwriting_newer_edit(mount, shared):
+    app, frames = mount(f"""
+        import palier as p
+        draft = p.state("original", key="draft")
+        def first():
+            p.input("A", key="a"{", bind=draft" if shared else ""})
+        def second():
+            p.input("B", key="b", bind=draft)
+        p.navigation({{"A": first, "B": second}}, keep_alive=True)
+    """)
+    update(app, a="old draft")
+    update(app, page=1)
+    app.reload(app.program)
+    app.settle()
+    assert ["text_input", "old draft"] in app.checkpoint().values()
+    update(app, b="new draft")
+    update(app, page=0)
+    assert latest(frames, "a")["value"] == ("new draft" if shared else "old draft")
+
+
+def test_unmatched_retained_field_warns_on_first_visit_not_before(mount):
+    app, frames = mount("""
+        import palier as p
+        def first():
+            p.input("A", key="a")
+        def second():
+            p.text("Other")
+        p.navigation({"A": first, "B": second}, keep_alive=True)
+    """)
+    update(app, a="old draft")
+    update(app, page=1)
+    path = app.program.path
+    path.write_text(path.read_text().replace('key="a"', 'key="new"'))
+    frames.clear()
+    app.reload(type(app.program).load(path))
+    assert not any(op["op"] == "toast" for op in frames)
+    update(app, page=0)
+    assert latest(frames, "new")["value"] != "old draft"
+    assert sum(op["op"] == "toast" for op in frames) == 1

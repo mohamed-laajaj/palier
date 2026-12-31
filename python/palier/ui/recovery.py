@@ -102,12 +102,27 @@ def _unpack(raw: Any, depth: int = 0) -> Any:
 class Recovery:
     def __init__(self) -> None:
         self.pending: dict[str, Any] = {}
+        self.unvisited: set[str] = set()
+        self._deferred: set[str] = set()
         self.fields: dict[str, tuple[Owner, str, Control]] = {}
         self.states: dict[State[Any], tuple[str, type]] = {}
         self.unnamed: set[State[Any]] = set()
         self.paths: dict[Owner, str] = {}
         self.ordinals: dict[Owner, Counter[str]] = {}
         self.warning = False
+
+    def discard_unmatched(self) -> None:
+        """At idle, keep only fields of a declared, not-yet-mounted retained panel."""
+        if not self.pending:
+            return
+        prefixes = tuple(self.unvisited)
+        for key in list(self.pending):
+            if key.startswith(prefixes):
+                self._deferred.add(key)
+            else:
+                self.pending.pop(key)
+                self._deferred.discard(key)
+                self.warning = True
 
     def begin(self, owner: Owner, path: str) -> None:
         self.paths[owner] = path
@@ -220,6 +235,12 @@ class Recovery:
                 continue
             try:
                 old_kind, raw = self.pending.pop(name)
+                if name in self._deferred:
+                    self._deferred.discard(name)
+                    # A hidden field may share a parent state that has since
+                    # been restored or edited from another page.
+                    if ctrl.state.owner is not owner and ctrl.state.version:
+                        continue
                 if old_kind != kind:
                     raise ValueError
                 value = ctrl.decode(raw)

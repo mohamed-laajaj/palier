@@ -480,10 +480,10 @@ class ReactiveSession:
             self._emit({"op": "query", "params": {**{k: [] for k in self._sent_query}, **query}})
             self._sent_query = query
             self._query = query
-        if not self._restore and (screen.recovery.warning or (screen.recovery.pending and not self.pending)):
+        if not self._restore and not self.pending:
+            screen.recovery.discard_unmatched()
+        if not self._restore and screen.recovery.warning:
             screen.recovery.warning = False
-            if not self.pending:
-                screen.recovery.pending.clear()
             message = ("Certains champs n’ont pas pu être restaurés. Vérifiez leurs valeurs."
                        if screen.french else "Some fields could not be restored. Check their values.")
             self._emit({"op": "toast", "body": message, "icon": "⚠"})

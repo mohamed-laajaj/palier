@@ -1,0 +1,611 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+WEB_DIR = ROOT / "server" / "web"
+
+HARNESS = r"""
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+import { pathToFileURL } from "node:url";
+
+const [appUrl, scenario] = process.argv.slice(2);
+globalThis.crypto ??= webcrypto;
+
+const listeners = new Map();
+const addEventListener = (type, fn) => {
+  if (!listeners.has(type)) listeners.set(type, []);
+  listeners.get(type).push(fn);
+};
+globalThis.addEventListener = addEventListener;
+globalThis.removeEventListener = () => {};
+
+function createStorage(failing = false) {
+  const map = new Map();
+  const guard = () => { if (failing) throw new Error("storage disabled"); };
+  return {
+    getItem(k) { guard(); return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) { guard(); map.set(k, String(v)); },
+    removeItem(k) { guard(); map.delete(k); },
+    get length() { guard(); return map.size; },
+    key(i) { guard(); return [...map.keys()][i] ?? null; },
+    _dump() { return Object.fromEntries(map.entries()); },
+    _raw: map,
+  };
+}
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...names) { names.forEach(n => n && this.set.add(n)); }
+  remove(...names) { names.forEach(n => this.set.delete(n)); }
+  contains(n) { return this.set.has(n); }
+  toggle(n, force) {
+    if (force === undefined) {
+      if (this.set.has(n)) { this.set.delete(n); return false; }
+      this.set.add(n); return true;
+    }
+    if (force) this.set.add(n); else this.set.delete(n);
+    return Boolean(force);
+  }
+}
+
+class FakeElement {
+  constructor(tag, id = "") {
+    this.tagName = String(tag).toUpperCase();
+    this.localName = String(tag).toLowerCase();
+    this.id = id;
+    this.attrs = new Map();
+    this.dataset = {};
+    this.children = [];
+    this.parentNode = null;
+    this.classList = new FakeClassList();
+    this.style = {
+      props: new Map(),
+      setProperty(k, v) { this.props.set(k, String(v)); },
+      removeProperty(k) { this.props.delete(k); },
+    };
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = "";
+    this.title = "";
+    this.textContent = "";
+    this.eventListeners = new Map();
+    this.blurred = 0;
+  }
+  get childElementCount() { return this.children.length; }
+  get childNodes() { return this.children; }
+  get isConnected() {
+    if (this === doc.body || this === doc.head || this === doc.documentElement) return true;
+    return this.parentNode ? this.parentNode.isConnected : false;
+  }
+  get nextElementSibling() {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.children.indexOf(this);
+    return idx >= 0 ? (this.parentNode.children[idx + 1] ?? null) : null;
+  }
+  get firstChild() { return this.children[0] ?? null; }
+  get firstElementChild() { return this.children[0] ?? null; }
+  get lastElementChild() { return this.children.at(-1) ?? null; }
+  get attributes() {
+    const items = [];
+    for (const [name, value] of this.attrs.entries()) items.push({ name, value });
+    return items;
+  }
+  get className() { return [...this.classList.set].join(" "); }
+  set className(v) {
+    this.classList.set.clear();
+    String(v || "").split(/\s+/).filter(Boolean).forEach(n => this.classList.set.add(n));
+  }
+  setAttribute(name, value) {
+    const s = String(value);
+    this.attrs.set(name, s);
+    if (name === "id") this.id = s;
+    if (name === "class") this.className = s;
+    if (name.startsWith("data-")) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[key] = s;
+    }
+  }
+  getAttribute(name) { return this.attrs.get(name) ?? null; }
+  hasAttribute(name) { return this.attrs.has(name); }
+  removeAttribute(name) { this.attrs.delete(name); }
+  addEventListener(type, fn) {
+    if (!this.eventListeners.has(type)) this.eventListeners.set(type, []);
+    this.eventListeners.get(type).push(fn);
+  }
+  removeEventListener(type, fn) {
+    const list = this.eventListeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  dispatch(type, event = {}) {
+    const evt = { target: this, preventDefault() {}, stopPropagation() {}, ...event };
+    const handler = this["on" + type];
+    if (typeof handler === "function") handler.call(this, evt);
+    for (const fn of this.eventListeners.get(type) ?? []) fn.call(this, evt);
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n == null) continue;
+      if (typeof n === "string") {
+        this.children.push({ nodeType: 3, textContent: n, parentNode: this, remove() {
+          const i = this.parentNode?.children.indexOf(this) ?? -1;
+          if (i >= 0) this.parentNode.children.splice(i, 1);
+        }});
+        continue;
+      }
+      if (n.parentNode) n.remove();
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  prepend(...nodes) {
+    for (const n of nodes.reverse()) {
+      if (n == null) continue;
+      if (n.parentNode) n.remove();
+      n.parentNode = this;
+      this.children.unshift(n);
+    }
+  }
+  insertBefore(node, ref) {
+    if (node.parentNode) node.remove();
+    node.parentNode = this;
+    const idx = ref ? this.children.indexOf(ref) : -1;
+    if (idx < 0) this.children.push(node);
+    else this.children.splice(idx, 0, node);
+  }
+  before(node) {
+    if (!this.parentNode) return;
+    this.parentNode.insertBefore(node, this);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  replaceWith(next) {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) {
+      next.parentNode = this.parentNode;
+      this.parentNode.children[idx] = next;
+      this.parentNode = null;
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const old of this.children) if (old && typeof old === "object") old.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  contains(target) {
+    if (target === this) return true;
+    for (const child of this.children) {
+      if (child instanceof FakeElement && child.contains(target)) return true;
+    }
+    return false;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = el => {
+      if (sel.startsWith("#")) return el.id === sel.slice(1);
+      if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+      return el.localName === sel.toLowerCase();
+    };
+    const walk = node => {
+      for (const child of node.children) {
+        if (child instanceof FakeElement) {
+          if (match(child)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+  focus() { doc.activeElement = this; }
+  blur() {
+    this.blurred++;
+    if (doc.activeElement === this) doc.activeElement = doc.body;
+    // Simulate a browser firing change synchronously during blur when typing.
+    if (this._blurChange) {
+      this._blurChange = false;
+      this.dispatch("change");
+    }
+  }
+  matches() { return false; }
+  closest() { return null; }
+  checkValidity() { return true; }
+  reportValidity() { return true; }
+  getBoundingClientRect() { return { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  animate() { return { cancel() {} }; }
+}
+
+const byId = new Map();
+const makeShell = (tag, id) => {
+  const el = new FakeElement(tag, id);
+  byId.set(id, el);
+  return el;
+};
+
+const html = makeShell("html", "html");
+const head = makeShell("head", "head");
+const body = makeShell("body", "body");
+const offline = makeShell("div", "offline");
+offline.hidden = true;
+const shell = makeShell("div", "shell");
+const sidebar = makeShell("aside", "sidebar");
+const main = makeShell("main", "main");
+const runEl = makeShell("output", "run");
+const fold = makeShell("button", "fold");
+const theme = makeShell("button", "theme");
+const toasts = makeShell("div", "toasts");
+const brand = makeShell("div", "brand");
+const brandCustom = makeShell("div", "brand-custom");
+shell.append(sidebar, main);
+body.append(offline, runEl, fold, theme, shell, toasts, brand, brandCustom);
+html.append(head, body);
+
+const doc = {
+  documentElement: html,
+  head,
+  body,
+  title: "Palier",
+  activeElement: body,
+  createElement: tag => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  createTextNode: data => ({ nodeType: 3, textContent: String(data), appendData(t) { this.textContent += t; }, remove() {} }),
+  getElementById: id => {
+    const el = byId.get(id);
+    if (el) return el.isConnected ? el : null;
+    return body.querySelector("#" + id);
+  },
+  addEventListener,
+  removeEventListener: () => {},
+  dispatchEvent: () => {},
+};
+globalThis.document = doc;
+globalThis.HTMLElement = FakeElement;
+globalThis.Element = FakeElement;
+globalThis.Event = class Event { constructor(type) { this.type = type; } };
+globalThis.location = {
+  protocol: "http:",
+  host: "127.0.0.1:8600",
+  pathname: "/",
+  search: "",
+  hash: "",
+  href: "http://127.0.0.1:8600/",
+};
+globalThis.history = {
+  state: null,
+  replaceState(_s, _t, url) {
+    const parsed = new URL(String(url), "http://127.0.0.1:8600/");
+    globalThis.location.href = parsed.href;
+    globalThis.location.search = parsed.search;
+    globalThis.location.pathname = parsed.pathname;
+  },
+  pushState(s, t, url) { this.replaceState(s, t, url); },
+};
+globalThis.window = globalThis;
+globalThis.parent = globalThis;
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+globalThis.requestAnimationFrame = cb => { cb(); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+
+const timers = [];
+globalThis.setTimeout = (fn, ms = 0) => {
+  const entry = { fn, ms, cleared: false };
+  timers.push(entry);
+  return entry;
+};
+globalThis.clearTimeout = entry => { if (entry) entry.cleared = true; };
+function flushTimers(maxMs = 100) {
+  for (const entry of timers.splice(0)) {
+    if (!entry.cleared && entry.ms <= maxMs) entry.fn();
+  }
+}
+
+const storageDisabled = scenario === "storage_disabled";
+const sessionStore = createStorage(storageDisabled);
+const localStore = createStorage(false);
+globalThis.sessionStorage = sessionStore;
+globalThis.localStorage = localStore;
+
+const sockets = [];
+class FakeWebSocket {
+  static OPEN = 1;
+  static CLOSED = 3;
+  constructor(url) {
+    this.url = url;
+    this.readyState = FakeWebSocket.OPEN;
+    this.sent = [];
+    sockets.push(this);
+  }
+  send(data) { this.sent.push(JSON.parse(data)); }
+  close() {
+    this.readyState = FakeWebSocket.CLOSED;
+    this.onclose?.();
+  }
+  recv(obj) { this.onmessage?.({ data: JSON.stringify(obj) }); }
+}
+globalThis.WebSocket = FakeWebSocket;
+
+const CTX_A = "a".repeat(64);
+const CTX_B = "b".repeat(64);
+const SESSION_KEY = "palier-session:/";
+const CACHE_KEY = "palier-widget-state:/";
+const CTX_KEY = "palier-replay-context:/";
+
+const stamp = (generation, revision, extra = {}) => ({ v: 1, generation, revision, ...extra });
+const hello = (ws, sid, resumed, replay_context) => {
+  const msg = { op: "hello", sid, resumed };
+  if (replay_context !== undefined) msg.replay_context = replay_context;
+  ws.recv(msg);
+};
+const snap = (ws, gen, rev, elements) => ws.recv({
+  op: "snapshot",
+  elements,
+  page: { title: "Test", locale: "en" },
+  query: null,
+  run: { busy: false, native: stamp(gen, rev) },
+});
+const runDone = (ws, gen, rev, base, event) => {
+  ws.recv({ op: "run", run: { busy: true, native: stamp(gen, base) } });
+  const nat = { ...stamp(gen, rev), base };
+  if (event) nat.event = event;
+  ws.recv({ op: "run", run: { busy: false, native: nat } });
+};
+
+const noteEl = (val = "", extra = {}) => ({
+  id: "k:note",
+  parent: "main",
+  order: [0],
+  kind: "text_input",
+  widget: true,
+  props: { label: "Note", value: val, disabled: false, ...extra },
+});
+const regionEl = (val = "Nord") => ({
+  id: "k:region",
+  parent: "main",
+  order: [1],
+  kind: "selectbox",
+  widget: true,
+  props: { label: "Region", options: ["Nord", "Sud", "Est"], value: val, url_bound: true, disabled: false },
+});
+const sliderEl = (val = 10) => ({
+  id: "k:level",
+  parent: "main",
+  order: [2],
+  kind: "slider",
+  widget: true,
+  props: { label: "Level", min: 0, max: 100, step: 1, value: val, disabled: false },
+});
+const formEl = () => ({ id: "f:draft", parent: "main", order: [3], kind: "form", widget: false, props: {} });
+const draftInputEl = () => ({
+  id: "k:draft_note",
+  parent: "f:draft",
+  order: [0],
+  kind: "text_input",
+  widget: true,
+  props: { label: "Draft", value: "", form: "submit_draft", disabled: false },
+});
+const draftSubmitEl = () => ({
+  id: "submit_draft",
+  parent: "f:draft",
+  order: [1],
+  kind: "button",
+  widget: true,
+  props: { label: "Submit", submit: "submit_draft", command: true, disabled: false, pending: false },
+});
+
+const findInput = id => main.children.find(n => n.dataset.id === id)?.querySelector("input")
+  ?? main.querySelector("form")?.children.find(n => n.dataset.id === id)?.querySelector("input");
+const findSubmit = id => main.querySelector("form")?.children.find(n => n.dataset.id === id)?.querySelector("button");
+
+if (scenario === "legacy_cache_purged") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CACHE_KEY, JSON.stringify({ "k:note": "LEGACY_SECRET" }));
+  // Intentionally no CTX_KEY present (upgrade from 1.0.1 or deleted context key).
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "2".repeat(32), false, CTX_A);
+  snap(ws, "g1", 1, [noteEl("")]);
+  runDone(ws, "g1", 2, 1);
+  assert.deepEqual(ws.sent, [], "legacy cache without context must never be replayed");
+  assert.equal(sessionStore.getItem(CACHE_KEY), null);
+  assert.equal(sessionStore.getItem(CTX_KEY), CTX_A);
+}
+
+if (scenario === "same_context_expiry_replays") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  sessionStore.setItem(CACHE_KEY, JSON.stringify({ "k:note": "ALICE_SAVED" }));
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "2".repeat(32), false, CTX_A);
+  snap(ws, "g1", 1, [noteEl("")]);
+  assert.equal(ws.sent.length, 1);
+  assert.equal(ws.sent[0]["k:note"], "ALICE_SAVED");
+  assert.equal(sessionStore.getItem(CTX_KEY), CTX_A);
+  assert.equal(JSON.parse(sessionStore.getItem(CACHE_KEY))["k:note"], "ALICE_SAVED");
+}
+
+if (scenario === "diff_context_purges_all_vectors") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  sessionStore.setItem(CACHE_KEY, JSON.stringify({ "k:note": "ALICE_SAVED" }));
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), true, CTX_A);
+  snap(ws1, "g1", 1, [noteEl(""), regionEl("Nord"), sliderEl(10), formEl(), draftInputEl(), draftSubmitEl()]);
+
+  // Populate toast + inspector + form draft + focused typing + slider throttle + offline unsent.
+  ws1.recv({ op: "toast", body: "Alice private toast" });
+  const insp = doc.createElement("details");
+  insp.id = "execution-inspector";
+  byId.set("execution-inspector", insp);
+  body.append(insp);
+  assert.equal(toasts.children.length, 1);
+
+  const draftIn = findInput("k:draft_note");
+  draftIn.value = "ALICE_DRAFT";
+  draftIn.dispatch("input");
+
+  const levelIn = findInput("k:level");
+  levelIn.value = "20";
+  levelIn.dispatch("input");
+  levelIn.value = "88";
+  levelIn.dispatch("input"); // armed in 50ms throttle timer!
+
+  const noteIn = findInput("k:note");
+  noteIn.focus();
+  noteIn.value = "ALICE_TYPING_UNBLURRED";
+  noteIn._blurChange = true; // simulate synchronous change event on blur()
+
+  // Disconnect and queue an offline edit into unsent + sessionStorage under Alice.
+  ws1.close();
+  const offlineEdit = findInput("k:note");
+  offlineEdit.value = "ALICE_OFFLINE";
+  offlineEdit.dispatch("change");
+  // Re-arm focused typing text right before Bob connects.
+  offlineEdit.focus();
+  offlineEdit.value = "ALICE_TYPING_UNBLURRED";
+  offlineEdit._blurChange = true;
+
+  // Flush reconnect timer -> opens ws2 for Bob.
+  flushTimers(6000);
+  const ws2 = sockets.at(-1);
+  assert.notEqual(ws2, ws1);
+  hello(ws2, "2".repeat(32), false, CTX_B);
+
+  // Immediately after hello: DOM, toasts, inspector, cache, unsent, drafts must be purged.
+  assert.equal(main.children.length, 0);
+  assert.equal(toasts.children.length, 0);
+  assert.equal(doc.getElementById("execution-inspector"), null);
+  assert.equal(sessionStore.getItem(CACHE_KEY), null);
+  assert.equal(sessionStore.getItem(CTX_KEY), CTX_B);
+
+  // Bob mounts identical element IDs inside the 50ms slider window.
+  snap(ws2, "g2", 1, [noteEl(""), regionEl("Nord"), sliderEl(10), formEl(), draftInputEl(), draftSubmitEl()]);
+  runDone(ws2, "g2", 2, 1);
+  flushTimers(100); // delayed Alice slider tick must not fire into Bob's session!
+
+  assert.deepEqual(ws2.sent, [], "no Alice value, offline edit, blur edit, or slider tick may reach Bob");
+  assert.equal(findInput("k:note").value, "");
+  assert.equal(findInput("k:draft_note").value, "");
+
+  // Submitting Bob's form must send an empty draft (no Alice draft leak).
+  findSubmit("submit_draft").dispatch("click");
+  assert.equal(ws2.sent.length, 1);
+  assert.deepEqual(ws2.sent[0]["submit_draft"], {});
+
+  // Subsequent Bob edit is remembered under Bob's verified context (and URL field is excluded).
+  runDone(ws2, "g2", 3, 2, ws2.sent[0].__palier_event__.id);
+  const bobNote = findInput("k:note");
+  bobNote.value = "BOB_VALUE";
+  bobNote.dispatch("change");
+  const bobRegion = main.children.find(n => n.dataset.id === "k:region")?.querySelector("select");
+  bobRegion.value = "Est";
+  bobRegion.dispatch("change");
+  assert.deepEqual(JSON.parse(sessionStore.getItem(CACHE_KEY)), { "k:note": "BOB_VALUE" });
+  assert.equal(sessionStore.getItem(CTX_KEY), CTX_B);
+}
+
+if (scenario === "missing_context_fails_closed") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  sessionStore.setItem(CACHE_KEY, JSON.stringify({ "k:note": "ALICE_SAVED" }));
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "2".repeat(32), false, null);
+  snap(ws, "g1", 1, [noteEl("")]);
+  runDone(ws, "g1", 2, 1);
+  assert.deepEqual(ws.sent, [], "missing/null replay_context must disable replay");
+  assert.equal(sessionStore.getItem(CACHE_KEY), null);
+  assert.equal(sessionStore.getItem(CTX_KEY), null);
+  const bobNote = findInput("k:note");
+  bobNote.value = "NO_CACHE";
+  bobNote.dispatch("change");
+  assert.equal(sessionStore.getItem(CACHE_KEY), null, "edits must not be cached when context is unverified");
+}
+
+if (scenario === "tampered_context_key_purges") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  sessionStore.setItem(CACHE_KEY, JSON.stringify({ "k:note": "ALICE_SAVED" }));
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), true, CTX_A);
+  snap(ws1, "g1", 1, [noteEl("ALICE_SAVED")]);
+  // Simulate external tampering with REPLAY_CONTEXT_KEY before reconnect.
+  sessionStore.setItem(CTX_KEY, CTX_B);
+  ws1.close();
+  flushTimers(6000);
+  const ws2 = sockets.at(-1);
+  hello(ws2, "2".repeat(32), false, CTX_A);
+  snap(ws2, "g2", 1, [noteEl("")]);
+  assert.deepEqual(ws2.sent, [], "mismatched stored replay context must purge instead of replaying");
+  assert.equal(sessionStore.getItem(CACHE_KEY), null);
+}
+
+if (scenario === "storage_disabled") {
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), true, CTX_A);
+  snap(ws1, "g1", 1, [noteEl("")]);
+  ws1.close();
+  const noteIn = findInput("k:note");
+  noteIn.value = "ALICE_IN_MEM";
+  noteIn.dispatch("change");
+  flushTimers(6000);
+  const ws2 = sockets.at(-1);
+  hello(ws2, "2".repeat(32), false, CTX_B);
+  snap(ws2, "g2", 1, [noteEl("")]);
+  assert.deepEqual(ws2.sent, [], "in-memory context change must purge unsent even with storage disabled");
+}
+
+console.log(JSON.stringify({ ok: true, scenario }));
+"""
+
+
+def _run_node(scenario: str) -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    app_url = (WEB_DIR / "app.js").as_uri()
+    proc = subprocess.run(
+        [node, "--input-type=module", "-", app_url, scenario],
+        input=HARNESS,
+        encoding="utf-8",
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"{scenario} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload == {"ok": True, "scenario": scenario}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "legacy_cache_purged",
+        "same_context_expiry_replays",
+        "diff_context_purges_all_vectors",
+        "missing_context_fails_closed",
+        "tampered_context_key_purges",
+        "storage_disabled",
+    ],
+)
+def test_client_replay_context_guards(scenario: str) -> None:
+    _run_node(scenario)

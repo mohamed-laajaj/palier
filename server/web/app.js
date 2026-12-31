@@ -13,12 +13,31 @@ const roots = { main: document.getElementById("main"), sidebar: document.getElem
 const elements = new Map(); // id -> { data, view: { node, body?, update?, arrange? } }
 let socket = null;
 let sid = null;
-try { sid = sessionStorage.getItem("palier-session:" + location.pathname); } catch { /* storage disabled */ }
+let replayContext = null;
+let contextVerified = false;
+let contextEpoch = 0;
+const SESSION_KEY = "palier-session:" + location.pathname;
+const WIDGET_CACHE_KEY = `palier-widget-state:${location.pathname}`;
+const REPLAY_CONTEXT_KEY = `palier-replay-context:${location.pathname}`;
+const REPLAY_CONTEXT_RE = /^[0-9a-f]{64}$/;
+try { sid = sessionStorage.getItem(SESSION_KEY); } catch { /* storage disabled */ }
+try { replayContext = sessionStorage.getItem(REPLAY_CONTEXT_KEY); } catch { /* storage disabled */ }
 let retry = 0;
 let needsStateReplay = false;
 const unsent = {};
-const WIDGET_CACHE_KEY = `palier-widget-state:${location.pathname}`;
 const REPLAYABLE = new Set(["selectbox", "multiselect", "slider", "number_input", "toggle", "text_input", "date_input", "text_area", "date_range"]);
+
+function validReplayContext(value) {
+  return typeof value === "string" && REPLAY_CONTEXT_RE.test(value);
+}
+
+function readStoredReplayContext() {
+  try {
+    return { ok: true, value: sessionStorage.getItem(REPLAY_CONTEXT_KEY) };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
 
 function canReplay(entry) {
   const data = entry?.data;
@@ -26,7 +45,11 @@ function canReplay(entry) {
 }
 
 function savedWidgetState() {
-  try { return JSON.parse(sessionStorage.getItem(WIDGET_CACHE_KEY) || "{}"); } catch { return {}; }
+  try {
+    if (!contextVerified || sessionStorage.getItem(REPLAY_CONTEXT_KEY) !== replayContext) return {};
+    const saved = JSON.parse(sessionStorage.getItem(WIDGET_CACHE_KEY) || "{}");
+    return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+  } catch { return {}; }
 }
 
 function canRestore(entry) {
@@ -35,12 +58,57 @@ function canRestore(entry) {
 }
 
 function rememberWidgetValue(id, value) {
-  if (!canRestore(elements.get(id))) return;
+  if (!contextVerified || !canRestore(elements.get(id))) return;
   try {
+    if (sessionStorage.getItem(REPLAY_CONTEXT_KEY) !== replayContext) return;
     const cur = savedWidgetState();
     cur[id] = value;
     sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(cur));
   } catch { /* ignore storage quota */ }
+}
+
+function purgeIdentityState(nextContext = null) {
+  // Advance the epoch and detach/destroy views before blurring so any
+  // synchronous change event from a focused input cannot emit into the next context.
+  contextEpoch++;
+  contextVerified = false;
+  needsStateReplay = false;
+  for (const id of Object.keys(unsent)) delete unsent[id];
+  drafts.clear();
+  views.reset(null);
+  feedback.reset();
+  // Do not associate a new identity with stale data if the store fails partway.
+  try {
+    sessionStorage.removeItem(REPLAY_CONTEXT_KEY);
+    sessionStorage.removeItem(WIDGET_CACHE_KEY);
+    if (nextContext) sessionStorage.setItem(REPLAY_CONTEXT_KEY, nextContext);
+  } catch { /* in-memory continuity only */ }
+  const active = document.activeElement;
+  const wasInApp = Boolean(active && (roots.main.contains(active) || roots.sidebar.contains(active)));
+  for (const id of [...elements.keys()]) remove(id);
+  conversations.receive({ op: "chat_snapshot", chats: {} });
+  conversations.waiting = false;
+  roots.main.replaceChildren();
+  roots.sidebar.replaceChildren();
+  roots.sidebar.hidden = fold.hidden = true;
+  waitingForData.clear();
+  refreshing.clear();
+  applying.clear();
+  trackActivity(false);
+  settled = false;
+  mode = "bar";
+  document.getElementById("toasts")?.replaceChildren();
+  document.getElementById("execution-inspector")?.remove();
+  const runEl = document.getElementById("run");
+  if (runEl) {
+    runEl.textContent = "";
+    runEl.title = "";
+  }
+  if (active && active !== document.body && (wasInApp || !active.isConnected)) {
+    active.blur?.();
+  }
+  replayContext = nextContext;
+  contextVerified = Boolean(nextContext);
 }
 
 // -- elements ----------------------------------------------------------------
@@ -540,24 +608,27 @@ function set(data) {
   known?.view.node.remove();
   known?.view.destroy?.();
   const create = kinds[data.kind] ?? plain((p) => h("div", { class: "alert warning" }, `Unknown element: ${data.kind}`));
+  const epoch = contextEpoch;
+  const stale = () => epoch !== contextEpoch;
   const ctx = {
     tableHref(id, format) {
-      if (views.sent || views.pending || nativeUnavailable()) return null;
+      if (stale() || views.sent || views.pending || nativeUnavailable()) return null;
       return elements.get(id)?.view.exportHref?.(format);
     },
     id: data.id,
     // Uploading can outlive a view. An accepted chat intent must still
     // refer to the revision visible when Send was pressed.
     captureIntent() {
-      if (nativeUnavailable() || views.sent || views.pending) return null;
+      if (stale() || nativeUnavailable() || views.sent || views.pending) return null;
       const stamp = views.current;
       return value => {
-        if (nativeUnavailable() || views.current !== stamp || views.sent || views.pending) return null;
+        if (stale() || nativeUnavailable() || views.current !== stamp || views.sent || views.pending) return null;
         return send(data.id, value) ? views.sent : null;
       };
     },
-    preview: active => feedback.preview(data.id, active),
+    preview: active => { if (!stale()) feedback.preview(data.id, active); },
     send(value) {
+      if (stale()) return false;
       const current = elements.get(data.id)?.data;
       if (!current) return false;
       const {form, submit} = current.props;
@@ -839,6 +910,7 @@ function showToast(body, icon) {
 }
 
 function replayWhenReady(info) {
+  if (!contextVerified) return;
   if (info?.busy !== false || info.cancelled || info.rejected) return;
   const saved = savedWidgetState();
   if (!needsStateReplay) {
@@ -888,13 +960,22 @@ const receive = {
   query: message => syncFilters(message.params),
   hello(message) {
     const hadPrior = Boolean(sid);
-    if (sid !== message.sid) conversations.receive({op: "chat_snapshot", chats: {}});
-    conversations.waiting = false;
+    const nextContext = validReplayContext(message.replay_context) ? message.replay_context : null;
+    const stored = readStoredReplayContext();
+    const storedMatches = stored.ok ? stored.value === nextContext : true;
+    const sameContext = Boolean(nextContext && replayContext === nextContext && storedMatches);
+    if (!sameContext) {
+      purgeIdentityState(nextContext);
+    } else {
+      if (sid !== message.sid) conversations.receive({op: "chat_snapshot", chats: {}});
+      conversations.waiting = false;
+      contextVerified = true;
+    }
     sid = message.sid;
-    try { sessionStorage.setItem("palier-session:" + location.pathname, sid); } catch { /* storage disabled */ }
-    // Resilient pod-restart recovery: if the server lost our previous session (`resumed === false`),
-    // replay cached filter widget values once the fresh screen arrives.
-    needsStateReplay = hadPrior && message.resumed === false;
+    try { sessionStorage.setItem(SESSION_KEY, sid); } catch { /* storage disabled */ }
+    // Resilient pod-restart recovery: only replay cached filter values when
+    // identity continuity is proven (`sameContext`). Never replay actions.
+    needsStateReplay = hadPrior && sameContext && message.resumed === false;
     if (needsStateReplay) {
       // Only filter state is meaningful across a worker restart. Never replay actions.
       for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
@@ -982,7 +1063,7 @@ function connect() {
     });
     if (message.op === "run" && !message.run?.busy && !message.run?.rejected) flush();
     roots.sidebar.hidden = fold.hidden = !roots.sidebar.childElementCount;
-    if (message.op === "snapshot" && !needsStateReplay) flush();
+    if (message.op === "snapshot" && !needsStateReplay && contextVerified) flush();
   };
   socket.onclose = () => {
     conversations.disconnect();

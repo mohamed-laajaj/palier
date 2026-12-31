@@ -1462,7 +1462,11 @@ async fn serve(
     let mut updates = attached.updates.take().expect("receiver present");
     let mut shutdown = app.shutdown_watch();
 
-    let Some(chat) = app.with_session(&sid, |s| s.chat.clone()) else { return };
+    let Some((chat, replay_context)) =
+        app.with_session(&sid, |s| (s.chat.clone(), s.opened.replay_context.clone()))
+    else {
+        return;
+    };
     let (mut writer, mut reader) = socket.split();
     let (refresh, mut resync) = tokio::sync::mpsc::channel::<()>(1);
     let read = async {
@@ -1509,7 +1513,13 @@ async fn serve(
     };
     let write = async {
         let (initial, mut deltas) = chat.subscribe(true);
-        let hello = serde_json::json!({"op": "hello", "sid": sid, "resumed": resumed}).to_string();
+        let hello = serde_json::json!({
+            "op": "hello",
+            "sid": sid,
+            "resumed": resumed,
+            "replay_context": replay_context,
+        })
+        .to_string();
         if writer.send(Message::Text(hello.into())).await.is_err()
             || writer.send(Message::Text(snapshot.as_ref().into())).await.is_err() { return; }
         if let Some(frame) = initial

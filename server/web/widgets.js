@@ -16,17 +16,32 @@ function field(props, control, id, extra = null) {
 function throttled(send) {
   let resting = false;
   let waiting = null;
-  return function push(value) {
+  let timer = null;
+  let cancelled = false;
+  function push(value) {
+    if (cancelled) return;
     if (resting) { waiting = { value }; return; }
     send(value);
     resting = true;
-    setTimeout(() => {
+    timer = setTimeout(() => {
+      timer = null;
       resting = false;
+      if (cancelled) { waiting = null; return; }
       const next = waiting;
       waiting = null;
       if (next) push(next.value);
     }, 50);
+  }
+  push.cancel = () => {
+    cancelled = true;
+    waiting = null;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    resting = false;
   };
+  return push;
 }
 
 function selectbox(props, ctx) {
@@ -169,7 +184,7 @@ function slider(props, ctx) {
     show();
   }
   update(props);
-  return { node: field(props, track, id, shown), update, formatNumbers: show };
+  return { node: field(props, track, id, shown), update, formatNumbers: show, destroy: () => send.cancel() };
 }
 
 function textual(tag, type) {
@@ -200,8 +215,9 @@ function textual(tag, type) {
       return input.checkValidity();
     };
     let known = props.value ?? "";
+    let destroyed = false;
     const commit = () => {
-      if (!isAcceptable() || String(input.value) === String(known)) return;
+      if (destroyed || !input.isConnected || !isAcceptable() || String(input.value) === String(known)) return;
       known = input.value;
       ctx.send(read());
     };
@@ -217,6 +233,7 @@ function textual(tag, type) {
       onchange: commit,
       onblur: () => { if (isNumber) isAcceptable(); },
       oninput: event => {
+        if (destroyed) return;
         if (feedback && !feedback.hidden) isAcceptable();
         // A form only updates its local draft. Firefox can skip change when
         // the same name is typed again after a programmatic reset on Enter.
@@ -229,6 +246,7 @@ function textual(tag, type) {
     });
     let sent = []; // stepped values the server has not confirmed yet
     const update = (next) => {
+      if (destroyed) return;
       props = next;
       for (const control of [input, ...steps]) control.disabled = next.disabled;
       if (tag === "textarea") input.style.height = next.height ? `${next.height}px` : "";
@@ -236,7 +254,7 @@ function textual(tag, type) {
       const late = echo >= 0 && echo < sent.length - 1; // the answer to an earlier click: newer ones are on their way
       sent = late ? sent.slice(echo + 1) : [];
       if (late) return;
-      const typing = document.activeElement === input && String(input.value) !== String(known);
+      const typing = input.isConnected && document.activeElement === input && String(input.value) !== String(known);
       known = next.value ?? "";
       if (!typing) {
         input.value = known;
@@ -244,6 +262,7 @@ function textual(tag, type) {
       }
     };
     const step = (direction) => () => {
+      if (destroyed || !input.isConnected) return;
       const before = input.value;
       input.value = stepped(Number(before || props.min || 0), direction, props);
       if (input.value === before || !isAcceptable()) return;
@@ -257,7 +276,16 @@ function textual(tag, type) {
     update(props);
     const node = field(props, isNumber ? h("div", { class: "stepper" }, input, ...steps) : input, id);
     if (feedback) node.append(feedback);
-    return { node, update };
+    return {
+      node,
+      update,
+      destroy() {
+        destroyed = true;
+        sent = [];
+        known = "";
+        input.value = "";
+      },
+    };
   };
 }
 

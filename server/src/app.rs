@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use ring::hmac;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, BufReader};
 use tokio::process::ChildStdin;
@@ -27,6 +28,58 @@ pub const DISK_UPLOAD_THRESHOLD: usize = 256 * 1024;
 const MAX_SESSION_UPLOAD_BYTES: usize = 200 << 20; // 200 MiB active quota per session
 const MAX_GLOBAL_UPLOAD_BYTES: usize = 512 << 20; // 512 MiB global upload cap across all sessions
 const MAX_RATE_LIMIT_KEYS: usize = 4096;
+const REPLAY_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context:v1";
+const LOCAL_ANON_CONTEXT_KEY: &[u8] = b"palier:replay-context-key:v1:none-local";
+const JWT_HS256_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context-key:v1:jwt-hs256";
+const HEADERS_SECRET_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context-key:v1:headers-proxy-secret";
+
+fn derive_context_key(domain: &[u8], secret: &[u8]) -> hmac::Key {
+    let kdf = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let derived = hmac::sign(&kdf, domain);
+    hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref())
+}
+
+fn random_context_key() -> hmac::Key {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("initialize replay context key");
+    hmac::Key::new(hmac::HMAC_SHA256, &bytes)
+}
+
+fn build_replay_context_key(config: &ServerConfig) -> hmac::Key {
+    match config.auth_mode {
+        AuthMode::None if config.local_only => {
+            hmac::Key::new(hmac::HMAC_SHA256, LOCAL_ANON_CONTEXT_KEY)
+        }
+        AuthMode::Jwt if config.jwks.is_none() => match config.jwt_secret.as_deref() {
+            Some(secret) if !secret.is_empty() => {
+                derive_context_key(JWT_HS256_CONTEXT_DOMAIN, secret.as_bytes())
+            }
+            _ => random_context_key(),
+        },
+        AuthMode::Headers => match config.proxy_secret.as_deref() {
+            Some(secret) if !secret.is_empty() => {
+                derive_context_key(HEADERS_SECRET_CONTEXT_DOMAIN, secret.as_bytes())
+            }
+            _ => random_context_key(),
+        },
+        _ => random_context_key(),
+    }
+}
+
+fn update_context_field(ctx: &mut hmac::Context, bytes: &[u8]) {
+    ctx.update(&(bytes.len() as u64).to_be_bytes());
+    ctx.update(bytes);
+}
+
+fn update_opt_context_field(ctx: &mut hmac::Context, value: Option<&str>) {
+    match value {
+        None => ctx.update(&[0]),
+        Some(text) => {
+            ctx.update(&[1]);
+            update_context_field(ctx, text.as_bytes());
+        }
+    }
+}
 
 #[cfg(any(
     target_os = "macos",
@@ -186,6 +239,7 @@ pub enum UploadResult {
 pub struct App {
     pub local_only: bool,
     pub config: ServerConfig,
+    replay_context_key: hmac::Key,
     sessions: Mutex<HashMap<String, Session>>,
     pub remote: crate::remote::Replies,
     /// Global content-addressed stores: sessions sharing identical tables/assets share 1 Arc in RAM.
@@ -232,6 +286,7 @@ impl App {
         }
         let worker_loads = (0..workers.len()).map(|_| AtomicUsize::new(0)).collect();
         let local_only = config.local_only;
+        let replay_context_key = build_replay_context_key(&config);
         let burst = if config.rate_limit_rps.is_finite() && config.rate_limit_rps > 0.0 {
             ((config.rate_limit_rps * 2.0).ceil() as u64).max(10)
         } else {
@@ -245,6 +300,7 @@ impl App {
         Self {
             local_only,
             config,
+            replay_context_key,
             sessions: Mutex::new(HashMap::new()),
             remote: crate::remote::Replies::new(),
             table_cas: Mutex::new(HashMap::new()),
@@ -268,6 +324,60 @@ impl App {
             draining: AtomicBool::new(false),
             drain_tx,
         }
+    }
+
+    /// Opaque HMAC tag binding browser-side replayable filter state to the
+    /// effective auth mode, scope, identity, and sorted unique role set.
+    /// Returns `None` when authenticated identity continuity cannot be proven.
+    pub fn replay_context(&self, user: Option<&UserInfo>) -> Option<String> {
+        let mut ctx = hmac::Context::with_key(&self.replay_context_key);
+        update_context_field(&mut ctx, REPLAY_CONTEXT_DOMAIN);
+        let mode_tag: &[u8] = match self.config.auth_mode {
+            AuthMode::None if self.config.local_only => b"none:local",
+            AuthMode::None => b"none:remote",
+            AuthMode::Headers
+                if self.config.proxy_secret.as_deref().is_some_and(|s| !s.is_empty()) =>
+            {
+                b"headers:secret"
+            }
+            AuthMode::Headers => b"headers:ephemeral",
+            AuthMode::Jwt if self.config.jwks.is_some() => b"jwt:rs256",
+            AuthMode::Jwt
+                if self.config.jwt_secret.as_deref().is_some_and(|s| !s.is_empty()) =>
+            {
+                b"jwt:hs256"
+            }
+            AuthMode::Jwt => b"jwt:ephemeral",
+        };
+        update_context_field(&mut ctx, mode_tag);
+        update_context_field(&mut ctx, self.config.base_path.as_bytes());
+        match self.config.auth_mode {
+            AuthMode::None => {
+                update_context_field(&mut ctx, b"anonymous");
+            }
+            AuthMode::Headers | AuthMode::Jwt => {
+                let effective = user.filter(|u| u.authenticated && !u.id.is_empty())?;
+                if self.config.auth_mode == AuthMode::Jwt {
+                    update_opt_context_field(&mut ctx, self.config.jwt_issuer.as_deref());
+                    update_opt_context_field(&mut ctx, self.config.jwt_audience.as_deref());
+                }
+                update_context_field(&mut ctx, effective.id.as_bytes());
+                let mut roles: Vec<&str> = effective.roles.iter().map(String::as_str).collect();
+                roles.sort_unstable();
+                roles.dedup();
+                ctx.update(&(roles.len() as u64).to_be_bytes());
+                for role in roles {
+                    update_context_field(&mut ctx, role.as_bytes());
+                }
+            }
+        }
+        let tag = ctx.sign();
+        let mut out = String::with_capacity(tag.as_ref().len() * 2);
+        for byte in tag.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        Some(out)
     }
 
     pub fn try_acquire_connection(&self) -> Option<OwnedSemaphorePermit> {
@@ -522,6 +632,7 @@ impl App {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "draining"));
         }
         let new_sid = new_id()?;
+        let replay_context = self.replay_context(user.as_ref());
         let incoming_owner = if self.config.auth_mode != AuthMode::None {
             user.as_ref()
                 .filter(|u| u.authenticated && !u.id.is_empty())
@@ -545,7 +656,11 @@ impl App {
                         None
                     } else {
                         if session.waiting_for_worker() {
-                            session.opened = OpenContext { user: user.clone(), trace_id: trace_id.clone() };
+                            session.opened = OpenContext {
+                                user: user.clone(),
+                                trace_id: trace_id.clone(),
+                                replay_context: replay_context.clone(),
+                            };
                         }
                         let sync = session.needs_sync(!query.is_empty());
                         let Some(pair) = session.try_attach(sync) else {
@@ -602,7 +717,11 @@ impl App {
                 io::Error::new(io::ErrorKind::WouldBlock, "no Python worker is ready")
             )?;
             let mut session = Session::with_owner(incoming_owner);
-            session.opened = OpenContext { user: user.clone(), trace_id: trace_id.clone() };
+            session.opened = OpenContext {
+                user: user.clone(),
+                trace_id: trace_id.clone(),
+                replay_context,
+            };
             let (snapshot, updates) = session.attach();
             sessions.insert(new_sid.clone(), session);
             map.insert(new_sid.clone(), worker_idx);
@@ -1569,5 +1688,193 @@ mod tests {
             app.join(Some(sid.clone()), HashMap::new(), Some(alice), None).await.unwrap();
         assert_eq!(resumed_sid, sid);
         assert!(resumed);
+    }
+
+    #[test]
+    fn replay_context_frames_mode_scope_identity_and_sorted_roles() {
+        let jwt_app = App::starting(
+            1,
+            ServerConfig {
+                auth_mode: AuthMode::Jwt,
+                jwt_secret: Some("synthetic-key-1".into()),
+                jwt_issuer: Some("issuer-a".into()),
+                jwt_audience: Some("aud-a".into()),
+                base_path: "/app".into(),
+                ..Default::default()
+            },
+        );
+        let alice_a = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["viewer".into(), "manager".into(), "viewer".into()],
+        };
+        let alice_b = UserInfo {
+            roles: vec!["manager".into(), "viewer".into()],
+            ..alice_a.clone()
+        };
+        let alice_viewer = UserInfo {
+            roles: vec!["viewer".into()],
+            ..alice_a.clone()
+        };
+        let c1 = jwt_app.replay_context(Some(&alice_a)).unwrap();
+        let c2 = jwt_app.replay_context(Some(&alice_b)).unwrap();
+        let c3 = jwt_app.replay_context(Some(&alice_viewer)).unwrap();
+        assert_eq!(c1.len(), 64);
+        assert!(c1.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(!c1.contains("alice") && !c1.contains("manager") && !c1.contains("viewer"));
+        assert_eq!(c1, c2);
+        assert_ne!(c1, c3);
+
+        // Unambiguous length-prefixed framing prevents boundary collisions.
+        let comma = UserInfo { roles: vec!["a,b".into()], ..alice_a.clone() };
+        let split = UserInfo { roles: vec!["a".into(), "b".into()], ..alice_a.clone() };
+        assert_ne!(jwt_app.replay_context(Some(&comma)), jwt_app.replay_context(Some(&split)));
+
+        let left = UserInfo { id: "a".into(), roles: vec!["bc".into()], ..alice_a.clone() };
+        let right = UserInfo { id: "ab".into(), roles: vec!["c".into()], ..alice_a.clone() };
+        assert_ne!(jwt_app.replay_context(Some(&left)), jwt_app.replay_context(Some(&right)));
+
+        // Fail closed when identity is absent or unauthenticated in auth modes.
+        let anon = UserInfo::default();
+        let empty_id = UserInfo { authenticated: true, id: String::new(), ..UserInfo::default() };
+        assert!(jwt_app.replay_context(None).is_none());
+        assert!(jwt_app.replay_context(Some(&anon)).is_none());
+        assert!(jwt_app.replay_context(Some(&empty_id)).is_none());
+
+        // Distinct effective mode / issuer / base_path produce distinct tags.
+        let issuer_empty = App::starting(
+            1,
+            ServerConfig {
+                auth_mode: AuthMode::Jwt,
+                jwt_secret: Some("synthetic-key-1".into()),
+                jwt_issuer: Some(String::new()),
+                jwt_audience: Some("aud-a".into()),
+                base_path: "/app".into(),
+                ..Default::default()
+            },
+        );
+        let issuer_none = App::starting(
+            1,
+            ServerConfig {
+                auth_mode: AuthMode::Jwt,
+                jwt_secret: Some("synthetic-key-1".into()),
+                jwt_issuer: None,
+                jwt_audience: Some("aud-a".into()),
+                base_path: "/app".into(),
+                ..Default::default()
+            },
+        );
+        assert_ne!(
+            issuer_empty.replay_context(Some(&alice_a)),
+            issuer_none.replay_context(Some(&alice_a))
+        );
+    }
+
+    #[test]
+    fn replay_context_restart_continuity_and_ephemeral_fallback() {
+        let alice = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["analyst".into()],
+        };
+        let make_app = |cfg| App::starting(1, cfg);
+        // HS256 with same configured secret stays stable across restarts; rotation invalidates.
+        let hs_a = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("s1".into()),
+            ..Default::default()
+        });
+        let hs_b = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("s1".into()),
+            ..Default::default()
+        });
+        let hs_rot = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("s2".into()),
+            ..Default::default()
+        });
+        assert_eq!(hs_a.replay_context(Some(&alice)), hs_b.replay_context(Some(&alice)));
+        assert_ne!(hs_a.replay_context(Some(&alice)), hs_rot.replay_context(Some(&alice)));
+
+        // Headers with proxy_secret stays stable across restarts; without secret it rotates.
+        let hd_s1 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            proxy_secret: Some("p1".into()),
+            ..Default::default()
+        });
+        let hd_s2 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            proxy_secret: Some("p1".into()),
+            ..Default::default()
+        });
+        let hd_e1 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            ..Default::default()
+        });
+        let hd_e2 = make_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            ..Default::default()
+        });
+        assert_eq!(hd_s1.replay_context(Some(&alice)), hd_s2.replay_context(Some(&alice)));
+        assert_ne!(hd_s1.replay_context(Some(&alice)), hs_a.replay_context(Some(&alice)));
+        assert_ne!(hd_e1.replay_context(Some(&alice)), hd_e2.replay_context(Some(&alice)));
+
+        // RS256 never derives from public JWKS: each process gets a fresh ephemeral key.
+        let jwks = Some(json!({"keys": [{"kty": "RSA", "kid": "k1"}]}));
+        let rs_1 = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwks: jwks.clone(),
+            ..Default::default()
+        });
+        let rs_2 = make_app(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwks,
+            ..Default::default()
+        });
+        assert_ne!(rs_1.replay_context(Some(&alice)), rs_2.replay_context(Some(&alice)));
+
+        // Local anonymous remains stable across restarts; non-loopback anonymous rotates.
+        let an_l1 = make_app(ServerConfig { local_only: true, ..Default::default() });
+        let an_l2 = make_app(ServerConfig { local_only: true, ..Default::default() });
+        let an_r1 = make_app(ServerConfig { local_only: false, ..Default::default() });
+        let an_r2 = make_app(ServerConfig { local_only: false, ..Default::default() });
+        assert_eq!(an_l1.replay_context(None), an_l2.replay_context(None));
+        assert_ne!(an_l1.replay_context(None), hs_a.replay_context(Some(&alice)));
+        assert_ne!(an_r1.replay_context(None), an_r2.replay_context(None));
+    }
+
+    #[tokio::test]
+    async fn join_records_replay_context_and_changes_on_role_switch() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(
+            stdins,
+            ServerConfig {
+                auth_mode: AuthMode::Headers,
+                proxy_secret: Some("synthetic-proxy".into()),
+                ..Default::default()
+            },
+        );
+        let manager = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["manager".into()],
+        };
+        let viewer = UserInfo { roles: vec!["viewer".into()], ..manager.clone() };
+        let (sid1, _, _, _rx1) = app.join(None, HashMap::new(), Some(manager), None).await.unwrap();
+        let (sid2, resumed, _, _rx2) =
+            app.join(Some(sid1.clone()), HashMap::new(), Some(viewer), None).await.unwrap();
+        assert!(!resumed);
+        assert_ne!(sid1, sid2);
+        let c1 = app.with_session(&sid1, |s| s.opened.replay_context.clone()).flatten();
+        let c2 = app.with_session(&sid2, |s| s.opened.replay_context.clone()).flatten();
+        assert!(c1.is_some() && c2.is_some());
+        assert_ne!(c1, c2);
     }
 }

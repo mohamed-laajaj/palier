@@ -23,6 +23,7 @@ const MAX_WS_PER_SESSION: usize = 16;
 pub struct OpenContext {
     pub user: Option<UserInfo>,
     pub trace_id: Option<String>,
+    pub replay_context: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

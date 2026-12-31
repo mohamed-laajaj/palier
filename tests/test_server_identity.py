@@ -225,3 +225,58 @@ def test_hello_replay_context_rs256_rotates_on_restart(tmp_path: Path) -> None:
         c2 = asyncio.run(_hello(port, headers={"Authorization": f"Bearer {tok}"}))["replay_context"]
     assert HEX64.match(c1) and HEX64.match(c2)
     assert c1 != c2
+
+
+def test_session_check_header_and_mismatch_semantics(tmp_path: Path) -> None:
+    import urllib.error
+
+    def check(port: int, headers: dict[str, str]) -> tuple[int, str, str]:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/session-check", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                return resp.status, resp.headers.get("Cache-Control", ""), resp.headers.get("X-Palier-Session-Mismatch", "")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.headers.get("Cache-Control", ""), exc.headers.get("X-Palier-Session-Mismatch", "")
+
+    script = _app_script(tmp_path)
+    jwt_secret = secrets.token_hex(32)
+    proxy_secret = secrets.token_hex(32)
+    alice_mgr = {"Authorization": f"Bearer {_make_hs256_jwt({'sub': 'alice-id', 'roles': ['manager'], 'exp': int(time.time()) + 300}, jwt_secret)}"}
+    alice_vwr = {"Authorization": f"Bearer {_make_hs256_jwt({'sub': 'alice-id', 'roles': ['viewer'], 'exp': int(time.time()) + 300}, jwt_secret)}"}
+    bob = {"Authorization": f"Bearer {_make_hs256_jwt({'sub': 'bob-id', 'roles': ['viewer'], 'exp': int(time.time()) + 300}, jwt_secret)}"}
+
+    with _live_server(script, extra_env={"PALIER_AUTH_MODE": "jwt", "PALIER_JWT_SECRET": jwt_secret}) as port:
+        async def drive():
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws", additional_headers=alice_mgr) as ws:
+                sid = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))["sid"]
+                # Direct /ws?sid=<alice> remains HTTP 403.
+                with pytest.raises(websockets.exceptions.InvalidStatus) as exc_info:
+                    await _hello(port, headers=bob, sid=sid)
+                assert exc_info.value.response.status_code == 403
+                assert check(port, {**bob, "X-Palier-Session": sid}) == (403, "no-store", "1")
+                assert check(port, {**alice_mgr, "X-Palier-Session": sid}) == (204, "no-store", "")
+                assert check(port, {**alice_vwr, "X-Palier-Session": sid}) == (204, "no-store", "")
+                assert check(port, {**bob, "X-Palier-Session": "f" * 32}) == (204, "no-store", "")
+                assert check(port, bob) == (204, "no-store", "")
+                assert check(port, {"X-Palier-Session": sid}) == (401, "no-store", "")
+                assert check(port, {**bob, "X-Palier-Session": sid, "Origin": "https://evil.invalid"}) == (403, "no-store", "")
+
+        asyncio.run(drive())
+
+    hdr_alice = {"X-Palier-Proxy-Secret": proxy_secret, "X-Forwarded-User": "alice-id", "X-Forwarded-Groups": "manager"}
+    hdr_bob = {"X-Palier-Proxy-Secret": proxy_secret, "X-Forwarded-User": "bob-id", "X-Forwarded-Groups": "viewer"}
+    hdr_anon = {"X-Palier-Proxy-Secret": proxy_secret}
+    hdr_bad_secret = {"X-Palier-Proxy-Secret": "wrong", "X-Forwarded-User": "bob-id"}
+    with _live_server(script, extra_env={"PALIER_AUTH_MODE": "headers", "PALIER_PROXY_SECRET": proxy_secret}) as port:
+        async def drive_hdr():
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws", additional_headers=hdr_alice) as ws:
+                sid = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))["sid"]
+                assert check(port, {**hdr_bob, "X-Palier-Session": sid}) == (403, "no-store", "1")
+                assert check(port, {**hdr_anon, "X-Palier-Session": sid}) == (403, "no-store", "1")
+                assert check(port, {**hdr_bad_secret, "X-Palier-Session": sid}) == (403, "no-store", "")
+                assert check(port, {**hdr_alice, "X-Palier-Session": sid}) == (204, "no-store", "")
+
+        asyncio.run(drive_hdr())
+
+    with _live_server(script, extra_env={"PALIER_AUTH_MODE": "none"}) as port:
+        assert check(port, {"X-Palier-Session": "1" * 32}) == (204, "no-store", "")

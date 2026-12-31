@@ -24,6 +24,8 @@ const REPLAY_CONTEXT_RE = /^[0-9a-f]{64}$/;
 try { sid = sessionStorage.getItem(SESSION_KEY); } catch { /* storage disabled */ }
 try { replayContext = sessionStorage.getItem(REPLAY_CONTEXT_KEY); } catch { /* storage disabled */ }
 let retry = 0;
+let connectEpoch = 0;
+let reconnectTimer = null;
 let needsStateReplay = false;
 let restoreUnsent = false;
 const unsent = {};
@@ -106,23 +108,37 @@ function editContract({kind, props}) {
     .filter(key => key !== "options").map(key => props[key])]);
 }
 
-function acceptsPending(entry, value, contract) {
-  if (!canReplay(entry) || editContract(entry.data) !== contract) return false;
-  const options = entry.data.props.options;
+function acceptsOptions(entry, value) {
+  const options = entry?.data.props.options;
   return !Array.isArray(options) || [value].flat().every(item => options.includes(item));
 }
 
+function acceptsPending(entry, value, contract) {
+  return canReplay(entry) && editContract(entry.data) === contract && acceptsOptions(entry, value);
+}
+
+function warnUnrestored() {
+  showToast(french() ? "Certains filtres n’ont pas pu être restaurés. Vérifiez vos valeurs."
+    : "Some filters could not be restored. Check your values.", "⚠");
+}
+
 function dropObsoleteEdits() {
+  let dropped = false;
   for (const [id, value] of Object.entries(unsent)) {
     if (id === "__palier_popstate__") continue;
     const entry = elements.get(id);
     // A subsequent edit can intentionally override the navigation even
     // when it happens to match the old screen.
     const overridesLink = unsent.__palier_popstate__ && entry?.data.props.url_bound;
-    if (!acceptsPending(entry, value, offlineContracts.get(id)?.contract) ||
-        (!overridesLink && JSON.stringify(entry.data.props.value) === JSON.stringify(value))) delete unsent[id];
+    if (!acceptsPending(entry, value, offlineContracts.get(id)?.contract)) {
+      delete unsent[id];
+      dropped = true;
+    } else if (!overridesLink && JSON.stringify(entry.data.props.value) === JSON.stringify(value)) {
+      delete unsent[id];
+    }
   }
   offlineContracts.clear();
+  return dropped;
 }
 
 function storeWidgetState(saved) {
@@ -1028,8 +1044,9 @@ function replayWhenReady(info) {
   needsStateReplay = restoreUnsent = false;
   // A fresh worker can start with an empty, unfinished snapshot. Validate
   // offline edits only once the real controls and their contracts are back.
-  if (restart) dropObsoleteEdits();
+  let dropped = restart ? dropObsoleteEdits() : false;
   if (!Object.keys(saved).length) {
+    if (dropped) warnUnrestored();
     if (restart) flush();
     return;
   }
@@ -1037,11 +1054,14 @@ function replayWhenReady(info) {
     if (id === PENDING_EDITS || Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) continue;
     const entry = elements.get(id);
     const queued = Object.hasOwn(pending, id);
+    const compatible = acceptsOptions(entry, value) && (!queued || acceptsPending(entry, value, pending[id]));
     if ((restart || (reload && queued)) && canRestore(entry) &&
-        (!queued || acceptsPending(entry, value, pending[id])) &&
         JSON.stringify(entry.data.props.value) !== JSON.stringify(value)) {
-      unsent[id] = value;
-      continue;
+      if (compatible) {
+        unsent[id] = value;
+        continue;
+      }
+      dropped = true;
     }
     // Never cache untouched defaults, commands, uploads, or form values.
     if (canRestore(entry)) saved[id] = entry.data.props.value;
@@ -1050,6 +1070,7 @@ function replayWhenReady(info) {
   }
   if (!Object.keys(pending).length) delete saved[PENDING_EDITS];
   storeWidgetState(saved);
+  if (dropped) warnUnrestored();
   if (restart || reload) flush();
 }
 
@@ -1116,7 +1137,7 @@ const receive = {
     }
     page(message.page);
     message.elements.forEach(set);
-    if (!needsStateReplay) dropObsoleteEdits();
+    if (!needsStateReplay && dropObsoleteEdits()) warnUnrestored();
     for (const { view } of elements.values()) view.reconnect?.();
     run(message.run);
     replayWhenReady(message.run);
@@ -1171,7 +1192,46 @@ function setOffline(offline) {
   if (offline) { trackActivity(false); feedback.reset(); }
 }
 
+function scheduleReconnect(delayMs = Math.min(5000, 250 * 2 ** retry++)) {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(connect, delayMs);
+}
+
+async function checkForeignSession(checkedSid, epoch) {
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 2000) : null;
+  try {
+    const response = await fetch(`${location.pathname}session-check`, {
+      method: "GET",
+      mode: "same-origin",
+      redirect: "error",
+      credentials: "same-origin",
+      cache: "no-store",
+      headers: { "X-Palier-Session": checkedSid },
+      signal: controller?.signal,
+    });
+    if (connectEpoch !== epoch || sid !== checkedSid) return false;
+    // Clear the stored sid only on the server's explicit authenticated mismatch
+    // signal; never infer an identity change from network drops, 401, or 5xx.
+    if (response.status === 403 && response.headers?.get("X-Palier-Session-Mismatch") === "1") {
+      purgeIdentityState(null);
+      sid = null;
+      try { sessionStorage.removeItem(SESSION_KEY); } catch { /* storage disabled */ }
+      retry = 0;
+      return true;
+    }
+  } catch {
+    // Offline proxy, timeout, or transport failure: keep sid for resume.
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+  return false;
+}
+
 function connect() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  const epoch = ++connectEpoch;
   // History.replaceState may also change the address without a popstate.
   delete unsent.__palier_popstate__; // the new handshake carries the current link
   if (filterSearch !== location.search) {
@@ -1213,7 +1273,8 @@ function connect() {
     roots.sidebar.hidden = fold.hidden = !roots.sidebar.childElementCount;
     if (message.op === "snapshot" && !needsStateReplay && contextVerified) flush();
   };
-  socket.onclose = () => {
+  socket.onclose = (event) => {
+    if (connectEpoch !== epoch) return;
     conversations.disconnect();
     if (views.current) {
       preserveReplayable(views.outgoing[0]);
@@ -1226,7 +1287,15 @@ function connect() {
       views.reset(null);
     }
     setOffline(true);
-    setTimeout(connect, Math.min(5000, 250 * 2 ** retry++));
+    if (event?.code === 1006 && !event.wasClean && sid) {
+      const checkedSid = sid;
+      checkForeignSession(checkedSid, epoch).then((replaced) => {
+        if (connectEpoch !== epoch) return;
+        scheduleReconnect(replaced ? 0 : undefined);
+      });
+      return;
+    }
+    scheduleReconnect();
   };
 }
 

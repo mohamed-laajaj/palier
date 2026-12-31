@@ -69,6 +69,9 @@ const HEADER_TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 const HEADER_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const HEADER_ARROW_ROWS: HeaderName = HeaderName::from_static("x-arrow-rows");
 const HEADER_ARROW_MORSELS: HeaderName = HeaderName::from_static("x-arrow-morsels");
+const HEADER_SESSION_ID: HeaderName = HeaderName::from_static("x-palier-session");
+const HEADER_SESSION_MISMATCH: HeaderName = HeaderName::from_static("x-palier-session-mismatch");
+const CACHE_NO_STORE: &str = "no-store";
 
 pub fn router(app: Arc<App>) -> Router {
     let prefix = app.config.base_path.clone();
@@ -100,6 +103,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/table/{sid}/{name}/arrow", get(table_arrow))
         .route("/asset/{sid}/{name}", get(session_asset))
         .route("/upload/{sid}", post(upload_file).layer(DefaultBodyLimit::disable()))
+        .route("/session-check", get(session_check))
         .route("/ws", get(connect))
         .layer(middleware::from_fn_with_state(app.clone(), check_host))
         .with_state(app);
@@ -1378,6 +1382,74 @@ impl Drop for AttachedSession {
     }
 }
 
+/// A failed WebSocket handshake hides its status from the browser. Confirm
+/// an owner mismatch only after checking the JWT or trusted proxy, without
+/// attaching to the session, touching its lifetime or exposing its contents.
+async fn session_check(
+    State(app): State<Arc<App>>,
+    Extension(PeerIp(peer_ip)): Extension<PeerIp>,
+    headers: HeaderMap,
+) -> Response {
+    let respond = |status: StatusCode, mismatch: bool| {
+        let mut out = HeaderMap::new();
+        out.insert(header::CACHE_CONTROL, HeaderValue::from_static(CACHE_NO_STORE));
+        if mismatch {
+            out.insert(HEADER_SESSION_MISMATCH, HeaderValue::from_static("1"));
+        }
+        (status, out).into_response()
+    };
+    if !same_origin(&headers) {
+        return respond(StatusCode::FORBIDDEN, false);
+    }
+    if app.config.auth_mode == AuthMode::None {
+        return respond(StatusCode::NO_CONTENT, false);
+    }
+    if app.is_draining() {
+        return respond(StatusCode::SERVICE_UNAVAILABLE, false);
+    }
+    let user = match extract_user_with_peer(&app.config, &headers, peer_ip) {
+        Ok(u) => u,
+        Err(status) => return respond(status, false),
+    };
+    let Some(sid) = headers
+        .get(&HEADER_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return respond(StatusCode::NO_CONTENT, false);
+    };
+    let limit_key = user
+        .as_ref()
+        .filter(|u| u.authenticated && !u.id.is_empty())
+        .map(|u| format!("user:{}", u.id))
+        .unwrap_or_else(|| rate_limit_key(&app, &headers, peer_ip, "session-check"));
+    if let Err(retry_after) = app.check_rate_limit(&limit_key) {
+        let mut resp = too_many_requests(retry_after);
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(CACHE_NO_STORE));
+        return resp;
+    }
+    let incoming_owner = user
+        .as_ref()
+        .filter(|u| u.authenticated && !u.id.is_empty())
+        .map(|u| u.id.as_str());
+    // Match `App::join` ownership semantics: same owner (including role changes),
+    // missing/expired sessions, and unowned sessions all return 204.
+    let mismatch = app
+        .with_session(sid, |s| {
+            s.owner_user_id
+                .as_deref()
+                .is_some_and(|owner| incoming_owner != Some(owner))
+        })
+        .unwrap_or(false);
+    if mismatch {
+        respond(StatusCode::FORBIDDEN, true)
+    } else {
+        respond(StatusCode::NO_CONTENT, false)
+    }
+}
+
 async fn connect(
     State(app): State<Arc<App>>,
     Extension(PeerIp(peer_ip)): Extension<PeerIp>,
@@ -1961,6 +2033,69 @@ mod tests {
         let prom_resp = metrics(State(app.clone()), prom_hdrs, Query(HashMap::new()), local).await;
         assert_eq!(prom_resp.status(), StatusCode::OK);
         assert!(prom_resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap().contains("text/plain"));
+    }
+
+    #[tokio::test]
+    async fn session_check_enforces_origin_auth_and_mismatch_header() {
+        let (_c, app) = spawn_test_app(ServerConfig {
+            auth_mode: AuthMode::Headers,
+            proxy_secret: Some("s3cr3t-proxy".into()),
+            ..Default::default()
+        });
+        let alice = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["manager".into()],
+        };
+        let (sid, _, _, _rx) = app.join(None, HashMap::new(), Some(alice), None).await.unwrap();
+        let ip = || Extension(PeerIp(Some(IpAddr::from([127, 0, 0, 1]))));
+
+        let mk = |origin: Option<&str>, user: Option<&str>, secret: Option<&str>, s: Option<&str>| {
+            let mut h = headers("localhost:8600", origin);
+            if let Some(sec) = secret {
+                h.insert("x-palier-proxy-secret", sec.parse().unwrap());
+            }
+            if let Some(u) = user {
+                h.insert("x-forwarded-user", u.parse().unwrap());
+            }
+            if let Some(id) = s {
+                h.insert(HEADER_SESSION_ID, id.parse().unwrap());
+            }
+            h
+        };
+
+        let foreign = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("bob"), Some("s3cr3t-proxy"), Some(&sid))).await;
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+        assert_eq!(foreign.headers().get(HEADER_SESSION_MISMATCH).and_then(|v| v.to_str().ok()), Some("1"));
+        assert_eq!(foreign.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some(CACHE_NO_STORE));
+
+        let anon = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), None, Some("s3cr3t-proxy"), Some(&sid))).await;
+        assert_eq!(anon.status(), StatusCode::FORBIDDEN);
+        assert_eq!(anon.headers().get(HEADER_SESSION_MISMATCH).and_then(|v| v.to_str().ok()), Some("1"));
+
+        let same = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("alice"), Some("s3cr3t-proxy"), Some(&sid))).await;
+        assert_eq!(same.status(), StatusCode::NO_CONTENT);
+        assert!(same.headers().get(HEADER_SESSION_MISMATCH).is_none());
+        assert_eq!(same.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some(CACHE_NO_STORE));
+
+        let missing = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("bob"), Some("s3cr3t-proxy"), Some("ffffffffffffffffffffffffffffffff"))).await;
+        assert_eq!(missing.status(), StatusCode::NO_CONTENT);
+        assert!(missing.headers().get(HEADER_SESSION_MISMATCH).is_none());
+
+        let bad_secret = session_check(State(app.clone()), ip(), mk(Some("http://localhost:8600"), Some("bob"), Some("wrong"), Some(&sid))).await;
+        assert_eq!(bad_secret.status(), StatusCode::FORBIDDEN);
+        assert!(bad_secret.headers().get(HEADER_SESSION_MISMATCH).is_none());
+
+        let cross_origin = session_check(State(app.clone()), ip(), mk(Some("https://evil.invalid"), Some("bob"), Some("s3cr3t-proxy"), Some(&sid))).await;
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+        assert!(cross_origin.headers().get(HEADER_SESSION_MISMATCH).is_none());
+
+        let (_c_none, app_none) = spawn_test_app(ServerConfig::default());
+        let open = session_check(State(app_none), ip(), mk(Some("http://localhost:8600"), None, None, Some(&sid))).await;
+        assert_eq!(open.status(), StatusCode::NO_CONTENT);
+        assert!(open.headers().get(HEADER_SESSION_MISMATCH).is_none());
     }
 
     #[tokio::test]

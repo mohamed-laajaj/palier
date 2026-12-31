@@ -12,11 +12,14 @@ export class Views {
     this.pending = null;
     this.outgoing = [];
     this.sent = null;
+    this.sentValues = null;
   }
 
   receive(message, apply, reconnect) {
     const resync = (reason, report = false) => {
-      const queued = this.outgoing[0];
+      const queued = reason === "missing_receipt" && this.sentValues && !this.outgoing[0]?.__palier_popstate__
+        ? { ...this.sentValues, ...this.outgoing[0] }
+        : this.outgoing[0];
       this.reset(null);
       if (report) apply(message);
       reconnect(reason, queued);
@@ -69,7 +72,10 @@ export class Views {
     if (!info.cancelled) this.pending.forEach(apply);
     this.pending = null;
     this.current = next;
-    if (next.event === this.sent) this.sent = null;
+    if (next.event === this.sent) {
+      this.sent = null;
+      this.sentValues = null;
+    }
     apply(message);
   }
 
@@ -93,6 +99,7 @@ export class Views {
     if (!values) return;
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
     this.sent = id;
+    this.sentValues = Object.keys(values).every(this.canReplay) ? { ...values } : null;
     write({...values, __palier_event__: {
       v: 1, generation: this.current.generation, base: this.current.revision, id,
     }});

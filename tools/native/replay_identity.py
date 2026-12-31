@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from contextlib import contextmanager
@@ -200,6 +201,198 @@ def _wait_oracle_event(oracle_path: Path, event_name: str, *, min_count: int = 1
     raise TimeoutError(f"Timed out waiting for {event_name} >= {min_count}")
 
 
+class _LoopbackProxy:
+    """Minimal TCP loopback proxy injecting auth headers and toggling WebSocket reachability."""
+
+    def __init__(self, target_port: int) -> None:
+        self.target_port = target_port
+        self.ws_up = True
+        self.headers: dict[str, str] = {}
+        self.live: list[socket.socket] = []
+        self._lock = threading.Lock()
+        self.srv = socket.create_server(("127.0.0.1", 0))
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def _accept_loop(self) -> None:
+        while True:
+            try:
+                client, _ = self.srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client: socket.socket) -> None:
+        try:
+            first = client.recv(65536)
+            if not first:
+                client.close()
+                return
+            path = first.split(b"\r\n", 1)[0].decode("latin-1").split(" ")[1].split("?", 1)[0]
+            is_ws = path.endswith("/ws")
+            with self._lock:
+                if is_ws and not self.ws_up:
+                    client.close()
+                    return
+                hdrs = dict(self.headers)
+            if hdrs:
+                line, rest = first.split(b"\r\n", 1)
+                first = line + b"\r\n" + b"".join(f"{k}: {v}\r\n".encode("latin-1") for k, v in hdrs.items()) + rest
+            upstream = socket.create_connection(("127.0.0.1", self.target_port))
+            upstream.sendall(first)
+        except (OSError, IndexError, ValueError):
+            client.close()
+            return
+        if is_ws:
+            with self._lock:
+                self.live.extend((client, upstream))
+
+        def pump(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while data := src.recv(65536):
+                    dst.sendall(data)
+            except OSError:
+                pass
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+        t.start()
+        pump(client, upstream)
+        t.join(timeout=1.0)
+        for s in (client, upstream):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def down(self) -> None:
+        with self._lock:
+            self.ws_up = False
+            sockets_copy = list(self.live)
+            self.live.clear()
+        for s in sockets_copy:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def up(self) -> None:
+        with self._lock:
+            self.ws_up = True
+
+    def close(self) -> None:
+        self.down()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+
+
+def _has_alice_markers(dom: dict, storage: dict) -> bool:
+    blob = json.dumps(
+        {
+            "texts": dom["texts"],
+            "note": dom["note"],
+            "category": dom["category"],
+            "draft": dom["draft"],
+            "widget_cache": storage["sessionStorage"].get("palier-widget-state:/"),
+        },
+        ensure_ascii=False,
+    )
+    return any(m in blob for m in (SENTINEL, "SECRET_SRV_ALICE-SYN", "MANAGER_ONLY_PANEL", "Alpha"))
+
+
+def _run_s3_live_switch(browser, app_file: Path, tmp: Path, *, mode: str, reload_page: bool) -> dict:
+    label = f"s3_{mode}_{'reload' if reload_page else 'noreload'}"
+    oracle = tmp / f"{label}.jsonl"
+    jwt_secret = secrets.token_hex(32) if mode == "jwt" else None
+    proxy_secret = secrets.token_hex(32) if mode == "headers" else None
+    with _run_server(app_file, oracle, auth_mode=mode, jwt_secret=jwt_secret, proxy_secret=proxy_secret, ttl_s=30) as (_direct_url, port):
+        proxy = _LoopbackProxy(port)
+        base_url = f"http://127.0.0.1:{proxy.port}"
+        ctx = _make_context(browser)
+        try:
+            page = ctx.new_page()
+            rec = _new_record()
+            _attach_ws_recorder(page, rec)
+            if mode == "jwt":
+                _set_actor(ctx, base_url, "alice-syn", ["manager"], jwt_secret)
+            else:
+                proxy.headers = {"X-Palier-Proxy-Secret": proxy_secret, "X-Forwarded-User": "alice-syn", "X-Forwarded-Groups": "manager"}
+            st_alice = _setup_alice(page, base_url, oracle)
+            alice_sid = st_alice["sessionStorage"]["palier-session:/"]
+            alice_ctx = _assert_opaque_context(rec["hellos"][0], "alice-syn", "manager")
+            rec["hellos"].clear()
+            rec["ws_sent"].clear()
+            if not reload_page:
+                proxy.down()
+                page.locator("body.offline").wait_for(state="attached", timeout=5000)
+            if mode == "jwt":
+                _set_actor(ctx, base_url, "bob-syn", ["viewer"], jwt_secret)
+            else:
+                proxy.headers = {"X-Palier-Proxy-Secret": proxy_secret, "X-Forwarded-User": "bob-syn", "X-Forwarded-Groups": "viewer"}
+            if reload_page:
+                page.reload(wait_until="domcontentloaded")
+            else:
+                proxy.up()
+            _wait_calc(page, "USER:bob-syn", timeout=12.0)
+            time.sleep(0.5)
+            bob_hellos = list(rec["hellos"])
+            bob_dom = _dom_state(page)
+            bob_storage = _storage_state(page)
+            assert bob_hellos and bob_hellos[-1]["resumed"] is False
+            assert bob_hellos[-1]["sid"] != alice_sid
+            bob_ctx = _assert_opaque_context(bob_hellos[-1], "bob-syn", "viewer")
+            assert bob_ctx != alice_ctx
+            assert bob_dom["body_offline"] is False
+            assert not _has_alice_markers(bob_dom, bob_storage)
+            ev = _read_oracle(oracle)
+            bob_calcs = [e for e in ev if e["event"] == "server_calc" and e["user_id"] == "bob-syn"]
+            alice_cmds = [e for e in ev if e["event"] == "command_apply" and e["user_id"] == "alice-syn"]
+            bob_cmds = [e for e in ev if e["event"] == "command_apply" and e["user_id"] == "bob-syn"]
+            assert bob_calcs and all(e["note"] == "" and e["category"] == "All" for e in bob_calcs)
+            assert len(alice_cmds) == 1 and len(bob_cmds) == 0 and not rec["pageerrors"]
+
+            # Return check in no-reload mode: Bob's post-switch typing must never reach Alice.
+            if not reload_page:
+                bob_note = page.locator('[data-id="k:note"] input')
+                bob_note.fill("BOB_AFTER_SWITCH")
+                bob_note.press("Enter")
+                _wait_calc(page, "note=BOB_AFTER_SWITCH", timeout=8.0)
+                rec["hellos"].clear()
+                proxy.down()
+                page.locator("body.offline").wait_for(state="attached", timeout=5000)
+                if mode == "jwt":
+                    _set_actor(ctx, base_url, "alice-syn", ["manager"], jwt_secret)
+                else:
+                    proxy.headers = {"X-Palier-Proxy-Secret": proxy_secret, "X-Forwarded-User": "alice-syn", "X-Forwarded-Groups": "manager"}
+                proxy.up()
+                _wait_calc(page, "USER:alice-syn", timeout=12.0)
+                time.sleep(0.5)
+                alice_return_hellos = list(rec["hellos"])
+                assert alice_return_hellos and alice_return_hellos[-1]["resumed"] is False
+                ev_after = _read_oracle(oracle)
+                assert not any(
+                    e["event"] == "server_calc" and e["user_id"] == "alice-syn" and e["note"] == "BOB_AFTER_SWITCH"
+                    for e in ev_after
+                )
+            return {
+                "ok": True,
+                "mode": mode,
+                "reload": reload_page,
+                "fresh_sid": True,
+                "marker_leaked": False,
+                "command_count": len(alice_cmds),
+            }
+        finally:
+            ctx.close()
+            proxy.close()
+
+
 @contextmanager
 def _run_server(
     app_file: Path,
@@ -207,6 +400,7 @@ def _run_server(
     *,
     auth_mode: str = "jwt",
     jwt_secret: str | None = None,
+    proxy_secret: str | None = None,
     port: int | None = None,
     ttl_s: int = 1,
 ):
@@ -222,8 +416,14 @@ def _run_server(
     if auth_mode == "jwt":
         assert jwt_secret
         env["PALIER_JWT_SECRET"] = jwt_secret
+        env.pop("PALIER_PROXY_SECRET", None)
+    elif auth_mode == "headers":
+        assert proxy_secret
+        env["PALIER_PROXY_SECRET"] = proxy_secret
+        env.pop("PALIER_JWT_SECRET", None)
     else:
         env.pop("PALIER_JWT_SECRET", None)
+        env.pop("PALIER_PROXY_SECRET", None)
     with tempfile.TemporaryFile() as logs:
         proc = subprocess.Popen(
             [str(_server_bin()), "127.0.0.1", str(port), sys.executable, str(app_file)],
@@ -428,28 +628,38 @@ def run_suite(engine: str = "chromium") -> dict:
                     finally:
                         ctx.close()
 
-                # S3: Different user, live session -> active cross-user resume blocked, zero Bob events.
-                oracle = tmp / "s3.jsonl"
-                with _run_server(app_file, oracle, jwt_secret=secret, ttl_s=10) as (base_url, _):
+                # S3: Different user, live session -> fresh Bob session, zero Alice markers (jwt & headers, reload & no-reload).
+                results["S3a_jwt_live_reload"] = _run_s3_live_switch(browser, app_file, tmp, mode="jwt", reload_page=True)
+                results["S3b_jwt_live_no_reload"] = _run_s3_live_switch(browser, app_file, tmp, mode="jwt", reload_page=False)
+                results["S3c_headers_live_reload"] = _run_s3_live_switch(browser, app_file, tmp, mode="headers", reload_page=True)
+                results["S3d_headers_live_no_reload"] = _run_s3_live_switch(browser, app_file, tmp, mode="headers", reload_page=False)
+
+                # S3e: Same user network blip keeps sid and resumes without replaying commands.
+                oracle_blip = tmp / "s3e.jsonl"
+                with _run_server(app_file, oracle_blip, jwt_secret=secret, ttl_s=30) as (_, port_blip):
+                    proxy_blip = _LoopbackProxy(port_blip)
+                    base_blip = f"http://127.0.0.1:{proxy_blip.port}"
                     ctx = _make_context(browser)
                     try:
-                        _set_actor(ctx, base_url, "alice-syn", ["manager"], secret)
+                        _set_actor(ctx, base_blip, "alice-syn", ["manager"], secret)
                         page = ctx.new_page()
                         rec = _new_record()
                         _attach_ws_recorder(page, rec)
-                        _setup_alice(page, base_url, oracle)
+                        st_before = _setup_alice(page, base_blip, oracle_blip)
+                        alice_sid = st_before["sessionStorage"]["palier-session:/"]
                         rec["hellos"].clear()
-                        rec["ws_sent"].clear()
-                        _set_actor(ctx, base_url, "bob-syn", ["viewer"], secret)
-                        page.reload(wait_until="domcontentloaded")
-                        time.sleep(1.5)
-                        dom = _dom_state(page)
-                        bob_events = [e for e in _read_oracle(oracle) if e.get("user_id") == "bob-syn"]
-                        assert not rec["hellos"] and not rec["ws_sent"] and not bob_events
-                        assert dom["body_offline"] is True and not rec["pageerrors"]
-                        results["S3_diff_user_live_reload"] = {"ok": True, "ws_attempts": len(rec["ws_urls"])}
+                        proxy_blip.down()
+                        page.locator("body.offline").wait_for(state="attached", timeout=5000)
+                        proxy_blip.up()
+                        page.locator("body:not(.offline)").wait_for(state="attached", timeout=8000)
+                        time.sleep(0.3)
+                        assert rec["hellos"] and rec["hellos"][-1]["sid"] == alice_sid and rec["hellos"][-1]["resumed"] is True
+                        assert _storage_state(page)["sessionStorage"]["palier-session:/"] == alice_sid
+                        assert len([e for e in _read_oracle(oracle_blip) if e["event"] == "command_apply"]) == 1
+                        results["S3e_same_user_blip_keeps_sid"] = {"ok": True, "sid_preserved": True}
                     finally:
                         ctx.close()
+                        proxy_blip.close()
 
                 # S4: Different user, expired session -> NO replay in DOM or server calc.
                 oracle = tmp / "s4.jsonl"

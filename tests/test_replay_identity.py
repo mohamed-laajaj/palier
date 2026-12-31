@@ -333,10 +333,11 @@ globalThis.sessionStorage = sessionStore;
 globalThis.localStorage = localStore;
 
 const fetchCalls = [];
-globalThis.fetch = async (url, init) => {
-  fetchCalls.push({ url: String(url), method: init?.method ?? "GET" });
-  return { ok: true, status: 200, async json() { return { id: "fake-upload-receipt" }; } };
+let fetchHandler = async (url, init) => {
+  fetchCalls.push({ url: String(url), method: init?.method ?? "GET", headers: init?.headers ?? {}, cache: init?.cache ?? null, credentials: init?.credentials ?? null });
+  return { ok: true, status: 200, headers: new Headers(), async json() { return { id: "fake-upload-receipt" }; } };
 };
+globalThis.fetch = (url, init) => fetchHandler(url, init);
 const sockets = [];
 class FakeWebSocket {
   static OPEN = 1;
@@ -348,9 +349,9 @@ class FakeWebSocket {
     sockets.push(this);
   }
   send(data) { this.sent.push(JSON.parse(data)); }
-  close() {
+  close(event) {
     this.readyState = FakeWebSocket.CLOSED;
-    this.onclose?.();
+    this.onclose?.(event);
   }
   recv(obj) { this.onmessage?.({ data: JSON.stringify(obj) }); }
 }
@@ -1081,6 +1082,145 @@ if (scenario === "first_write_refused") {
   assert.deepEqual(last.sent.map(m => m["k:note"]), ["12"]);
 }
 
+if (scenario === "interrupted_restart_keeps_url_edit" || scenario === "interrupted_restart_back_beats_url_edit") {
+  const wentBack = scenario === "interrupted_restart_back_beats_url_edit", fresh = "2".repeat(32);
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), false, CTX_A);
+  snap(ws1, "g1", 1, [regionEl("Nord")]);
+  ws1.recv({ op: "query", params: { region: ["Nord"] } });
+  ws1.close();
+  const select = main.children.find(n => n.dataset.id === "k:region").querySelector("select");
+  select.value = "Sud";
+  select.dispatch("change");
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  hello(ws2, fresh, false, CTX_A);
+  // The same document drops again while the field is missing from the screen.
+  ws2.recv({ op: "snapshot", elements: [], page: null, query: null, run: { busy: true, native: stamp("g2", 0) } });
+  ws2.close();
+  if (wentBack) {
+    history.replaceState(null, "", "/?region=Est");
+    for (const fn of listeners.get("popstate") ?? []) fn({});
+  }
+  flushTimersMin(250);
+  const ws3 = sockets.at(-1);
+  hello(ws3, fresh, true, CTX_A);
+  snap(ws3, "g2", 1, [regionEl(wentBack ? "Est" : "Nord")]);
+  assert.deepEqual(ws3.sent.map(m => m["k:region"]), wentBack ? [] : ["Sud"]);
+}
+
+if (scenario === "foreign_session_check_purges_and_restarts_fresh") {
+  fetchHandler = async (url, init) => {
+    fetchCalls.push({ url: String(url), ...init });
+    return { ok: false, status: 403, headers: new Headers({ "X-Palier-Session-Mismatch": "1" }) };
+  };
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), false, CTX_A);
+  snap(ws1, "g1", 1, [noteEl("ALICE"), formEl(), draftInputEl(), draftSubmitEl()]);
+  findInput("k:draft_note").value = "ALICE_DRAFT";
+  findInput("k:draft_note").dispatch("input");
+  ws1.close({ code: 1006, wasClean: false });
+  await new Promise(r => setImmediate(r));
+  flushTimers(10);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].url, "/session-check");
+  assert.equal(fetchCalls[0].mode, "same-origin");
+  assert.equal(fetchCalls[0].redirect, "error");
+  assert.equal(fetchCalls[0].headers["X-Palier-Session"], "1".repeat(32));
+  assert.equal(fetchCalls[0].cache, "no-store");
+  assert.equal(fetchCalls[0].credentials, "same-origin");
+  assert.equal(sessionStore.getItem(SESSION_KEY), null);
+  assert.equal(sessionStore.getItem(CACHE_KEY), null);
+  assert.equal(sessionStore.getItem(CTX_KEY), null);
+  assert.equal(main.children.length, 0);
+  const ws2 = sockets.at(-1);
+  assert.notEqual(ws2, ws1);
+  assert.equal(new URL(ws2.url).searchParams.get("sid"), null);
+  hello(ws2, "2".repeat(32), false, CTX_B);
+  snap(ws2, "g2", 1, [noteEl(""), formEl(), draftInputEl(), draftSubmitEl()]);
+  assert.deepEqual(ws2.sent, []);
+  findSubmit("submit_draft").dispatch("click");
+  assert.deepEqual(ws2.sent[0]["submit_draft"], {});
+}
+
+if (scenario === "non_mismatch_close_keeps_sid") {
+  const responses = [
+    async () => ({ ok: false, status: 204, headers: new Headers() }),
+    async () => ({ ok: false, status: 503, headers: new Headers() }),
+    async () => ({ ok: false, status: 403, headers: new Headers() }),
+    async () => ({ ok: false, status: 401, headers: new Headers() }),
+    async () => { throw new Error("network down"); },
+  ];
+  let idx = 0;
+  fetchHandler = async (url, init) => {
+    fetchCalls.push({ url: String(url), method: init?.method ?? "GET" });
+    return responses[idx++]();
+  };
+  await import(appUrl);
+  const session = "1".repeat(32);
+  hello(sockets.at(-1), session, false, CTX_A);
+  snap(sockets.at(-1), "g1", 1, [noteEl("KEEP")]);
+  // Normal close 1000 never calls session-check.
+  sockets.at(-1).close({ code: 1000, wasClean: true });
+  flushTimersMin(250);
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(sessionStore.getItem(SESSION_KEY), session);
+  for (let i = 0; i < responses.length; i++) {
+    sockets.at(-1).close({ code: 1006, wasClean: false });
+    await new Promise(r => setImmediate(r));
+    flushTimersMin(250);
+    assert.equal(sessionStore.getItem(SESSION_KEY), session);
+    assert.equal(new URL(sockets.at(-1).url).searchParams.get("sid"), session);
+  }
+  assert.equal(fetchCalls.length, responses.length);
+}
+
+if (scenario === "restart_drops_disappeared_committed_option") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  sessionStore.setItem(CACHE_KEY, JSON.stringify({ "k:choice": "Beta", "k:note": "KEEP_ME" }));
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "2".repeat(32), false, CTX_A);
+  const choiceEl = { id: "k:choice", parent: "main", order: [1], kind: "selectbox", widget: true, props: { label: "Choice", options: ["Alpha", "Gamma"], value: "Alpha", disabled: false } };
+  snap(ws, "g2", 1, [noteEl(""), choiceEl]);
+  assert.deepEqual(ws.sent.map(m => [m["k:choice"], m["k:note"]]), [[undefined, "KEEP_ME"]]);
+  assert.ok(toasts.children.length >= 1);
+  assert.equal(JSON.parse(sessionStore.getItem(CACHE_KEY))["k:choice"], "Alpha");
+}
+
+if (scenario === "missing_receipt_preserves_replayable_inflight_not_action") {
+  await import(appUrl);
+  const ws1 = sockets.at(-1), session = "1".repeat(32);
+  hello(ws1, session, false, CTX_A);
+  snap(ws1, "g1", 1, [noteEl("A"), formEl(), draftInputEl(), draftSubmitEl()]);
+  // Purely replayable edit in flight receives an unacknowledged commit (event: null).
+  const noteIn = findInput("k:note");
+  noteIn.value = "B";
+  noteIn.dispatch("change");
+  assert.deepEqual(ws1.sent.map(m => m["k:note"]), ["B"]);
+  ws1.recv({ op: "run", run: { busy: true, native: stamp("g1", 1) } });
+  ws1.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 2), base: 1, event: null } } });
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  hello(ws2, session, true, CTX_A);
+  snap(ws2, "g1", 2, [noteEl("A"), formEl(), draftInputEl(), draftSubmitEl()]);
+  assert.deepEqual(ws2.sent.map(m => m["k:note"]), ["B"]);
+  runDone(ws2, "g1", 3, 2, ws2.sent[0].__palier_event__.id);
+  // An action whose receipt is missing must never be retried.
+  findSubmit("submit_draft").dispatch("click");
+  assert.equal(ws2.sent.length, 2);
+  ws2.recv({ op: "run", run: { busy: true, native: stamp("g1", 3) } });
+  ws2.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 4), base: 3, event: null } } });
+  flushTimersMin(250);
+  const ws3 = sockets.at(-1);
+  hello(ws3, session, true, CTX_A);
+  snap(ws3, "g1", 4, [noteEl("B"), formEl(), draftInputEl(), draftSubmitEl()]);
+  assert.deepEqual(ws3.sent, []);
+}
+
 if (scenario === "storage_disabled") {
   await import(appUrl);
   const ws1 = sockets.at(-1);
@@ -1137,6 +1277,12 @@ def _run_node(scenario: str) -> None:
         "queued_url_edit_survives_drop",
         "interrupted_reload_keeps_edit",
         "interrupted_restart_keeps_edit",
+        "interrupted_restart_keeps_url_edit",
+        "interrupted_restart_back_beats_url_edit",
+        "foreign_session_check_purges_and_restarts_fresh",
+        "non_mismatch_close_keeps_sid",
+        "restart_drops_disappeared_committed_option",
+        "missing_receipt_preserves_replayable_inflight_not_action",
         "navigation_during_handshake",
         "back_beats_queued_url_edit",
         "back_and_forward_restores_field",

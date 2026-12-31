@@ -582,6 +582,30 @@ if (scenario === "current_url_beats_offline_edit") {
   assert.deepEqual(ws2.sent, [], "current URL must beat an offline url_bound edit");
 }
 
+if (scenario === "same_context_keeps_offline_url_edit") {
+  sessionStore.setItem(SESSION_KEY, "1".repeat(32));
+  sessionStore.setItem(CTX_KEY, CTX_A);
+  await import(appUrl);
+  const ws1 = sockets.at(-1);
+  hello(ws1, "1".repeat(32), false, CTX_A);
+  snap(ws1, "g1", 1, [regionEl("Nord")]);
+  ws1.recv({ op: "query", params: { region: ["Nord"] } }); // the server publishes url= fields
+  ws1.close();
+  const select = main.children.find(n => n.dataset.id === "k:region").querySelector("select");
+  select.value = "Sud";
+  select.dispatch("change");
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  assert.equal(new URL(ws2.url).searchParams.get("region"), "Nord");
+  hello(ws2, "2".repeat(32), false, CTX_A);
+  // A fresh worker starts with an empty, unfinished snapshot.
+  ws2.recv({ op: "snapshot", elements: [], page: null, query: null, run: null });
+  ws2.recv({ op: "run", run: { busy: true, native: stamp("g2", 0) } });
+  ws2.recv({ op: "set", ...regionEl("Nord") });
+  ws2.recv({ op: "run", run: { busy: false, native: { ...stamp("g2", 1), base: 0 } } });
+  assert.deepEqual(ws2.sent.map(m => m["k:region"]), ["Sud"], "an offline URL edit without navigation must survive");
+}
+
 if (scenario === "same_account_slider_remount_preserves_last_value") {
   sessionStore.setItem(SESSION_KEY, "1".repeat(32));
   sessionStore.setItem(CTX_KEY, CTX_A);
@@ -853,6 +877,7 @@ def _run_node(scenario: str) -> None:
         "same_context_drops_incompatible_queued_outgoing",
         "same_context_resync_preserves_outgoing_only",
         "current_url_beats_offline_edit",
+        "same_context_keeps_offline_url_edit",
         "same_account_slider_remount_preserves_last_value",
         "diff_context_blocks_delayed_slider_tick",
         "diff_context_purges_all_vectors",

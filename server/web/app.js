@@ -26,6 +26,7 @@ let retry = 0;
 let needsStateReplay = false;
 let restoreUnsent = false;
 const unsent = {};
+const offlineContracts = new Map();
 const REPLAYABLE = new Set(["selectbox", "multiselect", "slider", "number_input", "toggle", "text_input", "date_input", "text_area", "date_range"]);
 
 function validReplayContext(value) {
@@ -55,14 +56,17 @@ function savedWidgetState() {
 }
 
 function canRestore(entry) {
-  // URL fields are restored by the server from the current link.
+  // URL fields may be queued in memory, but must never override a link on page load.
   return canReplay(entry) && !entry.data.props.url_bound;
 }
 
 function preserveReplayable(values) {
   if (!contextVerified || !values) return;
   for (const [id, value] of Object.entries(values)) {
-    if (canRestore(elements.get(id)) && !Object.hasOwn(unsent, id)) unsent[id] = value;
+    if (canReplay(elements.get(id)) && !Object.hasOwn(unsent, id)) {
+      unsent[id] = value;
+      offlineContracts.set(id, editContract(elements.get(id).data));
+    }
   }
 }
 
@@ -76,9 +80,18 @@ function editContract({kind, props}) {
 }
 
 function acceptsPending(entry, value, contract) {
-  if (!canRestore(entry) || editContract(entry.data) !== contract) return false;
+  if (!canReplay(entry) || editContract(entry.data) !== contract) return false;
   const options = entry.data.props.options;
   return !Array.isArray(options) || [value].flat().every(item => options.includes(item));
+}
+
+function dropObsoleteEdits() {
+  for (const [id, value] of Object.entries(unsent)) {
+    const entry = elements.get(id);
+    if (!acceptsPending(entry, value, offlineContracts.get(id)) ||
+        JSON.stringify(entry.data.props.value) === JSON.stringify(value)) delete unsent[id];
+  }
+  offlineContracts.clear();
 }
 
 function storeWidgetState(saved) {
@@ -114,6 +127,7 @@ function purgeIdentityState(nextContext = null) {
   contextEpoch++;
   contextVerified = false;
   needsStateReplay = restoreUnsent = false;
+  offlineContracts.clear();
   for (const id of Object.keys(unsent)) delete unsent[id];
   drafts.clear();
   views.reset(null);
@@ -990,7 +1004,13 @@ function replayWhenReady(info) {
   const restart = needsStateReplay;
   const reload = restoreUnsent;
   needsStateReplay = restoreUnsent = false;
-  if (!Object.keys(saved).length) return;
+  // A fresh worker can start with an empty, unfinished snapshot. Validate
+  // offline edits only once the real controls and their contracts are back.
+  if (restart) dropObsoleteEdits();
+  if (!Object.keys(saved).length) {
+    if (restart) flush();
+    return;
+  }
   for (const [id, value] of Object.entries(saved)) {
     if (id === PENDING_EDITS || Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) continue;
     const entry = elements.get(id);
@@ -1027,6 +1047,7 @@ addEventListener("popstate", () => {
   // Changing just the page fragment must not send a second, competing filter transaction.
   if (!filtersReady || filterSearch === location.search) return;
   if (nativeUnavailable()) {
+    filterSearch = location.search;
     for (const id of Object.keys(unsent)) {
       if (elements.get(id)?.data.props.url_bound) delete unsent[id];
     }
@@ -1060,8 +1081,8 @@ const receive = {
     // identity continuity is proven (`sameContext`). Never replay actions.
     needsStateReplay = hadPrior && sameContext && message.resumed === false;
     if (needsStateReplay) {
-      // Only non-URL filter state is meaningful across a restart. Never replay actions or override the URL.
-      for (const id of Object.keys(unsent)) if (!canRestore(elements.get(id))) delete unsent[id];
+      // A newer history entry wins. An edit with no navigation remains valid.
+      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
     }
   },
   snapshot(message) {
@@ -1069,17 +1090,12 @@ const receive = {
     syncFilters(message.query, true);
     const kept = new Set(message.elements.map((e) => e.id));
     for (const id of [...elements.keys()]) if (!kept.has(id)) {
-      delete unsent[id];
+      if (!needsStateReplay) delete unsent[id];
       remove(id);
     }
     page(message.page);
     message.elements.forEach(set);
-    for (const id of Object.keys(unsent)) {
-      const entry = elements.get(id);
-      if (!canRestore(entry) || JSON.stringify(entry.data.props.value) === JSON.stringify(unsent[id])) {
-        delete unsent[id];
-      }
-    }
+    if (!needsStateReplay) dropObsoleteEdits();
     for (const { view } of elements.values()) view.reconnect?.();
     run(message.run);
     replayWhenReady(message.run);
@@ -1107,6 +1123,7 @@ function send(id, value) {
     return false;
   }
   unsent[id] = value;
+  if (nativeUnavailable()) offlineContracts.set(id, editContract(elements.get(id).data));
   const accepted = flush();
   if (accepted !== false) rememberWidgetValue(id, value);
   return accepted;
@@ -1134,6 +1151,13 @@ function setOffline(offline) {
 }
 
 function connect() {
+  // History.replaceState may also change the address without a popstate.
+  if (filterSearch !== location.search) {
+    for (const id of Object.keys(unsent)) {
+      if (elements.get(id)?.data.props.url_bound) delete unsent[id];
+    }
+    filterSearch = location.search;
+  }
   const scheme = location.protocol === "https:" ? "wss" : "ws";
   const params = new URLSearchParams(location.search);
   if (sid) params.set("sid", sid);
@@ -1165,7 +1189,7 @@ function connect() {
     conversations.disconnect();
     if (views.current) {
       preserveReplayable(views.outgoing[0]);
-      for (const id of Object.keys(unsent)) if (!canRestore(elements.get(id))) delete unsent[id];
+      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
       views.reset(null);
     }
     setOffline(true);

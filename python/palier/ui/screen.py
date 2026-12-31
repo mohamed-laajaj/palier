@@ -101,6 +101,8 @@ class Screen:
         self.bindings: dict[State[Any], list[tuple[Owner, Callable[[Any], Any]]]] = {}
         self.bound_defaults: list[Control] = []
         self._dirty: dict[str, Callable[[], Props]] = {}
+        self._invalidators: dict[str, Callable[[], None]] = {}
+        self._url_states: set[State[Any]] = set()
         self._tables: dict[str, str] = {}
         self.results: dict[str, Any] = {}
         self.renew: dict[str, Callable[[], None]] = {}
@@ -198,6 +200,7 @@ class Screen:
     def _remove(self, ident: str) -> None:
         self.ids.discard(ident)
         self._dirty.pop(ident, None)
+        self._invalidators.pop(ident, None)
         table_ref = self._tables.pop(ident, "")
         self.renew.pop(ident, None)
         self.table_roots.pop(ident, None)
@@ -339,6 +342,7 @@ class Screen:
         def invalidate() -> None:
             self._dirty[ident] = materialize
 
+        self._invalidators[ident] = invalidate
         invalidate()
         # The scheduler defers the first pull until all siblings have declared
         # their domains and measures, just as on a later remount.
@@ -361,7 +365,15 @@ class Screen:
             yield {"op": "page", **self.page}
             self.page = None
         # A leaf bound to several signals is serialized once, after the batch.
+        # Keep url_bound accurate on sibling controls sharing a State when a
+        # URL binding is mounted or removed dynamically.
         url_states = {ctrl.state for ctrl, _ in self.urls.fields.values()}
+        changed_url_states = url_states ^ self._url_states
+        if changed_url_states:
+            for ident, ctrl in self.controls.items():
+                if ctrl.state in changed_url_states and ident in self._published and ident not in self._dirty:
+                    self._invalidators[ident]()
+            self._url_states = url_states
         for ident, materialize in self._dirty.items():
             op = materialize()
             if ident in self.controls and self.controls[ident].state in url_states:
@@ -441,6 +453,8 @@ class Screen:
                 step(self.chat.jobs.close)
                 step(self.chat.jobs._release_lease)
             self.controls.clear()
+            self._invalidators.clear()
+            self._url_states.clear()
             self.owners.clear()
             self.commands.clear()
             self.bindings.clear()

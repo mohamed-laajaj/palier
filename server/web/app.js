@@ -174,6 +174,7 @@ function purgeIdentityState(nextContext = null) {
   contextEpoch++;
   contextVerified = false;
   needsStateReplay = restoreUnsent = false;
+  historyIntent = null;
   offlineContracts.clear();
   for (const id of Object.keys(unsent)) delete unsent[id];
   drafts.clear();

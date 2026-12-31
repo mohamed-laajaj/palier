@@ -26,6 +26,14 @@ class _Navigation(dict[State[Any], Any]):
     """A filter edited after Back owns the address, even if it restores the last commit."""
 
 
+class _HistoryNavigation(dict[State[Any], Any]):
+    """Back/Forward without a URL-linked edit: browser history keeps ownership of the URL."""
+
+    def __init__(self, values: dict[State[Any], Any], raw: Props) -> None:
+        super().__init__(values)
+        self.raw = raw
+
+
 @contextmanager
 def _view_commit(screen: Screen, *, delivering: bool = False) -> Iterator[None]:
     """Any entry point can wake an application formula, not just an input."""
@@ -94,6 +102,7 @@ class ReactiveSession:
         self._restore = restore if isinstance(restore, dict) else {}
         self._query = query or {}
         self._sent_query: Props = {}
+        self._history_params: Props | None = None
         self._retired: set[str] = set()
         self._intents: dict[str, None] = {}
         self._archives: list[str] = []
@@ -221,8 +230,13 @@ class ReactiveSession:
             if screen.jobs.paused:
                 screen.jobs.resume()
         # A provisional snapshot deliberately omits the previous URL. Publish
-        # canonical values even when the link needed no changes.
-        self._flush(sync_url=True)
+        # canonical values even when the link needed no changes, unless the
+        # browser is still sitting on the navigated history entry.
+        if query == self._history_params:
+            self._flush(sync_url=False)
+        else:
+            self._history_params = None
+            self._flush(sync_url=True)
 
     def pause(self) -> None:
         if self.screen and self.pending:
@@ -338,22 +352,34 @@ class ReactiveSession:
         linked = {control.state for control, _ in self.screen.urls.fields.values()}
         if linked & changes.keys():
             return _Navigation(merged)
-        return merged
+        return _HistoryNavigation(merged, values["__palier_popstate__"])
 
     def update(self, changes: Changes) -> None:
         if self.screen is None:
             raise RuntimeError("The session is not mounted.")
         screen = self.screen
+        sync_url = isinstance(changes, _Navigation)
         with _view_commit(screen):
             if callable(changes):
+                # Compare encoded URL values, never application objects.
+                before = screen.urls.params() if self._history_params is not None else None
                 changes()
+                if before is not None and screen.urls.params() != before:
+                    self._history_params = None
             else:
+                if isinstance(changes, _HistoryNavigation):
+                    self._history_params = changes.raw
+                elif sync_url or (self._history_params is not None and any(
+                    control.state in changes for control, _ in screen.urls.fields.values()
+                )):
+                    self._history_params = None
+                    sync_url = True
                 with screen.runtime.batch():
                     if screen.jobs.paused:
                         screen.jobs.resume()
                     for state, value in {**screen.changed_files(), **changes}.items():
                         state.set(value)
-        self._flush(sync_url=isinstance(changes, _Navigation))
+        self._flush(sync_url=sync_url)
 
     def _flush(self, *, sync_url: bool = False) -> None:
         screen = self.screen
@@ -420,7 +446,16 @@ class ReactiveSession:
             screen.runtime.work.worker_bytes += self._emit({"op": "del", "id": ident}) or 0
         self._retired.clear()
         query = screen.urls.params()
-        if query != self._sent_query or (sync_url and screen.urls.fields):
+        history = self._history_params
+        if history is not None and not sync_url:
+            # Back/Forward can predate a field, including one mounted by a
+            # later query. Publishing its default would truncate Forward.
+            present = {k: v for k, v in query.items() if k in history}
+            previous = {k: v for k, v in self._sent_query.items() if k in history}
+            if present != previous and all(history[k] == v for k, v in present.items()):
+                self._emit({"op": "query", "params": {**{k: [] for k in previous}, **present}})
+            self._sent_query = self._query = present
+        elif query != self._sent_query or (sync_url and screen.urls.fields):
             self._emit({"op": "query", "params": {**{k: [] for k in self._sent_query}, **query}})
             self._sent_query = query
             self._query = query
@@ -446,6 +481,7 @@ class ReactiveSession:
         return self.screen.recovery.save() if self.screen else {}
 
     def reload(self, program: Program) -> None:
+        self._history_params = None
         if self.screen is not None:
             self._restore = self.checkpoint()
             self._retired.update(self.screen.ids)

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib
+import importlib.machinery
 import json
 import os
 import queue
@@ -11,7 +14,9 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from types import CodeType
 from typing import Any, BinaryIO
+from weakref import WeakSet
 
 from .dataset.parquet import source_revision as _file_revision
 from .diagnostics import Journal, claim, observing, report, without_frames
@@ -362,17 +367,113 @@ def is_local_project_file(path: Path, project_root: Path) -> bool:
     return path.suffix == ".py" and path.is_file() and _project_path(path, project_root)
 
 
+_Revision = tuple[int, ...] | tuple[int, int, bytes] | None
+
+
+def _is_local_py(path: Path, project_root: Path) -> bool:
+    return path.suffix == ".py" and _project_path(path, project_root)
+
+
+def _source_revision(path: Path) -> _Revision:
+    """Stat-based revision for watched Python sources; uses a bounded digest if st_ino == 0."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if st.st_ino != 0:
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    if st.st_size <= 256 * 1024:
+        try:
+            return st.st_size, st.st_mtime_ns, hashlib.blake2b(path.read_bytes(), digest_size=16).digest()
+        except OSError:
+            return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+class _LiveSource(importlib.machinery.SourceFileLoader):
+    """Load watched source even when size and mtime match a stale .pyc."""
+
+    def get_code(self, fullname: str) -> CodeType:
+        return self.source_to_code(self.get_data(self.path), self.path)
+
+
+class _ImportWatcher:
+    """Record on-disk revisions of local project modules at import time, before the first poll."""
+
+    def __init__(self) -> None:
+        self._workers: WeakSet[Worker] = WeakSet()
+        self._lock = threading.Lock()
+        self._local = threading.local()
+
+    def register(self, worker: Worker) -> None:
+        with self._lock:
+            self._workers.add(worker)
+            if self not in sys.meta_path:
+                try:
+                    idx = sys.meta_path.index(importlib.machinery.PathFinder)
+                except ValueError:
+                    idx = len(sys.meta_path)
+                sys.meta_path.insert(idx, self)
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if getattr(self._local, "active", False):
+            return None
+        with self._lock:
+            if not self._workers:
+                return None
+            workers = list(self._workers)
+        self._local.active = True
+        try:
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        finally:
+            self._local.active = False
+        if spec is None or not spec.has_location or not spec.origin or not spec.origin.endswith(".py"):
+            return spec
+        abs_path = Path(os.path.abspath(spec.origin))
+        rev: _Revision = None
+        loaded = False
+        for worker in workers:
+            if worker.watching and is_local_project_file(abs_path, worker._watch_root):
+                if not loaded:
+                    rev = _source_revision(abs_path)
+                    loaded = True
+                worker._record_import(abs_path, rev)
+        if loaded and type(spec.loader) is importlib.machinery.SourceFileLoader:
+            spec.loader = _LiveSource(fullname, spec.origin)
+        return spec
+
+
+_IMPORT_WATCHER = _ImportWatcher()
+
+
 class Worker:
     def __init__(self, path: Path, pipe: Pipe):
         self.path, self.pipe = path, pipe
         self.watching = env_bool("PALIER_WATCH", default=True)
         self.telemetry_log = env_str("PALIER_TELEMETRY_LOG")
         self.journal = None if env_bool("PALIER_ISOLATED_CHILD") else Journal()
+        self._watch_root = self.path.parent.resolve()
+        self._module_paths: dict[str, tuple[str, Path | None]] = {}
+        self._watch_lock = threading.Lock()
+        self._imported_revisions: dict[Path, _Revision] = {}
+        self._absent_modules: set[Path] = set()
         self._extra_watched: dict[Path, tuple[int, ...] | None] = {}
         self.runners: dict[str, Runner] = {}
         self._restarting = threading.Lock()
         self._async_worker = WorkerLoop()
+        self._entry_revision = _source_revision(self.path)
         self.program = Program.load(path, worker=self._async_worker)
+        if self.watching:
+            _IMPORT_WATCHER.register(self)
+
+    def _record_import(self, path: Path, revision: _Revision) -> None:
+        with self._watch_lock:
+            self._imported_revisions[path] = revision
+            self._absent_modules.discard(path)
+
+    def _snapshot_imported(self) -> list[tuple[Path, _Revision]]:
+        with self._watch_lock:
+            return list(self._imported_revisions.items())
 
     def watch_file(self, path: Path) -> None:
         if not self.watching:
@@ -388,6 +489,16 @@ class Worker:
         """A new revision owns a fresh query broker and a new tree per session."""
         with self._restarting:
             self._evict_local_modules()
+            self._module_paths.clear()
+            with self._watch_lock:
+                self._absent_modules.update(self._imported_revisions)
+                self._absent_modules = {p for p in self._absent_modules if not p.is_file()}
+                self._imported_revisions.clear()
+            self._entry_revision = _source_revision(self.path)
+            # Adopt the current inputs before remounting. Otherwise an edit
+            # to a watched data file would keep triggering the same reload.
+            for path in list(self._extra_watched):
+                self._extra_watched[path] = _file_revision(path)
             try:
                 self.program = Program.load(self.path, worker=self._async_worker)
             except (ValueError, OSError) as exc:
@@ -472,20 +583,16 @@ class Worker:
                 })
                 runner.pipe.send({"op": "run", "sid": sid, "busy": False, "rejected": "queue_full"})
 
-    def _watched_snapshot(self) -> dict[Path, int | tuple[int, ...] | None]:
+    def _watched_snapshot(self) -> dict[Path, int | _Revision]:
         """Track the project config, script, themes and local imports."""
         # Cache negative lookups too: almost all modules live in the venv.
         # Do not keep module objects alive, or accumulate unloaded names.
-        if not hasattr(self, "_watch_root"):
-            self._watch_root = self.path.parent.resolve()
-            self._module_paths: dict[str, tuple[str, Path | None]] = {}
         root = self._watch_root
         config = root / "palier.toml"
-        files: dict[Path, int | tuple[int, ...] | None] = {}
-        try:
-            files[self.path] = self.path.stat().st_mtime_ns
-        except OSError:
-            pass
+        files: dict[Path, int | _Revision] = {}
+        entry_rev = _source_revision(self.path)
+        if entry_rev is not None:
+            files[self.path] = entry_rev
         for candidate in list(self._extra_watched):
             # Same replacement detection as named sources, including a file
             # created after the first unsuccessful mount.
@@ -526,19 +633,25 @@ class Worker:
             else:
                 path = cached[1]
             if path is not None:
-                files[path] = _file_revision(path)
+                files[path] = _source_revision(path)
+        # Failed imports are removed from sys.modules, including syntax errors.
+        with self._watch_lock:
+            missing = (self._absent_modules | self._imported_revisions.keys()) - files.keys()
+        for path in missing:
+            files[path] = _source_revision(path)
         return files
 
     def _evict_local_modules(self) -> None:
-        """Remove local project modules/packages from `sys.modules` so reload imports fresh code."""
+        """Evict local modules, but never delete an application-provided cache path."""
         root = self.path.parent.resolve()
         to_drop: list[str] = []
         for name, mod in list(sys.modules.items()):
             if name in ("__main__", "palier") or name.startswith("palier."):
                 continue
             mod_file = getattr(mod, "__file__", None)
-            if mod_file:
-                if is_local_project_file(Path(mod_file), root):
+            if isinstance(mod_file, str) and mod_file:
+                abs_path = Path(os.path.abspath(mod_file))
+                if _is_local_py(abs_path, root):
                     to_drop.append(name)
                 continue
             # Only namespace packages lack __file__. Never evict a shared
@@ -548,6 +661,7 @@ class Worker:
                 to_drop.append(name)
         for name in to_drop:
             sys.modules.pop(name, None)
+        importlib.invalidate_caches()
 
     def watch(self) -> None:
         """Reload every session when the script, config, or any imported local module changes on disk."""
@@ -555,8 +669,17 @@ class Worker:
             project = self.program.project
             return tuple(_file_revision(Path(project.root) / file) for _, file in project.sources)
 
-        seen = self._watched_snapshot()
-        seen.update(self._extra_watched)
+        def baseline() -> dict[Path, int | _Revision]:
+            snap = self._watched_snapshot()
+            if self._entry_revision is not None:
+                snap[self.path] = self._entry_revision
+            snap.update(self._extra_watched)
+            for path, revision in self._snapshot_imported():
+                if path in snap:
+                    snap[path] = revision
+            return snap
+
+        seen = baseline()
         inputs = revisions()
         while True:
             time.sleep(WATCH_EVERY)
@@ -564,21 +687,22 @@ class Worker:
                 now = self._watched_snapshot()
                 if not now or self.path not in now:
                     continue  # editors replace files atomically: wait for it to return
-                # A session can open and its file be replaced between two
-                # polls. Compare first sightings with the pre-read revision.
+                # Compare newly observed files and newly imported local modules
+                # against the revision actually read/imported rather than this poll's stat.
                 for path, revision in list(self._extra_watched.items()):
                     if path in now:
                         seen.setdefault(path, revision)
-                # Detect modified mtimes OR removed watched files (newly imported files just join `seen`).
-                changed = any(
-                    (p not in now) or (now[p] != mtime)
-                    for p, mtime in seen.items()
-                )
+                for path, imported_rev in self._snapshot_imported():
+                    if path in now:
+                        seen.setdefault(path, imported_rev)
+                changed = any(p not in now or now[p] != rev for p, rev in seen.items())
                 latest = revisions()
-                seen = now
                 if changed or inputs != latest:
                     self._restart()
+                    seen = baseline()
                     inputs = revisions()
+                else:
+                    seen = now
             except OSError:
                 continue  # editors replace files: it will be back
 

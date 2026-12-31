@@ -221,15 +221,23 @@ def test_watcher_caches_module_paths_but_detects_new_imports(tmp_path, monkeypat
     worker = Worker(source, None)
     worker._watched_snapshot()
     calls = []
+    py_reads = []
     real = Path.resolve
+    real_read = Path.read_bytes
 
     def resolve(path, *args, **kwargs):
         calls.append(path)
         return real(path, *args, **kwargs)
 
+    def read_bytes(path, *args, **kwargs):
+        if path.suffix == ".py":
+            py_reads.append(path)
+        return real_read(path, *args, **kwargs)
+
     monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
     worker._watched_snapshot()
-    assert calls == []
+    assert calls == [] and py_reads == []
     local = tmp_path / "panel.py"
     local.write_text("x = 1")
     monkeypatch.setitem(sys.modules, "_panel", SimpleNamespace(__file__=str(local)))

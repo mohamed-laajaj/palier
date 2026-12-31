@@ -188,18 +188,26 @@ def test_app_print_reaches_stderr_before_worker_exit(tmp_path, isolated):
                     break
             assert any(f.get("kind") == "text" and f["props"]["body"] == "ready" for f in frames)
             # Without closing stdin (worker still running), print() must arrive on stderr.
-            captured = []
-            deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and "LIVE_STDOUT_LINE" not in "".join(captured):
-                ready, _, _ = select.select([proc.stderr], [], [], 0.05)
-                if ready:
-                    chunk = os.read(proc.stderr.fileno(), 4096)
-                    if chunk:
-                        captured.append(chunk.decode("utf-8", "replace"))
-            assert "LIVE_STDOUT_LINE" in "".join(captured)
+            # Use a reader thread rather than select.select(), which only accepts sockets on Windows.
+            import threading
+
+            captured: list[str] = []
+            found = threading.Event()
+
+            def _drain_stderr() -> None:
+                assert proc.stderr is not None
+                while chunk := os.read(proc.stderr.fileno(), 4096):
+                    captured.append(chunk.decode("utf-8", "replace"))
+                    if "LIVE_STDOUT_LINE" in "".join(captured):
+                        found.set()
+
+            reader = threading.Thread(target=_drain_stderr, daemon=True)
+            reader.start()
+            assert found.wait(timeout=2.0), "".join(captured)
             assert proc.poll() is None
             proc.stdin.close()
             assert proc.wait(timeout=5) == 0
+            reader.join(timeout=2.0)
         finally:
             if proc.poll() is None:
                 proc.kill()

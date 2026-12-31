@@ -46,7 +46,7 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
     if proc.poll() is not None:
         return
     try:
-        if os.name == "posix":
+        if sys.platform != "win32" and os.name == "posix":
             try:
                 os.killpg(proc.pid, sig)
                 return
@@ -67,9 +67,9 @@ def _run_managed(command: list[str], env: dict[str, str]) -> int:
         len(command) == 5 and command[3] == sys.executable and command[2].isdecimal()
         and (command[0] == env.get("PALIER_SERVER") or Path(command[0]).name == SERVER)
     )
-    via_uv = os.name == "posix" and env.get("_PALIER_UV_GROUP") == "1"
+    via_uv = sys.platform != "win32" and os.name == "posix" and env.get("_PALIER_UV_GROUP") == "1"
     popen_kwargs: dict[str, Any] = {"env": env}
-    if os.name == "posix":
+    if sys.platform != "win32" and os.name == "posix":
         # A second signal to the outer CLI must reach the server too, not
         # just uv and the inner CLI. Never join an unrelated caller's group.
         nested = native and via_uv and os.getpgrp() == os.getppid()
@@ -106,7 +106,7 @@ def _run_managed(command: list[str], env: dict[str, str]) -> int:
         while True:
             try:
                 rc = proc.wait()
-                if via_uv and not native and rc < 0 and signals_received < 2:
+                if sys.platform != "win32" and via_uv and not native and rc < 0 and signals_received < 2:
                     # A killed wrapper can leave its children running.
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)

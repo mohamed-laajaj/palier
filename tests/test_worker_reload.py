@@ -95,6 +95,10 @@ def test_entry_replacement_with_preserved_mtime_and_absent_return(tmp_path: Path
         assert _body(ops) == ("new!" if "new!" in new_text else "much longer")
 
 
+@pytest.mark.skipif(
+    os.name != "posix",
+    reason="Windows NTFS st_ctime is creation time, not POSIX inode status change time",
+)
 def test_in_place_overwrite_with_restored_mtime_triggers_single_reload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

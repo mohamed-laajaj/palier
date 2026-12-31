@@ -1963,7 +1963,7 @@ def _write_text_atomic(
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(tmp_path, flags, 0o600 if existing_stat is not None else 0o666)
     try:
-        if os.name == "posix" and existing_stat is not None:
+        if sys.platform != "win32" and os.name == "posix" and existing_stat is not None:
             new = os.fstat(fd)
             if (new.st_uid, new.st_gid) != (existing_stat.st_uid, existing_stat.st_gid):
                 try:

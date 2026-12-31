@@ -90,7 +90,7 @@ class Supervisor:
 def _terminate(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
         try:
-            if os.name == "posix":
+            if sys.platform != "win32" and os.name == "posix":
                 # Only this session and its own descendants share this group.
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)

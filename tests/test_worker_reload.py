@@ -169,17 +169,24 @@ def test_oversized_source_skips_hashing_and_reloads_on_stat_change(tmp_path, mon
     pad = "#" * (worker_module._DIGEST_MAX_BYTES + 128)
     entry.write_text(f'import palier as p\np.text("big1")\n{pad}\n', encoding="utf-8")
     reads = _track_source_reads(monkeypatch, tmp_path)
+    # The compiler now reads bytes once (before: a text read invisible
+    # to this counter). No content hash or extra binary read is allowed.
+    def unexpected_hash(*args, **kwargs):
+        pytest.fail("oversized entry was hashed")
+
+    monkeypatch.setattr(worker_module, "hashlib", SimpleNamespace(blake2b=unexpected_hash))
     with _running(entry) as (worker, app, ops):
         app.run()
         assert worker._entry_revision is not None and worker._entry_revision[1] is None
         assert _drive_watch(worker, monkeypatch, [None, None]) == 0
-        assert reads == []
+        assert reads == [entry.name]
+        reads.clear()
         assert _drive_watch(
             worker,
             monkeypatch,
             [lambda: entry.write_text(f'import palier as p\np.text("big2")\n{pad}\n', encoding="utf-8"), None],
         ) == 1
-        assert _body(ops) == "big2" and reads == []
+        assert _body(ops) == "big2" and reads == [entry.name]
 
 
 def test_first_edit_and_late_view_import_detected_without_spurious_remount(
@@ -385,7 +392,8 @@ def test_watch_reconciles_save_around_compilation_without_spurious_remount(
         expected = "A" if after_load == "revert_to_a" else "B"
         assert _body(ops) == expected
         assert restarts == int(after_load == "revert_to_a")
-        assert reads == [target.name]
+        # One content check, plus a single entry compilation for a real reload.
+        assert reads == [target.name] + [entry.name] * restarts
         if source_kind == "import":
             assert not (tmp_path / "__pycache__").exists()
 

@@ -191,3 +191,58 @@ def test_markdown_export_escapes_html_blocks_unsafe_links_and_warns_images(tmp_p
     with pytest.raises(exporter.ExportScriptError, match="(?i)image"):
         exporter.export_script_to_html(script, out, strict=True)
     assert not out.exists()
+
+
+# ---------------------------------------------------------------------------
+# PAL-064: Table aria-sort and tabs/tabpanel ARIA relationships in export
+# ---------------------------------------------------------------------------
+
+
+def test_exported_table_and_tabs_have_valid_aria_structure(tmp_path):
+    source = textwrap.dedent("""
+        import palier as p
+        p.table([{"Region": "North", "Amount": 20}, {"Region": "South", "Amount": 10}])
+        t1, t2 = p.tabs(["Overview", "Detail"])
+        with t1:
+            p.text("Panel overview")
+        with t2:
+            p.text("Panel detail")
+        a, b = p.tabs(["Alpha", "Beta"], default="Beta")
+        with a:
+            p.text("Panel alpha")
+        with b:
+            p.text("Panel beta")
+        p.toggle("Archived", value=True)
+    """)
+    doc, stats = exporter.export_html(source, str(tmp_path / "app.py"), strict=True)
+    assert not stats["warnings"]
+
+    # Table headers carry scope="col" and aria-sort on <th>, never on <button>.
+    assert '<th scope="col" aria-sort="none"><button type="button" data-col="0">Region</button></th>' in doc
+    assert '<th scope="col" aria-sort="none" class="number"><button type="button" data-col="1">Amount</button></th>' in doc
+    assert "button[aria-sort" not in doc
+    assert "th[aria-sort=ascending] button::after" in doc
+    assert "th[aria-sort=descending] button::after" in doc
+    assert "data-sort-status" in doc
+
+    # Every tab and tabpanel has unique, reciprocally wired id / aria-controls / aria-labelledby.
+    tab_tags = re.findall(r'<button\b[^>]*role="tab"[^>]*>', doc)
+    panel_tags = re.findall(r'<div\b[^>]*role="tabpanel"[^>]*>', doc)
+    assert len(tab_tags) == 4 and len(panel_tags) == 4
+
+    tab_ids: list[str] = []
+    panel_ids: list[str] = []
+    for tab_tag, panel_tag in zip(tab_tags, panel_tags, strict=True):
+        tid = re.search(r'\bid="([^"]+)"', tab_tag)
+        ctrl = re.search(r'\baria-controls="([^"]+)"', tab_tag)
+        pid = re.search(r'\bid="([^"]+)"', panel_tag)
+        labelled = re.search(r'\baria-labelledby="([^"]+)"', panel_tag)
+        assert tid and ctrl and pid and labelled
+        assert ctrl.group(1) == pid.group(1)
+        assert labelled.group(1) == tid.group(1)
+        tab_ids.append(tid.group(1))
+        panel_ids.append(pid.group(1))
+    assert len(set(tab_ids)) == 4 and len(set(panel_ids)) == 4
+
+    # Static disabled toggle keeps native checkbox semantics without fake interactive switch role.
+    assert 'role="switch"' not in doc

@@ -127,8 +127,20 @@ _EXPORT_EXTRA_CSS = """
   }
   .pal-export-table thead th.number button { justify-content: flex-end; }
   .pal-export-table thead th button:hover { color: var(--text); }
-  .pal-export-table thead th button[aria-sort=ascending]::after { content: "▲"; font-size: 10px; }
-  .pal-export-table thead th button[aria-sort=descending]::after { content: "▼"; font-size: 10px; }
+  .pal-export-table thead th button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .pal-export-table thead th[aria-sort=ascending] button::after { content: "▲"; font-size: 10px; }
+  .pal-export-table thead th[aria-sort=descending] button::after { content: "▼"; font-size: 10px; }
+  .pal-sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
   .pal-export-table tbody td {
     padding: var(--sp-1-5) var(--sp-3-5);
     border-bottom: 1px solid var(--border);
@@ -222,6 +234,8 @@ _EXPORT_JS = r"""
     const countEl = wrap.querySelector("[data-table-count]");
     const searchEl = wrap.querySelector(".table-search");
     const sortButtons = Array.from(wrap.querySelectorAll("thead th button[data-col]"));
+    const sortHeaders = sortButtons.map((b) => b.closest("th"));
+    const sortStatus = wrap.querySelector("[data-sort-status]");
     if (!dataEl || !tbody) continue;
     let payload;
     try { payload = JSON.parse(dataEl.textContent || "{}"); } catch (_err) { continue; }
@@ -289,15 +303,30 @@ _EXPORT_JS = r"""
     if (searchEl) {
       searchEl.addEventListener("input", () => { query = searchEl.value; render(); });
     }
-    sortButtons.forEach((btn) => {
+    sortButtons.forEach((btn, idx) => {
       btn.addEventListener("click", () => {
         const colIdx = Number(btn.dataset.col);
         if (sortCol === colIdx) sortDir = sortDir === 1 ? -1 : (sortDir === -1 ? 0 : 1);
         else { sortCol = colIdx; sortDir = 1; }
-        sortButtons.forEach((b) => b.removeAttribute("aria-sort"));
-        if (sortDir === 1) btn.setAttribute("aria-sort", "ascending");
-        else if (sortDir === -1) btn.setAttribute("aria-sort", "descending");
+        sortHeaders.forEach((th) => { if (th) th.setAttribute("aria-sort", "none"); });
+        const th = btn.closest("th");
+        if (th) {
+          if (sortDir === 1) th.setAttribute("aria-sort", "ascending");
+          else if (sortDir === -1) th.setAttribute("aria-sort", "descending");
+        }
+        if (sortStatus) {
+          const name = (cols[colIdx] && cols[colIdx].name) || btn.textContent || "";
+          if (sortDir === 1) sortStatus.textContent = fr ? `${name} : tri croissant` : `${name}: sorted ascending`;
+          else if (sortDir === -1) sortStatus.textContent = fr ? `${name} : tri décroissant` : `${name}: sorted descending`;
+          else sortStatus.textContent = fr ? "Tri réinitialisé" : "Sort cleared";
+        }
         render();
+      });
+      btn.addEventListener("keydown", (ev) => {
+        if (ev.key === "ArrowRight") { ev.preventDefault(); sortButtons[(idx + 1) % sortButtons.length].focus(); }
+        else if (ev.key === "ArrowLeft") { ev.preventDefault(); sortButtons[(idx - 1 + sortButtons.length) % sortButtons.length].focus(); }
+        else if (ev.key === "Home") { ev.preventDefault(); sortButtons[0].focus(); }
+        else if (ev.key === "End") { ev.preventDefault(); sortButtons[sortButtons.length - 1].focus(); }
       });
     });
   }
@@ -1195,7 +1224,7 @@ def _render_table_html(
     for idx, col in enumerate(cols):
         num_cls = ' class="number"' if col["numeric"] else ""
         th_parts.append(
-            f'<th{num_cls}><button type="button" data-col="{idx}">{_escape(col["name"])}</button></th>'
+            f'<th scope="col" aria-sort="none"{num_cls}><button type="button" data-col="{idx}">{_escape(col["name"])}</button></th>'
         )
 
     body_rows: list[str] = []
@@ -1223,6 +1252,7 @@ def _render_table_html(
         f'<div class="table pal-table pal-export-table{"" if border else " borderless"}" data-table-id="{_escape(table_id)}">'
         '<div class="pal-table-bar">'
         f'<span data-table-count>{_escape(count_text)}</span>'
+        '<span class="pal-sr-only" role="status" aria-live="polite" data-sort-status></span>'
         f"{search}"
         "</div>"
         f'<div class="scroller" style="max-height:{max_h}px">'
@@ -1407,7 +1437,8 @@ def export_html(
     tables_meta: list[dict[str, Any]] = []
     chart_count = plotly_count = 0
     table_seq = 0
-    warnings = []
+    tab_seq = 0
+    warnings: list[str] = []
     locale = str(page_cfg.get("locale") or "en")
     french = locale.lower().split("-")[0] == "fr"
     css = (page_cfg.get("design_theme") or {}).get("css", "")
@@ -1415,7 +1446,7 @@ def export_html(
     numbers = pattern[1] if pattern else ("fr-FR" if french else "en-US")
 
     def render_element(elem: dict[str, Any], *, paired: bool = False) -> str:
-        nonlocal chart_count, plotly_count, table_seq
+        nonlocal chart_count, plotly_count, table_seq, tab_seq
         kind = elem["kind"]
         props = elem.get("props") or {}
         eid = elem["id"]
@@ -1601,9 +1632,14 @@ def export_html(
                 # A lazy tab's unmounted siblings have no data. Do not mount
                 # them (or submit extra SQL) or offer blank tabs offline.
                 labels, kids, active = [labels[active]], [kids[active]], 0
+            tab_seq += 1
+            prefix = f"pal-tabs-{tab_seq}"
             btn_html = "".join(
-                f'<button type="button" role="tab" aria-selected="{"true" if i == active else "false"}" '
-                f'tabindex="{"0" if i == active else "-1"}" data-tab-idx="{i}">{_render_inline_md(str(lbl))}</button>'
+                f'<button type="button" id="{prefix}-tab-{i}" role="tab" '
+                f'aria-selected="{"true" if i == active else "false"}" '
+                f'aria-controls="{prefix}-panel-{i}" '
+                f'tabindex="{"0" if i == active else "-1"}" '
+                f'data-tab-idx="{i}">{_render_inline_md(str(lbl))}</button>'
                 for i, lbl in enumerate(labels)
             )
             panel_html = []
@@ -1611,7 +1647,9 @@ def export_html(
                 tab_inner = "".join(render_element(c) for c in children_by_parent.get(tab_child["id"], []))
                 hidden_attr = "" if i == active else " hidden"
                 panel_html.append(
-                    f'<div class="stack" role="tabpanel" data-tab-panel="{i}"{hidden_attr}>{tab_inner}</div>'
+                    f'<div class="stack" id="{prefix}-panel-{i}" role="tabpanel" '
+                    f'aria-labelledby="{prefix}-tab-{i}" '
+                    f'data-tab-panel="{i}"{hidden_attr}>{tab_inner}</div>'
                 )
             return wrap_span(
                 f'<div class="tabs pal-tabs" data-pal-tabs>'

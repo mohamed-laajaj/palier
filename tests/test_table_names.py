@@ -88,10 +88,24 @@ def test_to_arrow_and_table_view_reject_colliding_keys(expr: str) -> None:
         table_view(value)
 
 
+def test_chart_can_project_unique_columns_from_a_join_with_duplicate_ids(mount):
+    _, ops = mount("""
+        import palier as p
+        import pyarrow as pa
+        joined = pa.table([[1, 2], [10, 20], ["Lyon", "Nice"], [120, 80]],
+                          names=["id", "id", "city", "amount"])
+        p.bar(joined, x="city", y="amount", key="revenue")
+    """)
+    chart = next(op for op in ops if op.get("id") == "k:revenue" and op["op"] == "set")
+    assert chart["props"]["x"] == ["Lyon", "Nice"]
+    assert chart["props"]["series"][0]["values"] == [120, 80]
+
+
 def test_arrow_and_pandas_duplicate_or_colliding_columns_fail_explicitly() -> None:
     dup_arrow = pa.table([[101], [202]], names=["1", "1"])
-    with pytest.raises(PalierError, match="unique column names"):
-        to_arrow(dup_arrow, index=False)
+    # An Arrow table already carries both columns without loss. Only the
+    # full table view needs unambiguous names for every field.
+    assert to_arrow(dup_arrow, index=False) is dup_arrow
     with pytest.raises(PalierError, match="unique column names"):
         table_view(dup_arrow)
 

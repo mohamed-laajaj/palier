@@ -59,13 +59,6 @@ def _from_records(rows: list[dict[Any, Any]] | tuple[dict[Any, Any], ...]) -> pa
 
 
 def to_arrow(value: Any, index: bool = True) -> pa.Table:
-    table = _to_arrow(value, index)
-    if len(set(table.column_names)) != table.num_columns:
-        raise PalierError("Tables need unique column names.")
-    return table
-
-
-def _to_arrow(value: Any, index: bool = True) -> pa.Table:
     if hasattr(value, "data") and hasattr(value.data, "columns") and type(value).__name__ == "Styler":
         value = value.data
     if isinstance(value, pa.Table):
@@ -158,4 +151,7 @@ def ipc_buffer(table: pa.Table) -> tuple[str, pa.Buffer]:
 
 def table_view(data: Any) -> pa.Table:
     """Expose data columns only. Selections use the declared row key, never a hidden index."""
-    return to_arrow(data, index=False)
+    table = to_arrow(data, index=False)
+    if len(set(table.column_names)) != table.num_columns:
+        raise PalierError("Tables need unique column names.")
+    return table

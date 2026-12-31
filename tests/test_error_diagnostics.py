@@ -540,7 +540,8 @@ def test_reused_exception_keeps_the_cause_of_the_committed_signal():
         runtime.close()
 
 
-def test_frozen_cause_keeps_diagnostics_but_not_the_providers_locals(monkeypatch):
+@pytest.mark.parametrize("adapters", [0, 1, 3])
+def test_frozen_cause_keeps_diagnostics_but_not_the_providers_locals(monkeypatch, adapters):
     import gc
     import weakref
 
@@ -572,10 +573,18 @@ def test_frozen_cause_keeps_diagnostics_but_not_the_providers_locals(monkeypatch
             assert isinstance(cause, LookupError) and cause.args == ("unavailable",)
             assert "in provider" in trace(failed.value).detail
 
+            def read_price(depth):
+                if not depth:
+                    return quote()
+                try:
+                    return read_price(depth - 1)
+                except ValueError as exc:
+                    raise ValueError("adapter failed") from exc
+
             @p.derived
             def invoice():
                 try:
-                    return quote()
+                    return read_price(adapters)
                 except ValueError as exc:
                     raise RuntimeError("no price") from exc
 
@@ -584,6 +593,7 @@ def test_frozen_cause_keeps_diagnostics_but_not_the_providers_locals(monkeypatch
             detail = trace(translated.value).detail
             assert detail.count("in provider") == 1
             assert "in invoice" in detail
+            assert detail.count("ValueError: adapter failed") == adapters
             gc.collect()
             assert refs[0]() is None
             assert cause.__traceback__ is None

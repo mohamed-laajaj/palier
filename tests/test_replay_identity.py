@@ -1200,3 +1200,58 @@ def test_back_to_a_link_older_than_a_field_keeps_the_history(mount):
     # The previous entry has no city. Answering it would push the entry Back has just left.
     app.update(app.prepare({"__palier_popstate__": {"region": ["Nord"]}}))
     assert not [f for f in frames if f.get("op") == "query"]
+
+
+def test_shared_state_late_url_control_syncs_url_bound_and_emits_query(mount):
+    app, frames = mount("""
+        import palier as p
+        other = p.select("Other", ["X", "Y"], url="other", key="other")
+        region = p.state("Nord")
+        p.select("Plain", ["Nord", "Sud", "Est"], bind=region, key="plain")
+        more = p.toggle("More", key="more")
+        @p.view
+        def panel():
+            if more():
+                p.select("Linked", ["Nord", "Sud", "Est"], bind=region, url="region", key="linked")
+    """)
+    plain_init = [f for f in frames if f.get("op") == "set" and f.get("id") == "k:plain"][-1]
+    assert not plain_init["props"].get("url_bound")
+    frames.clear()
+    app.update(app.prepare({"k:more": True}))
+    plain_linked = [f for f in frames if f.get("op") == "set" and f.get("id") == "k:plain"][-1]
+    assert plain_linked["props"].get("url_bound") is True
+    frames.clear()
+    app.update(app.prepare({"__palier_popstate__": {"other": ["X"]}, "k:plain": "Sud"}))
+    assert [f["params"] for f in frames if f.get("op") == "query"] == [{"other": ["X"], "region": ["Sud"]}]
+    frames.clear()
+    app.update(app.prepare({"k:more": False}))
+    plain_unlinked = [f for f in frames if f.get("op") == "set" and f.get("id") == "k:plain"][-1]
+    assert not plain_unlinked["props"].get("url_bound")
+
+
+def test_async_query_mounting_url_field_after_back_preserves_history(mount):
+    app, frames = mount("""
+        import palier as p
+        region = p.select("Region", ["Nord", "Sud", "Est"], url="region", key="region")
+        @p.query(inputs=lambda: dict(r=region()))
+        async def cities(r):
+            return ["A", "B"] if r == "Nord" else ["C", "D"]
+        @p.view
+        def panel():
+            p.select("City", cities(), url="city", key="city")
+        @p.command
+        def pick_est():
+            region.set("Est")
+        p.button("Est", command=pick_est, key="est")
+    """)
+    app.settle()
+    app.update(app.prepare({"k:region": "Sud"}))
+    app.settle()
+    assert [f["params"] for f in frames if f.get("op") == "query"][-1] == {"region": ["Sud"], "city": ["C"]}
+    frames.clear()
+    app.update(app.prepare({"__palier_popstate__": {"region": ["Nord"]}}))
+    app.settle()
+    assert not any("city" in f["params"] and f["params"]["city"] for f in frames if f.get("op") == "query")
+    frames.clear()
+    app.update(app.prepare({"k:est": True}, intent="cmd-est"))
+    assert [f["params"] for f in frames if f.get("op") == "query"][-1]["region"] == ["Est"]

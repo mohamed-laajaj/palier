@@ -24,6 +24,7 @@ try { sid = sessionStorage.getItem(SESSION_KEY); } catch { /* storage disabled *
 try { replayContext = sessionStorage.getItem(REPLAY_CONTEXT_KEY); } catch { /* storage disabled */ }
 let retry = 0;
 let needsStateReplay = false;
+let restoreUnsent = false;
 const unsent = {};
 const REPLAYABLE = new Set(["selectbox", "multiselect", "slider", "number_input", "toggle", "text_input", "date_input", "text_area", "date_range"]);
 
@@ -65,14 +66,46 @@ function preserveReplayable(values) {
   }
 }
 
-function rememberWidgetValue(id, value) {
-  if (!contextVerified || !canRestore(elements.get(id))) return;
+// A reload loses the in-memory queue, but a live session must not be
+// overwritten with already transmitted edits. Store only pending IDs and
+// their input contracts next to the values, in the same atomic storage write.
+const PENDING_EDITS = "__palier_unsent__";
+function editContract({kind, props}) {
+  return JSON.stringify([kind, Array.isArray(props.value), ...VALUE_CONSTRAINTS
+    .filter(key => key !== "options").map(key => props[key])]);
+}
+
+function acceptsPending(entry, value, contract) {
+  if (!canRestore(entry) || editContract(entry.data) !== contract) return false;
+  const options = entry.data.props.options;
+  return !Array.isArray(options) || [value].flat().every(item => options.includes(item));
+}
+
+function storeWidgetState(saved) {
   try {
-    if (sessionStorage.getItem(REPLAY_CONTEXT_KEY) !== replayContext) return;
-    const cur = savedWidgetState();
-    cur[id] = value;
-    sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(cur));
-  } catch { /* ignore storage quota */ }
+    if (!contextVerified || sessionStorage.getItem(REPLAY_CONTEXT_KEY) !== replayContext) return;
+    sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(saved));
+  } catch { /* quota or storage disabled */ }
+}
+
+function rememberWidgetValue(id, value) {
+  const entry = elements.get(id);
+  if (!contextVerified || !canRestore(entry)) return;
+  const saved = savedWidgetState();
+  saved[id] = value;
+  if (Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) {
+    saved[PENDING_EDITS] = { ...saved[PENDING_EDITS], [id]: editContract(entry.data) };
+  }
+  storeWidgetState(saved);
+}
+
+function markTransmitted(payload) {
+  if (!contextVerified) return;
+  const saved = savedWidgetState(), pending = saved[PENDING_EDITS];
+  if (!pending || typeof pending !== "object") return;
+  for (const id of Object.keys(payload)) delete pending[id];
+  if (!Object.keys(pending).length) delete saved[PENDING_EDITS];
+  storeWidgetState(saved);
 }
 
 function purgeIdentityState(nextContext = null) {
@@ -80,7 +113,7 @@ function purgeIdentityState(nextContext = null) {
   // synchronous change event from a focused input cannot emit into the next context.
   contextEpoch++;
   contextVerified = false;
-  needsStateReplay = false;
+  needsStateReplay = restoreUnsent = false;
   for (const id of Object.keys(unsent)) delete unsent[id];
   drafts.clear();
   views.reset(null);
@@ -949,26 +982,29 @@ function replayWhenReady(info) {
   if (!contextVerified) return;
   if (info?.busy !== false || info.cancelled || info.rejected) return;
   const saved = savedWidgetState();
-  if (!needsStateReplay) {
-    // Reconcile only previously edited fields. Never persist all server
-    // defaults, commands, uploads, or unsubmitted form values.
-    if (!Object.keys(saved).length) return;
-    for (const id of Object.keys(saved)) {
-      if (Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) continue;
-      const entry = elements.get(id);
-      if (canRestore(entry)) saved[id] = entry.data.props.value;
-      else if (!info.native?.pending || entry?.data.props.url_bound) delete saved[id];
-    }
-    try { sessionStorage.setItem(WIDGET_CACHE_KEY, JSON.stringify(saved)); } catch { /* quota */ }
-    return;
-  }
-  needsStateReplay = false;
+  const pending = saved[PENDING_EDITS] || {};
+  const restart = needsStateReplay;
+  const reload = restoreUnsent;
+  needsStateReplay = restoreUnsent = false;
+  if (!Object.keys(saved).length) return;
   for (const [id, value] of Object.entries(saved)) {
+    if (id === PENDING_EDITS || Object.hasOwn(unsent, id) || Object.hasOwn(views.outgoing[0] || {}, id)) continue;
     const entry = elements.get(id);
-    if (canRestore(entry) && !Object.hasOwn(unsent, id) &&
-        JSON.stringify(entry.data.props.value) !== JSON.stringify(value)) unsent[id] = value;
+    const queued = Object.hasOwn(pending, id);
+    if ((restart || (reload && queued)) && canRestore(entry) &&
+        (!queued || acceptsPending(entry, value, pending[id])) &&
+        JSON.stringify(entry.data.props.value) !== JSON.stringify(value)) {
+      unsent[id] = value;
+      continue;
+    }
+    // Never cache untouched defaults, commands, uploads, or form values.
+    if (canRestore(entry)) saved[id] = entry.data.props.value;
+    else if (!info.native?.pending || entry?.data.props.url_bound) delete saved[id];
+    if (queued) delete pending[id];
   }
-  flush();
+  if (!Object.keys(pending).length) delete saved[PENDING_EDITS];
+  storeWidgetState(saved);
+  if (restart || reload) flush();
 }
 
 let filtersReady = false, filterSearch = location.search;
@@ -1006,6 +1042,7 @@ const receive = {
     const stored = readStoredReplayContext();
     const storedMatches = stored.ok ? stored.value === nextContext : true;
     const sameContext = Boolean(nextContext && replayContext === nextContext && storedMatches);
+    restoreUnsent = hadPrior && sameContext && !contextVerified && message.resumed === true;
     if (!sameContext) {
       purgeIdentityState(nextContext);
     } else {
@@ -1065,9 +1102,10 @@ function send(id, value) {
     showToast(french() ? "Connexion interrompue. Vérifiez la vue avant de recommencer." : "Connection lost. Check the view before trying again.", "!");
     return false;
   }
-  rememberWidgetValue(id, value);
   unsent[id] = value;
-  return flush();
+  const accepted = flush();
+  if (accepted !== false) rememberWidgetValue(id, value);
+  return accepted;
 }
 
 function flush() {
@@ -1075,6 +1113,7 @@ function flush() {
   const batch = Object.keys(unsent).length ? { ...unsent } : null;
   const accepted = views.send(batch, payload => {
     socket.send(JSON.stringify(payload));
+    markTransmitted(payload);
     feedback.sent(payload);
   }) !== false;
   if (!accepted) {

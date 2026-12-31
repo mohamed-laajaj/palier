@@ -463,6 +463,33 @@ if (scenario === "same_context_expiry_replays") {
   assert.equal(JSON.parse(sessionStore.getItem(CACHE_KEY))["k:note"], "ALICE_SAVED");
 }
 
+if (scenario === "reload_only_unsent" || scenario === "reload_incompatible") {
+  await import(appUrl);
+  const ws = sockets.at(-1), session = "1".repeat(32);
+  hello(ws, session, false, CTX_A);
+  snap(ws, "g1", 1, [noteEl("10")]);
+  ws.close();
+  const field = findInput("k:note");
+  field.value = "12";
+  field.dispatch("change");
+  assert.deepEqual(ws.sent, []);
+
+  // A new document has no in-memory queue, only the tab's storage.
+  await import(appUrl + "?reload");
+  const next = sockets.at(-1);
+  hello(next, session, true, CTX_A);
+  const incompatible = scenario === "reload_incompatible";
+  snap(next, "g1", 2, [noteEl("10", incompatible ? {max_chars: 1} : {})]);
+  assert.deepEqual(next.sent.map(m => m["k:note"]), incompatible ? [] : ["12"]);
+
+  // Once transmitted, a stale cached edit cannot overwrite newer server state.
+  await import(appUrl + "?reload-again");
+  const last = sockets.at(-1);
+  hello(last, session, true, CTX_A);
+  snap(last, "g1", 3, [noteEl("server")]);
+  assert.deepEqual(last.sent, []);
+}
+
 if (scenario === "same_context_preserves_queued_outgoing") {
   sessionStore.setItem(SESSION_KEY, "1".repeat(32));
   sessionStore.setItem(CTX_KEY, CTX_A);
@@ -820,6 +847,8 @@ def _run_node(scenario: str) -> None:
     [
         "legacy_cache_purged",
         "same_context_expiry_replays",
+        "reload_only_unsent",
+        "reload_incompatible",
         "same_context_preserves_queued_outgoing",
         "same_context_drops_incompatible_queued_outgoing",
         "same_context_resync_preserves_outgoing_only",

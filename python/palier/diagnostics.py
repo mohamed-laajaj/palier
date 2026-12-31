@@ -170,11 +170,11 @@ def _set(error: BaseException, name: str, value: object) -> None:
     BaseException.__setattr__(error, name, value)
 
 
-def follow(error: BaseException, original: BaseException, cause: BaseException | None) -> BaseException:
+def follow(error: BaseException, failure: Failure | None, cause: BaseException | None) -> BaseException:
     """Let a stand-in carry the reason and the reference of the failure it repeats."""
     if cause is not None:
         _set(error, "__cause__", cause)
-    if (failure := trace(original)) is not None:
+    if failure is not None:
         _set(error, "_palier_forwarded", failure)
     return error
 

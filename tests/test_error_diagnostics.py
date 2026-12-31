@@ -437,3 +437,18 @@ p.text("Before")
     session.settle()
     [line], [incident] = journal(), incidents(frames)
     assert "SystemExit" in line and told(frames) == {incident["reference"]}
+
+
+def test_each_formula_keeps_its_incident_when_the_exception_is_reused(visit, journal):
+    _, frames = visit("""
+issue = ValueError("private")
+@p.derived
+def first(): raise issue
+@p.derived
+def second(): raise issue
+p.text(first)
+p.text(second)
+p.text(first)""")
+    first, second = [line.split()[0] for line in journal()]
+    assert first != second and len(incidents(frames)) == 2
+    assert [REFERENCE.search(repr(op))[0] for op in frames if op.get("kind") == "error"] == [first, second, first]

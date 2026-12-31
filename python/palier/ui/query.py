@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, Literal, TypeVar, cast, overload
+from typing import Any, Literal, Protocol, TypeVar, cast, overload
 
 from ..cache import _seconds
 from ..diagnostics import Refusal, follow, public_message, report, trace
@@ -280,6 +280,18 @@ def _command_snapshot(owner: Owner) -> dict[Query[Any], Result]:
     return {node: result for node, result in captured.items() if node._request not in unavailable}
 
 
+class _QueryDecorator(Protocol):
+    @overload
+    def __call__(self, func: Callable[..., Awaitable[T]], /) -> Query[T]: ...
+
+    @overload
+    def __call__(self, func: Callable[..., T], /) -> Query[T]: ...
+
+
+class _StreamDecorator(Protocol):
+    def __call__(self, func: Callable[..., AsyncIterator[T]], /) -> Query[T]: ...
+
+
 @overload
 def query(func: Callable[..., Awaitable[T]], /) -> Query[T]: ...
 
@@ -296,7 +308,7 @@ def query(
     scope: Scope = "session",
     ttl: float | str = 0,
     stale_while_revalidate: float | str = 0,
-) -> Callable[[Callable[..., Awaitable[T] | T]], Query[T]]: ...
+) -> _QueryDecorator: ...
 
 
 def query(
@@ -327,7 +339,7 @@ def stream(func: Callable[..., AsyncIterator[T]], /) -> Query[T]: ...
 
 
 @overload
-def stream(*, inputs: Inputs | None = None) -> Callable[[Callable[..., AsyncIterator[T]]], Query[T]]: ...
+def stream(*, inputs: Inputs | None = None) -> _StreamDecorator: ...
 
 
 def stream(func: Callable[..., Any] | None = None, /, *, inputs: Inputs | None = None) -> Any:

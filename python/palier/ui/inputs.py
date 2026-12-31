@@ -522,6 +522,22 @@ def select(
 @overload
 def select(
     label: str,
+    options: Signal[Iterable[T]] | Callable[[], Iterable[T]],
+    *,
+    multiple: bool,
+    value: T | Iterable[T] | None = ...,
+    empty: Literal["all"] = ...,
+    bind: State[T] | State[Selection[T]] | None = ...,
+    key: str | None = ...,
+    span: int | None = ...,
+    disabled: bool = ...,
+    url: str | None = ...,
+) -> Derived[Selection[T]] | Derived[T | None]: ...
+
+
+@overload
+def select(
+    label: str,
     options: Iterable[T],
     *,
     multiple: Literal[True],
@@ -549,6 +565,22 @@ def select(
     disabled: bool = ...,
     url: str | None = ...,
 ) -> State[T]: ...
+
+
+@overload
+def select(
+    label: str,
+    options: Iterable[T],
+    *,
+    multiple: bool,
+    value: T | Iterable[T] | None = ...,
+    empty: Literal["all"] = ...,
+    bind: State[T] | State[Selection[T]] | None = ...,
+    key: str | None = ...,
+    span: int | None = ...,
+    disabled: bool = ...,
+    url: str | None = ...,
+) -> State[T] | State[Selection[T]]: ...
 
 
 def select(

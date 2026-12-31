@@ -35,31 +35,110 @@ def test_installed_package_typing_contract_positive_and_negative(tmp_path: Path)
     pytest.importorskip("mypy")
     venv.EnvBuilder(with_pip=False).create(tmp_path / "bare")
     py = tmp_path / "bare" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    site = Path(subprocess.check_output([str(py), "-c", "import site; print(site.getsitepackages()[0])"], text=True).strip())
+    site = Path(subprocess.check_output([str(py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True).strip())
     shutil.copytree(ROOT / "python/palier", site / "palier", ignore=shutil.ignore_patterns("__pycache__"))
     (cfg := tmp_path / "mypy.ini").write_text("[mypy]\n", encoding="utf-8")
     (valid := tmp_path / "valid.py").write_text(
-        "from typing import reveal_type\nimport palier as p\n"
-        "from palier.dataset import Dataset, Selection\nfrom palier.reactive import Derived, State\n"
+        "from collections.abc import AsyncIterator\n"
+        "from typing import Any, assert_type\n"
+        "import palier as p\n"
+        "from palier.dataset import Dataset, Selection\n"
+        "from palier.reactive import Derived, State\n"
+        "from palier.ui.data import Chart\n"
         "from palier.ui.inputs import select\n"
-        "n: p.State[int] = p.state(1)\nr: p.State[str] = p.select('R', ['a', 'b'])\n"
-        "m: p.State[p.Selection[str]] = p.select('M', ['a', 'b'], multiple=True, empty='none')\n"
-        "d: p.Derived[int] = p.derived(lambda: n() + 1)\np.metric('X', d, format='EUR')\n"
-        "p.select('D', p.data([{'r': 'a'}]).distinct('r'))\n_r = (Dataset, Selection, Derived, State, select)\n"
-        "reveal_type(n)\nreveal_type(r)\nreveal_type(m)\nreveal_type(d)\n",
+        "from palier.ui.warehouse import Warehouse\n"
+        "n = p.state(1)\n"
+        "assert_type(n, State[int])\n"
+        "r = p.select('R', ['a', 'b'])\n"
+        "assert_type(r, State[str])\n"
+        "m = p.select('M', ['a', 'b'], multiple=True, empty='none')\n"
+        "assert_type(m, State[Selection[str]])\n"
+        "def dyn_select(many: bool) -> None:\n"
+        "    assert_type(p.select('Dyn', ['a', 'b'], multiple=many), State[str] | State[Selection[str]])\n"
+        "d = p.derived(lambda: n() + 1)\n"
+        "assert_type(d, Derived[int])\n"
+        "p.metric('X', d, format='EUR')\n"
+        "rows = p.data([{'city': 'Lyon', 'month': 'm1', 'amount': 10, 'target': 12}])\n"
+        "assert_type(rows, Dataset)\n"
+        "orders = p.data(p.sql.duckdb('orders', database='shop.duckdb'), ttl='1m')\n"
+        "assert_type(orders, Warehouse)\n"
+        "orders.refresh()\n"
+        "assert_type(p.data('named'), Dataset | Warehouse)\n"
+        "p.select('City', rows.distinct('city'))\n"
+        "raw = rows.distinct('city')\n"
+        "cities: list[Any] = raw.peek() if isinstance(raw, p.Derived) else raw\n"
+        "assert_type(cities, list[Any])\n"
+        "assert_type(p.bar(rows, x='city', y='amount', select='city'), Chart)\n"
+        "assert_type(p.line(rows, x='month', y='amount', select='month'), Chart)\n"
+        "assert_type(p.area(rows, x='month', y='amount', select='month'), Chart)\n"
+        "band = p.histogram(rows, x='amount', bins=2, select='amount')\n"
+        "assert_type(band, Chart)\n"
+        "point = p.scatter(band.filtered, x='amount', y='target', select='city')\n"
+        "assert_type(point, Chart)\n"
+        "p.table(point.filtered)\n"
+        "assert_type(p.waterfall(rows, x='city', y='amount', select='city'), Chart)\n"
+        "assert_type(p.bullet(rows, x='city', y='amount', target='target', select='city'), Chart)\n"
+        "assert_type(p.heatmap(rows, x='city', y='month', value='amount', select=('city', 'month')), Chart)\n"
+        "assert_type(p.area(rows, x='month', y='amount'), None)\n"
+        "assert_type(p.scatter(rows, x='amount', y='target'), None)\n"
+        "opt_ref: p.Derived[str | None] = p.derived(lambda: 'm1' if r() == 'a' else None)\n"
+        "p.line(rows, x='month', y='amount', color='city', reference=opt_ref, title=opt_ref, y_ref=p.slider('Y', 0, 20, 10))\n"
+        "@p.query\n"
+        "async def q_bare() -> int:\n"
+        "    return 1\n"
+        "@p.query(inputs={'r': r}, scope='user', ttl='5m')\n"
+        "async def q_async(r: str) -> list[int]:\n"
+        "    return [1]\n"
+        "@p.query(inputs={'r': r})\n"
+        "def q_sync(r: str) -> str:\n"
+        "    return r\n"
+        "@p.stream(inputs={'r': r})\n"
+        "async def q_stream(r: str) -> AsyncIterator[str]:\n"
+        "    yield r\n"
+        "assert_type(q_bare, p.Query[int])\n"
+        "assert_type(q_async, p.Query[list[int]])\n"
+        "assert_type(q_sync, p.Query[str])\n"
+        "assert_type(q_stream, p.Query[str])\n"
+        "assert_type(q_async.data(), list[int])\n"
+        "_r = (select,)\n",
         encoding="utf-8",
     )
+    invalid_cases = [
+        ("n.set('x')", "[arg-type]"),
+        ("bad_state: p.State[str] = n", "[assignment]"),
+        ("p.metric('X', 1, formatt='EUR')", "[call-arg]"),
+        ("p.select('R', ['a', 'b'], empty='none')", "[call-overload]"),
+        ("p.histogram(rows, x='amount').filtered", "[attr-defined]"),
+        ("p.heatmap(rows, x='city', y='month', value='amount', select='city')", "[call-overload]"),
+        ("p.scatter(rows, x='amount', y='target', bind=sel)", "[call-overload]"),
+        ("rows.refresh()", "[attr-defined]"),
+        ("p.data([{'a': 1}], ttl='1m')", "[call-overload]"),
+        ("p.line(rows, x='month', y='amount', reference=p.derived(lambda: 123))", "[arg-type]"),
+        ("p.line(rows, x='month', y='amount', y_ref=p.state('bad'))", "[arg-type]"),
+        ("bad_q: str = total.data()", "[assignment]"),
+        ("total.data().nope()", "[attr-defined]"),
+    ]
+    preamble = [
+        "import palier as p",
+        "n = p.state(1)",
+        "rows = p.data([{'city': 'Lyon', 'month': 'm1', 'amount': 10, 'target': 12}])",
+        "sel: p.State[p.Selection[str]] = p.state(p.Selection())",
+        "@p.query(scope='user')",
+        "async def total() -> int:",
+        "    return 1",
+    ]
     (invalid := tmp_path / "invalid.py").write_text(
-        "import palier as p\nn = p.state(1)\nn.set('x')\nbad: p.State[str] = n\n"
-        "p.metric('X', 1, formatt='EUR')\np.select('R', ['a', 'b'], empty='none')\n",
-        encoding="utf-8",
+        "\n".join([*preamble, *(code for code, _ in invalid_cases)]) + "\n", encoding="utf-8",
     )
     common = [f"--python-executable={py}", f"--config-file={cfg}", "--no-implicit-reexport"]
     ok = _mypy([*common, str(valid)], tmp_path, tmp_path / "c1")
-    assert ok.returncode == 0 and all(t in ok.stdout for t in ("State[int]", "State[str]", "Selection[str]", "Derived[int]")), ok.stdout
+    assert ok.returncode == 0, ok.stdout + ok.stderr
     bad = _mypy([*common, str(invalid)], tmp_path, tmp_path / "c2")
     assert bad.returncode != 0 and "import-untyped" not in bad.stdout
-    assert all(m in bad.stdout for m in ("[arg-type]", "[assignment]", "[call-arg]", "formatt", "[call-overload]")), bad.stdout
+    for offset, (_, code) in enumerate(invalid_cases, start=len(preamble) + 1):
+        assert any(f"invalid.py:{offset}:" in line and code in line for line in bad.stdout.splitlines()), (
+            f"Missing {code} on line {offset}:\n{bad.stdout}"
+        )
 
 
 def test_suspended_live_select_url_and_checkpoint_keep_cached_value(mount, monkeypatch):

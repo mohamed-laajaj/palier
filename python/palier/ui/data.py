@@ -6,10 +6,10 @@ import json
 import math
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, Unpack, overload
+from typing import TYPE_CHECKING, Any, Literal, Unpack, overload
 
 from ..charts import chart_props
 from ..dataset import Dataset, Selection, local
@@ -24,6 +24,41 @@ from ..tables import ipc_buffer, table_view
 from .screen import Props, Screen, TableRoot, current
 from .selection import Domain, linked
 from .warehouse import Warehouse, configured
+
+if TYPE_CHECKING:
+    from ._chat_run import ChatSnapshot
+
+TextSignal = Signal[str] | Signal[str | None]
+NumberSignal = (
+    Signal[float]
+    | Signal[int]
+    | Signal[int | float]
+    | Signal[float | None]
+    | Signal[int | None]
+    | Signal[int | float | None]
+)
+
+
+@overload
+def data(source: Source, **cache: Unpack[CacheOptions]) -> Warehouse: ...
+
+
+@overload
+def data(source: Warehouse) -> Warehouse: ...
+
+
+@overload
+def data(source: str | Path, **cache: Unpack[CacheOptions]) -> Dataset | Warehouse: ...
+
+
+@overload
+def data(
+    source: Sequence[Mapping[Any, Any]] | Mapping[Any, Any] | Signal[Any] | ChatSnapshot,
+) -> Dataset: ...
+
+
+@overload
+def data(source: object) -> Dataset | Warehouse: ...
 
 
 def data(source: Any, **cache: Unpack[CacheOptions]) -> Dataset | Warehouse:
@@ -292,7 +327,7 @@ def _chart(
     agg: Operation,
     height: int,
     span: int | None,
-    title: str | Signal[str] | None,
+    title: str | TextSignal | None,
     select: str | None,
     bind: State[Selection[Any]] | None = None,
     key: str | None,
@@ -301,10 +336,10 @@ def _chart(
     horizontal: bool = False,
     cadence: Literal["day"] | None = None,
     zero: bool | None = None,
-    reference: str | Signal[str] | None = None,
+    reference: str | TextSignal | None = None,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     stacked: bool | Literal["percent"] = True,
     points: bool = False,
@@ -413,14 +448,14 @@ def bar(
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     key: str | None = ...,
     order: str = ...,
     zoom_group: str | None = ...,
     horizontal: bool = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     stacked: bool | Literal["percent"] = ...,
 ) -> Chart: ...
@@ -437,14 +472,14 @@ def bar(
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     key: str | None = ...,
     order: str = ...,
     zoom_group: str | None = ...,
     horizontal: bool = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     stacked: bool | Literal["percent"] = ...,
 ) -> None: ...
@@ -459,7 +494,7 @@ def bar(
     agg: Operation = "sum",
     height: int = 300,
     span: int | None = None,
-    title: str | Signal[str] | None = None,
+    title: str | TextSignal | None = None,
     select: str | None = None,
     bind: State[Selection[Any]] | None = None,
     key: str | None = None,
@@ -468,7 +503,7 @@ def bar(
     horizontal: bool = False,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     stacked: bool | Literal["percent"] = True,
 ) -> Chart | None:
@@ -501,17 +536,17 @@ def line(
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     cadence: Literal["day"] | None = ...,
     zero: bool | None = ...,
-    reference: str | Signal[str] | None = ...,
+    reference: str | TextSignal | None = ...,
     key: str | None = ...,
     zoom_group: str | None = ...,
     select: str,
     bind: State[Selection[Any]] | None = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     points: bool = ...,
 ) -> Chart: ...
@@ -527,16 +562,16 @@ def line(
     agg: Operation = ...,
     height: int = ...,
     span: int | None = ...,
-    title: str | Signal[str] | None = ...,
+    title: str | TextSignal | None = ...,
     cadence: Literal["day"] | None = ...,
     zero: bool | None = ...,
-    reference: str | Signal[str] | None = ...,
+    reference: str | TextSignal | None = ...,
     key: str | None = ...,
     zoom_group: str | None = ...,
     select: None = ...,
     format: str | None = ...,
     unit: str | None = ...,
-    y_ref: float | Signal[float] | None = ...,
+    y_ref: float | NumberSignal | None = ...,
     label: str | None = ...,
     points: bool = ...,
 ) -> None: ...
@@ -551,17 +586,17 @@ def line(
     agg: Operation = "sum",
     height: int = 300,
     span: int | None = None,
-    title: str | Signal[str] | None = None,
+    title: str | TextSignal | None = None,
     cadence: Literal["day"] | None = None,
     zero: bool | None = None,
-    reference: str | Signal[str] | None = None,
+    reference: str | TextSignal | None = None,
     key: str | None = None,
     zoom_group: str | None = None,
     select: str | None = None,
     bind: State[Selection[Any]] | None = None,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     points: bool = False,
 ) -> Chart | None:
@@ -587,14 +622,36 @@ def line(
     )
 
 
+@overload
+def area(
+    data: Dataset | Warehouse, *, x: str, y: str, color: str | None = ..., agg: Operation = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    zoom_group: str | None = ..., span: int | None = ..., select: str,
+    bind: State[Selection[Any]] | None = ..., format: str | None = ..., unit: str | None = ...,
+    y_ref: float | NumberSignal | None = ..., label: str | None = ...,
+    stacked: bool | Literal["percent"] = ..., cadence: Literal["day"] | None = ...,
+) -> Chart: ...
+
+
+@overload
+def area(
+    data: Any, *, x: str, y: str, color: str | None = ..., agg: Operation = ...,
+    title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
+    zoom_group: str | None = ..., span: int | None = ..., select: None = ...,
+    format: str | None = ..., unit: str | None = ...,
+    y_ref: float | NumberSignal | None = ..., label: str | None = ...,
+    stacked: bool | Literal["percent"] = ..., cadence: Literal["day"] | None = ...,
+) -> None: ...
+
+
 def area(
     data: Any, *, x: str, y: str, color: str | None = None, agg: Operation = "sum",
-    title: str | Signal[str] | None = None, height: int = 300, key: str | None = None,
+    title: str | TextSignal | None = None, height: int = 300, key: str | None = None,
     zoom_group: str | None = None, span: int | None = None, select: str | None = None,
     bind: State[Selection[Any]] | None = None,
     format: str | None = None,
     unit: str | None = None,
-    y_ref: float | Signal[float] | None = None,
+    y_ref: float | NumberSignal | None = None,
     label: str | None = None,
     stacked: bool | Literal["percent"] = True,
     cadence: Literal["day"] | None = None,

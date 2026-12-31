@@ -40,7 +40,7 @@ jobs:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v7
-      - run: python -m pip install -e ".[dev,postgres,bigquery,plotly]"
+      - run: python -m pip install -e ".[dev,postgres,bigquery,plotly]" mypy
       - name: Require ephemeral PostgreSQL on Linux
         if: runner.os == 'Linux'
         run: |

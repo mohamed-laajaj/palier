@@ -27,6 +27,10 @@ Palier demande Python 3.11 ou plus récent. Les versions minimales déclarées s
 
 La CI vérifie aussi un [profil minimal et un profil courant](DEPENDENCIES.md) sur Linux.
 
+### Vérification des types
+
+Le paquet fournit ses annotations de types (`py.typed`). Sur un jeu local, `distinct(column)` renvoie une liste pour des données statiques ou dans un calcul dérivé, et un `Derived` pour des données réactives hors de ce calcul. Un entrepôt SQL renvoie un `Derived`. Passez directement le résultat à `p.select`. Pour une lecture ponctuelle hors calcul, distinguez les deux cas : `values = result.peek() if isinstance(result, p.Derived) else result`.
+
 ### Plateformes
 
 - Paquets binaires : macOS sur Apple silicon, Windows x86-64, Linux x86-64 (`manylinux_2_28`, glibc 2.28 ou plus récente).

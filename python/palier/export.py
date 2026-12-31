@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import errno
 import html
 import json
 import math
+import os
 import re
+import secrets
+import stat
 import sys
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from pathlib import Path
@@ -1577,19 +1581,89 @@ def export_html(
     return html_doc, stats
 
 
-def _ensure_distinct_output(script_path: Path, out_path: Path) -> None:
-    """Check physical identity, including through links and missing/../ aliases."""
+def _resolve_output_target(out_path: Path) -> Path:
     try:
         # The parent directory may not exist until after the app runs.
-        target = out_path.resolve(strict=False)
+        return out_path.resolve(strict=False)
     except RuntimeError as err:  # symlink loop on Python 3.11 and 3.12
         raise ValueError(f"Cannot resolve output path {out_path}.") from err
+    except OSError as err:  # symlink loop (ELOOP) on Python 3.13+
+        if err.errno == errno.ELOOP:
+            raise ValueError(f"Cannot resolve output path {out_path}.") from err
+        raise
+
+
+def _ensure_distinct_output(
+    script_path: Path, out_path: Path, *, script_stat: os.stat_result | None = None
+) -> None:
+    """Check physical identity, including through links and missing/../ aliases."""
+    target = _resolve_output_target(out_path)
     try:
-        same = script_path.samefile(target)
+        target_stat = os.stat(target)
     except FileNotFoundError:
         return
-    if same:
+    if script_stat is not None and os.path.samestat(script_stat, target_stat):
         raise ValueError(f"Output path {out_path} must not overwrite the input script {script_path}.")
+    try:
+        current_script_stat = os.stat(script_path)
+    except FileNotFoundError:
+        return
+    if os.path.samestat(current_script_stat, target_stat):
+        raise ValueError(f"Output path {out_path} must not overwrite the input script {script_path}.")
+
+
+def _write_text_atomic(
+    target: Path,
+    content: str,
+    *,
+    forbidden_stat: os.stat_result | None = None,
+    display_path: Path | None = None,
+    script_path: Path | None = None,
+) -> None:
+    """Write UTF-8 text via a sibling temporary file and atomic os.replace."""
+    existing_stat: os.stat_result | None = None
+    try:
+        existing_stat = os.stat(target)
+    except FileNotFoundError:
+        pass
+    if existing_stat is not None:
+        if forbidden_stat is not None and os.path.samestat(forbidden_stat, existing_stat):
+            raise ValueError(
+                f"Output path {display_path or target} must not overwrite the input script {script_path or ''}."
+            )
+        if stat.S_ISDIR(existing_stat.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(target))
+        if not stat.S_ISREG(existing_stat.st_mode):
+            target.write_text(content, encoding="utf-8")
+            return
+        if os.name == "posix" and not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+
+    # O_EXCL prevents following a pre-existing link. Let open apply the
+    # caller's umask without changing process-wide state in other threads.
+    # A replacement starts private until the complete file can be chmod'ed.
+    tmp_path = target.with_name(f".palier-export-{secrets.token_hex(16)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp_path, flags, 0o600 if existing_stat is not None else 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+        if os.name == "posix" and existing_stat is not None:
+            os.chmod(tmp_path, stat.S_IMODE(existing_stat.st_mode) & 0o777)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def export_script_to_html(
@@ -1607,7 +1681,9 @@ def export_script_to_html(
     script_path = Path(script_path).absolute()
     out_path = Path(out_path).absolute()
     _ensure_distinct_output(script_path, out_path)
-    source = script_path.read_text(encoding="utf-8")
+    with script_path.open("r", encoding="utf-8") as handle:
+        script_stat = os.fstat(handle.fileno())
+        source = handle.read()
     html_doc, stats = export_html(
         source,
         str(script_path),
@@ -1618,8 +1694,15 @@ def export_script_to_html(
         timeout=timeout,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _ensure_distinct_output(script_path, out_path)
-    out_path.write_text(html_doc, encoding="utf-8")
+    _ensure_distinct_output(script_path, out_path, script_stat=script_stat)
+    target = _resolve_output_target(out_path) if out_path.is_symlink() else out_path
+    _write_text_atomic(
+        target,
+        html_doc,
+        forbidden_stat=script_stat,
+        display_path=out_path,
+        script_path=script_path,
+    )
     return {**stats, "output": output}
 
 

@@ -200,12 +200,13 @@ another user's) and never broadcast across sibling workers or push live to
 already-open sessions. Within that worker, a pre-invalidation in-flight read
 is detached so its late completion cannot repopulate the cache; an in-flight
 read in another worker can still complete and populate that worker's local
-cache when ttl > 0. Choose a freshness strategy explicitly:
-- Keep ttl=0 (default) to prevent reuse of completed responses. A read
-  already in flight can still return old data. Validate the source version
-  when committing a write.
-- Use a short ttl (optionally with stale_while_revalidate) when bounded
-  staleness across workers is acceptable.
+cache if ttl or stale_while_revalidate is positive. Choose a freshness strategy:
+- Keep both ttl=0 and stale_while_revalidate=0 (the defaults) to avoid reusing
+  completed responses. A new request can still join an older in-flight read.
+  Validate the source version when committing a write.
+- A short ttl limits how long a completed response is reused as fresh on a
+  new request, measured from completion, not from a source write. A positive
+  stale_while_revalidate permits showing the old response during refresh.
 - Run --workers 1 (without --isolate-sessions) when one in-process cache must
   be invalidated for all sessions.
 - If you keep multiple workers and caching together, include a source-side

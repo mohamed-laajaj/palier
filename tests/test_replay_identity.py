@@ -1255,3 +1255,30 @@ def test_async_query_mounting_url_field_after_back_preserves_history(mount):
     frames.clear()
     app.update(app.prepare({"k:est": True}, intent="cmd-est"))
     assert [f["params"] for f in frames if f.get("op") == "query"][-1]["region"] == ["Est"]
+
+
+@pytest.mark.parametrize("command", [False, True])
+def test_indirect_change_of_linked_filter_after_back_updates_address(mount, command):
+    app, frames = mount("""
+        import palier as p
+        country = p.select("Country", ["FR", "US"], key="country")
+        @p.command
+        async def change():
+            return "US"
+        p.button("Switch", command=change, key="switch")
+        @p.derived
+        def options():
+            if country() == "US" or change.result() == "US":
+                return ["NYC", "Boston"]
+            return ["Paris", "Lyon"]
+        p.select("City", options, url="city", key="city")
+    """)
+    app.update(app.prepare({"k:city": "Lyon"}))
+    app.update(app.prepare({"__palier_popstate__": {"city": ["Paris"]}}))
+    frames.clear()
+    if command:
+        app.update(app.prepare({"k:switch": True}, intent="change"))
+        app.settle()
+    else:
+        app.update(app.prepare({"k:country": "US"}))
+    assert [f["params"] for f in frames if f.get("op") == "query"] == [{"city": ["NYC"]}]

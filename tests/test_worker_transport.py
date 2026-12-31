@@ -151,7 +151,6 @@ def test_control_eof_does_not_wait_for_a_peer_that_stopped_reading(tmp_path):
 @pytest.mark.parametrize("isolated", [False, True])
 def test_app_print_reaches_stderr_before_worker_exit(tmp_path, isolated):
     import json
-    import select
 
     app = tmp_path / "main.py"
     app.write_text(

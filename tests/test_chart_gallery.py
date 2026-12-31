@@ -160,6 +160,9 @@ p.plotly(fig)
         assert [op["props"]["height"] for op in ops if op.get("kind") == "plotly"] == [235, 710]
     doc, stats = export_html(code, str(tmp_path / "demo.py"), strict=True)
     assert not stats["warnings"] and doc.count("application/json\" data-plotly-figure>") == 2
+    assert doc.count("<noscript>Enable JavaScript to display this Plotly chart.") == 2
+    for height in (235, 710):
+        assert f'class="pal-extension" style="height:{height}px"' in doc
     assert _plotly_asset.cache_info().misses == 1
     assert doc.count("plotly.js v") == 1 and "</script><img src=x>" not in doc
     assert "<script src=" not in doc and "connect-src" in doc

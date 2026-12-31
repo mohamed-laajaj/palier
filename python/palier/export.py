@@ -1592,8 +1592,11 @@ def export_html(
             chart_count += 1
             plotly_count += 1
             payload = _safe_json_for_script({"figure": props["figure"], "height": props["height"]})
-            return wrap_span(
-                '<div class="pal-extension"><script type="application/json" data-plotly-figure>'
+            notice = ("Activez JavaScript pour afficher ce graphique Plotly." if french
+                      else "Enable JavaScript to display this Plotly chart.")
+            return (
+                f'<div class="pal-extension" style="{span_style}height:{int(props["height"])}px">'
+                f'<noscript>{notice}</noscript><script type="application/json" data-plotly-figure>'
                 + payload + "</script></div>"
             )
 

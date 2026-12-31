@@ -6,7 +6,7 @@ For an in-memory table, exports follow the active search and sort, not the check
 
 ## Default XLSX cell-type contract
 
-A price such as `9007199254740993.07` is a text cell, not a rounded number. The table describes the file and how openpyxl reads it, not how a spreadsheet will display it. Text timestamps retain the applicable offset, not the time zone name.
+A price such as `9007199254740993.07` is a text cell, not a rounded number. The table describes the file and how openpyxl reads it, not how a spreadsheet will display it. For zoned timestamps, the file includes an offset or UTC, not the time zone name. A historical offset with seconds (for example `Europe/Paris` before 1911) is written in UTC (`Z`): the instant is exact, but the calendar day can differ from local time.
 
 | Arrow type | OOXML cell (`sheet1.xml`) | `openpyxl` `data_type` / Python type | Behavior and precision tradeoff |
 |---|---|---|---|
@@ -20,7 +20,7 @@ A price such as `9007199254740993.07` is a text cell, not a rounded number. The 
 | `Utf8`, `LargeUtf8`, `Utf8View` | Text (`t="inlineStr"`) | `'s'` / `str` | Leading `=` stays literal text (never `<f>`), whitespace uses `xml:space="preserve"`, XML control characters are escaped as `_xHHHH_`. |
 | `Decimal128`, `Decimal256` | Text (`t="inlineStr"`) | `'s'` / `str` | Exact base-10 digits and trailing scale (e.g. `12.500000`, `9007199254740993.07`) without IEEE-754 rounding. |
 | `Date32` | Text (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 `YYYY-MM-DD`, preserving dates before 1900 (e.g. `1850-06-15`) and avoiding Excel's 1900-02-29 leap-year bug. |
-| `Timestamp` (naive, UTC, named timezone) | Text (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 preserving sub-second fractions and explicit UTC (`Z`) or DST offset (`+01:00`, `+02:00`), which Excel serial dates cannot represent. |
+| `Timestamp` (naive, UTC, named timezone) | Text (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 preserving sub-second fractions and explicit UTC (`Z`) or a whole-minute offset (`+01:00`, `+02:00`), which Excel serial dates cannot represent. |
 | `Time32`, `Time64` | Text (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 wall-clock time (`09:15:30`, `23:59:59.500`). |
 | `Dictionary(keys, values)` | Inherits `values` cell kind | Same as `values` | The same size limits apply to encoded integers; strings (`"00123"`), decimals and dates stay text. |
 | `Binary`, `List`, `Struct` | Text (`t="inlineStr"`) | `'s'` / `str` | Formatted text (hex for binary). Prefer CSV or explicit SQL projection for large nested values. |

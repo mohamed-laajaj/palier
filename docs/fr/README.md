@@ -53,7 +53,7 @@ La page est prioritaire. Utilisez `p.locale()` pour vos libellés. Les valeurs d
 
 - Lisez les signaux dans `@p.derived` pour un calcul ou `@p.view` pour la structure. Utilisez `p.query` et `p.stream` pour lire, `p.command` pour écrire. [Guide du moteur](REACTIVITY.txt).
 - `p.navigation` et `p.tabs(..., lazy=True)` démontent les panneaux quittés, sauf avec `keep_alive=True`. Dans ce cas, les panneaux visités sont conservés et suspendus.
-- `p.table(..., row_key="id")` donne une sélection stable. `p.download(..., data=table.filtered)` reprend la recherche et le tri du tableau. [Grandes tables SQL](REMOTE_TABLES.md).
+- `p.table(..., row_key="id")` donne une sélection stable. `p.download(..., data=table.filtered)` reprend la recherche et le tri du tableau. [Grandes tables SQL](REMOTE_TABLES.md). [Types de cellules XLSX](REPORTS.md).
 - `p.chat` délègue les réponses à votre fonction. Les démos utilisent des calculs et des flux simulés, sans fournisseur requis. [Guide du chat](CHAT.md).
 
 ```sh

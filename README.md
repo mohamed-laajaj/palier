@@ -42,7 +42,7 @@ The base install includes Arrow. Add `data` for Polars, `duckdb` for local SQL, 
 - Pass a signal directly to an output. Read it with `value()` inside `@p.derived` for calculations or `@p.view` for structure. A top-level Python `if` runs at mount, not on every click.
 - Use `p.query` for reads, `p.stream` for successive results and `p.command` for writes. Validate authorization and make durable writes idempotent in the application.
 - Use `p.tabs(..., lazy=True)` or `p.navigation(...)` for on-demand views. Set `keep_alive=True` to suspend previously visited panels rather than unmounting them. Put shared filters above the panels and use distinct keys.
-- Use `p.table(data, row_key="id")` for stable selections. Pass `table.filtered` to `p.download` to export search and sort, not just selected rows. For large SQL results, see [remote tables](https://github.com/mohamed-laajaj/palier/blob/main/docs/REMOTE_TABLES.md).
+- Use `p.table(data, row_key="id")` for stable selections. Pass `table.filtered` to `p.download` to export search and sort, not just selected rows. For large SQL results, see [remote tables](https://github.com/mohamed-laajaj/palier/blob/main/docs/REMOTE_TABLES.md). See [XLSX cell types](https://github.com/mohamed-laajaj/palier/blob/main/docs/REPORTS.md).
 - Add `p.chat` for a conversation with your own handler. The included demos are local simulations, not hosted AI services. See [chat](https://github.com/mohamed-laajaj/palier/blob/main/docs/CHAT.md).
 
 ## Language and appearance

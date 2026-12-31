@@ -6,7 +6,7 @@ Pour une table en mémoire, l’export suit la recherche et le tri actifs, pas l
 
 ## Contrat par défaut des types de cellules XLSX
 
-Un montant comme `9007199254740993.07` est une cellule de texte, pas un nombre arrondi. Le tableau décrit le fichier et sa lecture par openpyxl, pas son affichage dans un tableur. L’horodatage texte garde le décalage applicable, pas le nom du fuseau.
+Un montant comme `9007199254740993.07` est une cellule de texte, pas un nombre arrondi. Le tableau décrit le fichier et sa lecture par openpyxl, pas son affichage dans un tableur. Pour les horodatages avec fuseau, le fichier indique un décalage ou l’heure UTC, pas le nom du fuseau. Un ancien décalage comportant des secondes (par exemple `Europe/Paris` avant 1911) est écrit en UTC (`Z`) : l’instant est exact, mais le jour calendaire peut différer de l’heure locale.
 
 | Type Arrow | Cellule OOXML (`sheet1.xml`) | `openpyxl` `data_type` / type Python | Comportement et compromis de précision |
 | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ Un montant comme `9007199254740993.07` est une cellule de texte, pas un nombre a
 | `Utf8`, `LargeUtf8`, `Utf8View` | Texte (`t="inlineStr"`) | `'s'` / `str` | Un `=` initial reste du texte littéral (jamais `<f>`), les espaces sont protégés (`xml:space="preserve"`), les caractères de contrôle XML sont échappés en `_xHHHH_`. |
 | `Decimal128`, `Decimal256` | Texte (`t="inlineStr"`) | `'s'` / `str` | Chiffres en base 10 et échelle exacts (ex. `12.500000`, `9007199254740993.07`) sans arrondi IEEE-754. |
 | `Date32` | Texte (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 `AAAA-MM-JJ`, préservant les dates antérieures à 1900 (ex. `1850-06-15`) et évitant le bogue bissextile Excel du `1900-02-29`. |
-| `Timestamp` (naïf, UTC, fuseau nommé) | Texte (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 préservant les fractions de seconde et le décalage explicite UTC (`Z`) ou heure d’été/hiver (`+01:00`, `+02:00`), absents des dates sérielles Excel. |
+| `Timestamp` (naïf, UTC, fuseau nommé) | Texte (`t="inlineStr"`) | `'s'` / `str` | ISO 8601 préservant les fractions de seconde et le décalage explicite UTC (`Z`) ou un décalage en minutes entières (`+01:00`, `+02:00`), absents des dates sérielles Excel. |
 | `Time32`, `Time64` | Texte (`t="inlineStr"`) | `'s'` / `str` | Heure ISO 8601 (`09:15:30`, `23:59:59.500`). |
 | `Dictionary(keys, values)` | Hérite du type de `values` | Identique à `values` | Les mêmes seuils s’appliquent aux entiers encodés ; les chaînes (`"00123"`), décimaux et dates restent texte. |
 | `Binary`, `List`, `Struct` | Texte (`t="inlineStr"`) | `'s'` / `str` | Texte formaté (hexadécimal pour le binaire). Préférer le CSV ou une projection SQL explicite pour les champs imbriqués volumineux. |

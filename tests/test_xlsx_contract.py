@@ -89,6 +89,11 @@ def test_xlsx_default_type_matrix_preserves_precision_dates_timezones_and_wide_i
             "time64": pa.array([dt.time(9, 15, 30), dt.time(23, 59, 59, 500000)], type=pa.time64("us")),
             "dict_int": pa.array([10, 20], type=pa.int32()).dictionary_encode(),
             "dict_str": pa.array(["00123", "abc"]).dictionary_encode(),
+            "dict_wide": pa.array([10**15, 2**53 + 1], type=pa.int64()).dictionary_encode(),
+            "historic": pa.array(
+                [dt.datetime(1899, 12, 31, 23, 50, 39, tzinfo=dt.timezone.utc), None],
+                type=pa.timestamp("us", tz="Europe/Paris"),
+            ),
         }), key="typed")
     """
     with _app(tmp_path, source, PALIER_WATCH="0") as url:
@@ -145,12 +150,16 @@ def test_xlsx_default_type_matrix_preserves_precision_dates_timezones_and_wide_i
         (19, 3, None, "n", int, 20, "20"),
         (20, 2, "inlineStr", "s", str, "00123", "00123"),
         (20, 3, "inlineStr", "s", str, "abc", "abc"),
+        (21, 2, "inlineStr", "s", str, "1000000000000000", "1000000000000000"),
+        (21, 3, "inlineStr", "s", str, "9007199254740993", "9007199254740993"),
+        # Historical local midnight with a sub-minute offset is rendered in UTC.
+        (22, 2, "inlineStr", "s", str, "1899-12-31T23:50:39Z", "1899-12-31T23:50:39Z"),
     ]
 
     wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=False, data_only=True)
     try:
         ws = wb.active
-        assert ws.max_row == 3 and ws.max_column == 20
+        assert ws.max_row == 3 and ws.max_column == 22
         for col_idx, row_idx, exp_xml_t, exp_dt, exp_py_type, exp_val, exp_csv in expected:
             cell = ws.cell(row=row_idx, column=col_idx)
             coord = cell.coordinate

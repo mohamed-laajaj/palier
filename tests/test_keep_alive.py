@@ -597,3 +597,29 @@ def test_plotly_keep_alive_async_resume_and_parent_unmount_release_asset(mount):
     update(app, show=False)
     assert any(op["op"] == "del" and op["id"] == "k:plot_a" for op in ops)
     assert not app.screen._element_assets
+
+
+def test_stream_completion_is_not_an_extra_data_frame(mount, monkeypatch):
+    spy = SimpleNamespace(seen=[], sent=threading.Event(), release=threading.Event())
+    monkeypatch.setitem(sys.modules, "_feed", spy)
+    app, frames = mount("""
+        import asyncio, palier as p, _feed
+        from palier.reactive import watch
+        @p.stream
+        async def feed():
+            yield {"value": 7}
+            _feed.sent.set()
+            await asyncio.to_thread(_feed.release.wait, 5)
+        watch(feed, _feed.seen.append)
+        p.metric("Loading", feed.loading, key="loading")
+    """)
+    try:
+        assert spy.sent.wait(4)
+        app.run()
+        assert spy.seen == [{"value": 7}]
+        assert latest(frames, "loading")["value"] == "True"
+    finally:
+        spy.release.set()
+    app.settle()
+    assert latest(frames, "loading")["value"] == "False"
+    assert spy.seen == [{"value": 7}]

@@ -86,6 +86,7 @@ class Query(Derived[T]):
         self._paused_in_flight = False
         self._epoch = State(0)
         pulse = State(0)
+        stream_end = State(0) if stream else None
         # A graph-local node number is not a cache identity. Conditional
         # controls and dynamic views allocate different IDs in each session.
         self._prefix: tuple[Any, ...]
@@ -117,6 +118,9 @@ class Query(Derived[T]):
                 reader = getattr(func, "__qualname__", "query") if shared else ""
                 key = (*self._prefix, *input_key(values, shared=reader))
 
+            last_frame: Result | None = None
+            delivered: Result | None = None
+
             async def compute(ctx: Context, publish: Callable[[Result], None]) -> Any:
                 if "ctx" in signature.parameters:
                     values["ctx"] = ctx
@@ -130,15 +134,27 @@ class Query(Derived[T]):
                     # and close the generator before resolving dependent reads.
                     async with aclosing(func(**values)) as frames:
                         return deepcopy(await anext(frames, None))
+                nonlocal last_frame
                 last = None
                 async for item in func(**values):
                     ctx.cancel_token.raise_if_cancelled()
                     last = deepcopy(item)
-                    publish(Result(last, done=False))
+                    last_frame = Result(last, done=False)
+                    publish(last_frame)
                     await asyncio.sleep(0)  # A producer may yield without ever awaiting I/O.
                 return last
 
             def receive(result: Result) -> None:
+                nonlocal delivered
+                if stream_end is not None:
+                    if result.done:
+                        # The final mailbox write may replace a queued frame,
+                        # or follow its delivery. Only the latter is status-only.
+                        stream_end.set(stream_end.version + 1)
+                        if result.error is None and last_frame is not None and delivered is last_frame:
+                            return
+                    else:
+                        delivered = result
                 pulse.set(pulse.version + 1)
 
             ticket = jobs.start(
@@ -173,7 +189,13 @@ class Query(Derived[T]):
         self.owner.on_cleanup(self._stop)
         self.owner.on_suspend(self._suspend)
         self.owner.on_resume(self._resume)
-        self.loading = Derived(lambda: not status().done)
+        def loading() -> bool:
+            if stream_end is not None:
+                stream_end()
+                return not self._request().outcome.done
+            return not status().done
+
+        self.loading = Derived(loading)
         self.stale = Derived(lambda: status().stale)
 
         def failure() -> str | None:

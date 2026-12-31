@@ -106,6 +106,12 @@ def _server_lines() -> list[str]:
     for template in re.findall(r'eprintln!\(\s*"(palier: [^"]*)"', shipped):
         line = re.sub(r"\{(slot|peer)\}", "1", template).replace("{}", "PALIER_TYPO")
         line = re.sub(r"\{(error|err)\}", "S3CRET detail", line)
+        if line == "palier: warning: {warning}":
+            # Never copy the free-form suffix, even for known auth modes.
+            modes = re.findall(r'"(PALIER_AUTH_MODE=(?:none on|jwt with) [^"]+)"', shipped)
+            assert len(modes) == 2
+            lines.extend(line.format(warning=mode + " S3CRET") for mode in modes)
+            continue
         assert "{" not in line, f"decide what the guide may copy from: {template}"
         lines.append(line)
     assert len(lines) >= 10

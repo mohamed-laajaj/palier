@@ -250,7 +250,7 @@ KEEP = [  # the form of a whole line, and what is copied from it
     (r"palier: (?:shutdown grace expired|forced shutdown); pending command outcomes unknown\. Check application receipts before retrying\.", r"\g<0>"),
     (rf"({MESSAGE}): .*", r"\1"),
     (r"(palier: warning: unrecognized environment variable\(s\)).*", r"\1"),
-    (r"palier: warning: PALIER_AUTH_MODE=(?:none on a non-loopback address|jwt with HS256 accepts tokens without an 'exp' claim).*", r"\g<0>"),
+    (r"(palier: warning: PALIER_AUTH_MODE=(?:none on a non-loopback address|jwt with HS256 accepts tokens without an 'exp' claim)).*", r"\1"),
     (r"((?:palier run|palier worker|Error): \"?invalid PALIER_)\w+\b.*", r"\1SETTING"),
     (r"(palier run: conflicting configuration): .*", r"\1"),
     (r"(Error: Os \{ code: \d+),.*", r"\1 }"),

@@ -15,6 +15,7 @@ let socket = null;
 let sid = null;
 let replayContext = null;
 let contextVerified = false;
+let memoryOnly = false;
 let contextEpoch = 0;
 const SESSION_KEY = "palier-session:" + location.pathname;
 const WIDGET_CACHE_KEY = `palier-widget-state:${location.pathname}`;
@@ -60,12 +61,23 @@ function canRestore(entry) {
   return canReplay(entry) && !entry.data.props.url_bound;
 }
 
+function rememberOfflineContract(id) {
+  const {data} = elements.get(id);
+  offlineContracts.set(id, {contract: editContract(data), url: data.props.url_bound});
+}
+
+function discardPreviousLink() {
+  for (const id of Object.keys(unsent)) {
+    if (offlineContracts.get(id)?.url || elements.get(id)?.data.props.url_bound) delete unsent[id];
+  }
+}
+
 function preserveReplayable(values) {
   if (!contextVerified || !values) return;
   for (const [id, value] of Object.entries(values)) {
     if (canReplay(elements.get(id)) && !Object.hasOwn(unsent, id)) {
       unsent[id] = value;
-      offlineContracts.set(id, editContract(elements.get(id).data));
+      rememberOfflineContract(id);
     }
   }
 }
@@ -88,7 +100,7 @@ function acceptsPending(entry, value, contract) {
 function dropObsoleteEdits() {
   for (const [id, value] of Object.entries(unsent)) {
     const entry = elements.get(id);
-    if (!acceptsPending(entry, value, offlineContracts.get(id)) ||
+    if (!acceptsPending(entry, value, offlineContracts.get(id)?.contract) ||
         JSON.stringify(entry.data.props.value) === JSON.stringify(value)) delete unsent[id];
   }
   offlineContracts.clear();
@@ -132,12 +144,13 @@ function purgeIdentityState(nextContext = null) {
   drafts.clear();
   views.reset(null);
   feedback.reset();
+  memoryOnly = false;
   // Do not associate a new identity with stale data if the store fails partway.
   try {
     sessionStorage.removeItem(REPLAY_CONTEXT_KEY);
     sessionStorage.removeItem(WIDGET_CACHE_KEY);
     if (nextContext) sessionStorage.setItem(REPLAY_CONTEXT_KEY, nextContext);
-  } catch { /* in-memory continuity only */ }
+  } catch { memoryOnly = true; }
   const active = document.activeElement;
   const wasInApp = Boolean(active && (roots.main.contains(active) || roots.sidebar.contains(active)));
   for (const id of [...elements.keys()]) remove(id);
@@ -1048,9 +1061,7 @@ addEventListener("popstate", () => {
   if (!filtersReady || filterSearch === location.search) return;
   if (nativeUnavailable()) {
     filterSearch = location.search;
-    for (const id of Object.keys(unsent)) {
-      if (elements.get(id)?.data.props.url_bound) delete unsent[id];
-    }
+    discardPreviousLink();
     return;
   }
   filterSearch = location.search;
@@ -1065,25 +1076,24 @@ const receive = {
     const hadPrior = Boolean(sid);
     const nextContext = validReplayContext(message.replay_context) ? message.replay_context : null;
     const stored = readStoredReplayContext();
-    const storedMatches = stored.ok ? stored.value === nextContext : true;
+    // When the very first write was refused, only the live tab can prove
+    // continuity. An actual disagreement with storage must still purge it.
+    const storedMatches = !stored.ok || stored.value === nextContext ||
+      (contextVerified && memoryOnly && stored.value === null);
     const sameContext = Boolean(nextContext && replayContext === nextContext && storedMatches);
-    restoreUnsent = hadPrior && sameContext && !contextVerified && message.resumed === true;
     if (!sameContext) {
       purgeIdentityState(nextContext);
     } else {
+      // A reconnect can resume the session which is *still mounting*.
+      // Keep the original recovery intent until replayWhenReady consumes it.
+      if (hadPrior && message.resumed === false) needsStateReplay = true;
+      if (hadPrior && !contextVerified && message.resumed === true) restoreUnsent = true;
       if (sid !== message.sid) conversations.receive({op: "chat_snapshot", chats: {}});
       conversations.waiting = false;
       contextVerified = true;
     }
     sid = message.sid;
     try { sessionStorage.setItem(SESSION_KEY, sid); } catch { /* storage disabled */ }
-    // Resilient pod-restart recovery: only replay cached filter values when
-    // identity continuity is proven (`sameContext`). Never replay actions.
-    needsStateReplay = hadPrior && sameContext && message.resumed === false;
-    if (needsStateReplay) {
-      // A newer history entry wins. An edit with no navigation remains valid.
-      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
-    }
   },
   snapshot(message) {
     feedback.reset();
@@ -1118,19 +1128,19 @@ function nativeUnavailable() {
 
 function send(id, value) {
   // A click is not a value to be replayed after an offline interval.
-  if (nativeUnavailable() && !canReplay(elements.get(id))) {
+  if ((needsStateReplay || nativeUnavailable()) && !canReplay(elements.get(id))) {
     showToast(french() ? "Connexion interrompue. Vérifiez la vue avant de recommencer." : "Connection lost. Check the view before trying again.", "!");
     return false;
   }
   unsent[id] = value;
-  if (nativeUnavailable()) offlineContracts.set(id, editContract(elements.get(id).data));
+  if (needsStateReplay || nativeUnavailable()) rememberOfflineContract(id);
   const accepted = flush();
   if (accepted !== false) rememberWidgetValue(id, value);
   return accepted;
 }
 
 function flush() {
-  if (socket?.readyState !== WebSocket.OPEN || nativeUnavailable()) return;
+  if (needsStateReplay || socket?.readyState !== WebSocket.OPEN || nativeUnavailable()) return;
   const batch = Object.keys(unsent).length ? { ...unsent } : null;
   const accepted = views.send(batch, payload => {
     socket.send(JSON.stringify(payload));
@@ -1153,9 +1163,7 @@ function setOffline(offline) {
 function connect() {
   // History.replaceState may also change the address without a popstate.
   if (filterSearch !== location.search) {
-    for (const id of Object.keys(unsent)) {
-      if (elements.get(id)?.data.props.url_bound) delete unsent[id];
-    }
+    discardPreviousLink();
     filterSearch = location.search;
   }
   const scheme = location.protocol === "https:" ? "wss" : "ws";
@@ -1163,7 +1171,14 @@ function connect() {
   if (sid) params.set("sid", sid);
   const qs = params.toString();
   socket = new WebSocket(`${scheme}://${location.host}${location.pathname}ws${qs ? `?${qs}` : ""}`);
+  const address = location.search;
   socket.onopen = () => {
+    // The handshake commits to the query string captured by connect().
+    if (address !== location.search) {
+      socket.onmessage = null;
+      socket.close();
+      return;
+    }
     retry = 0;
     setOffline(false);
   };
@@ -1189,7 +1204,12 @@ function connect() {
     conversations.disconnect();
     if (views.current) {
       preserveReplayable(views.outgoing[0]);
-      for (const id of Object.keys(unsent)) if (!canReplay(elements.get(id))) delete unsent[id];
+      for (const id of Object.keys(unsent)) {
+        // A partial snapshot can be missing an otherwise valid field.
+        // Retain only known edits; never queue an action across a drop.
+        if (needsStateReplay && offlineContracts.has(id)) continue;
+        if (!canReplay(elements.get(id))) delete unsent[id];
+      }
       views.reset(null);
     }
     setOffline(true);

@@ -606,6 +606,64 @@ if (scenario === "same_context_keeps_offline_url_edit") {
   assert.deepEqual(ws2.sent.map(m => m["k:region"]), ["Sud"], "an offline URL edit without navigation must survive");
 }
 
+if (scenario === "offline_back_beats_url_edit" || scenario === "offline_url_edit_after_back" || scenario === "queued_url_edit_survives_drop") {
+  await import(appUrl);
+  const ws1 = sockets.at(-1), session = "1".repeat(32);
+  hello(ws1, session, false, CTX_A);
+  snap(ws1, "g1", 1, [regionEl("Nord")]);
+  ws1.recv({ op: "query", params: { region: ["Nord"] } }); // the server publishes url= fields
+  const select = main.children.find(n => n.dataset.id === "k:region").querySelector("select");
+  const choose = value => { select.value = value; select.dispatch("change"); };
+  const back = () => {
+    history.replaceState(null, "", "/?region=Est");
+    for (const fn of listeners.get("popstate") ?? []) fn({}); // a real Back fires popstate
+  };
+  const queued = scenario === "queued_url_edit_survives_drop";
+  if (queued) { choose("Est"); choose("Sud"); } // Est is in flight, Sud waits
+  ws1.close();
+  if (scenario === "offline_back_beats_url_edit") { choose("Sud"); back(); }
+  if (scenario === "offline_url_edit_after_back") { back(); choose("Sud"); }
+  flushTimersMin(250);
+  const ws2 = sockets.at(-1);
+  hello(ws2, session, true, CTX_A);
+  snap(ws2, "g1", 2, [regionEl("Est")]);
+  const wanted = scenario === "offline_back_beats_url_edit" ? [] : ["Sud"];
+  assert.deepEqual(ws2.sent.map(m => m["k:region"]), wanted, "the latest gesture, edit or navigation, must win");
+}
+
+if (scenario === "interrupted_reload_keeps_edit" || scenario === "interrupted_restart_keeps_edit") {
+  const restart = scenario === "interrupted_restart_keeps_edit";
+  await import(appUrl);
+  const ws = sockets.at(-1), session = "1".repeat(32), fresh = restart ? "2".repeat(32) : session;
+  hello(ws, session, false, CTX_A);
+  snap(ws, "g1", 1, [noteEl("10")]);
+  ws.close();
+  const field = findInput("k:note");
+  field.value = "12";
+  field.dispatch("change");
+  await import(appUrl + "?reload");
+  const first = sockets.at(-1);
+  hello(first, fresh, !restart, CTX_A);
+  // The connection drops again before the first complete screen.
+  first.recv({ op: "snapshot", elements: restart ? [] : [noteEl("10")], page: null, query: null, run: { busy: true, native: stamp("g2", 1) } });
+  first.close();
+  flushTimersMin(250);
+  const last = sockets.at(-1);
+  hello(last, fresh, true, CTX_A);
+  snap(last, "g2", 2, [noteEl(restart ? "" : "10")]);
+  assert.deepEqual(last.sent.map(m => m["k:note"]), ["12"]);
+}
+
+if (scenario === "navigation_during_handshake") {
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  history.replaceState(null, "", "/?region=Est");
+  ws.onopen?.();
+  flushTimersMin(250);
+  assert.notEqual(sockets.at(-1), ws, "a socket opened with the previous link must be replaced");
+  assert.equal(new URL(sockets.at(-1).url).searchParams.get("region"), "Est");
+}
+
 if (scenario === "same_account_slider_remount_preserves_last_value") {
   sessionStore.setItem(SESSION_KEY, "1".repeat(32));
   sessionStore.setItem(CTX_KEY, CTX_A);
@@ -827,6 +885,23 @@ if (scenario === "tampered_context_key_purges") {
   assert.equal(sessionStore.getItem(CACHE_KEY), null);
 }
 
+if (scenario === "first_write_refused") {
+  sessionStore.setItem = () => { throw new Error("Quota exceeded"); };
+  await import(appUrl);
+  const first = sockets.at(-1);
+  hello(first, "1".repeat(32), false, CTX_A);
+  snap(first, "g1", 1, [noteEl("10")]);
+  first.close();
+  const field = findInput("k:note");
+  field.value = "12";
+  field.dispatch("change");
+  flushTimersMin(250);
+  const last = sockets.at(-1);
+  hello(last, "2".repeat(32), false, CTX_A);
+  snap(last, "g2", 1, [noteEl("10")]);
+  assert.deepEqual(last.sent.map(m => m["k:note"]), ["12"]);
+}
+
 if (scenario === "storage_disabled") {
   await import(appUrl);
   const ws1 = sockets.at(-1);
@@ -878,11 +953,18 @@ def _run_node(scenario: str) -> None:
         "same_context_resync_preserves_outgoing_only",
         "current_url_beats_offline_edit",
         "same_context_keeps_offline_url_edit",
+        "offline_back_beats_url_edit",
+        "offline_url_edit_after_back",
+        "queued_url_edit_survives_drop",
+        "interrupted_reload_keeps_edit",
+        "interrupted_restart_keeps_edit",
+        "navigation_during_handshake",
         "same_account_slider_remount_preserves_last_value",
         "diff_context_blocks_delayed_slider_tick",
         "diff_context_purges_all_vectors",
         "missing_context_fails_closed",
         "tampered_context_key_purges",
+        "first_write_refused",
         "storage_disabled",
     ],
 )

@@ -29,7 +29,7 @@ CI also checks [floor and current profiles](DEPENDENCIES.md) on Linux.
 
 ### Type checking
 
-The package ships inline type hints (`py.typed`). A local dataset's `distinct(column)` returns a list for static data and inside a derived calculation, but a `Derived` for reactive data outside that calculation. SQL warehouses return a `Derived`. Pass either result directly to `p.select`. For a one-time read outside a calculation, narrow the type first: `values = result.peek() if isinstance(result, p.Derived) else result`.
+The package ships inline type hints (`py.typed`). A local dataset's `distinct(column)` returns a list for static data and inside a derived calculation, but a `Derived` for reactive data outside that calculation. SQL warehouses return a `Derived`. Pass either result directly to `p.select`. For a one-time read outside a calculation, narrow the type first: `values = result.peek() if isinstance(result, p.Derived) else result`. Wait for the result before using `peek()`: an SQL query may still be pending. Pass the derived value to a widget instead of taking a snapshot at mount.
 
 ### Platforms
 

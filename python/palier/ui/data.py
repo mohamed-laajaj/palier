@@ -6,10 +6,10 @@ import json
 import math
 import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Unpack, overload
+from typing import Any, Literal, Unpack, overload
 
 from ..charts import chart_props
 from ..dataset import Dataset, Selection, local
@@ -24,9 +24,6 @@ from ..tables import ipc_buffer, table_view
 from .screen import Props, Screen, TableRoot, current
 from .selection import Domain, linked
 from .warehouse import Warehouse, configured
-
-if TYPE_CHECKING:
-    from ._chat_run import ChatSnapshot
 
 TextSignal = Signal[str] | Signal[str | None]
 NumberSignal = (
@@ -49,12 +46,6 @@ def data(source: Warehouse) -> Warehouse: ...
 
 @overload
 def data(source: str | Path, **cache: Unpack[CacheOptions]) -> Dataset | Warehouse: ...
-
-
-@overload
-def data(
-    source: Sequence[Mapping[Any, Any]] | Mapping[Any, Any] | Signal[Any] | ChatSnapshot,
-) -> Dataset: ...
 
 
 @overload
@@ -494,6 +485,7 @@ def bar(
     x: str,
     y: str | None = None,
     select: None = ...,
+    bind: None = ...,
     color: str | None = None,
     agg: Operation = ...,
     height: int = ...,
@@ -609,6 +601,7 @@ def line(
     key: str | None = ...,
     zoom_group: str | None = ...,
     select: None = ...,
+    bind: None = ...,
     format: str | None = ...,
     unit: str | None = ...,
     y_ref: float | NumberSignal | None = ...,
@@ -683,7 +676,7 @@ def area(
     data: Any, *, x: str, y: str, color: str | None = ..., agg: Operation = ...,
     title: str | TextSignal | None = ..., height: int = ..., key: str | None = ...,
     zoom_group: str | None = ..., span: int | None = ..., select: None = ...,
-    format: str | None = ..., unit: str | None = ...,
+    bind: None = ..., format: str | None = ..., unit: str | None = ...,
     y_ref: float | NumberSignal | None = ..., label: str | None = ...,
     stacked: bool | Literal["percent"] = ..., cadence: Literal["day"] | None = ...,
 ) -> None: ...

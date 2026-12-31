@@ -53,13 +53,30 @@ def test_installed_package_typing_contract_positive_and_negative(tmp_path: Path)
         "assert_type(r, State[str])\n"
         "m = p.select('M', ['a', 'b'], multiple=True, empty='none')\n"
         "assert_type(m, State[Selection[str]])\n"
+        "scalar = p.state(1)\n"
+        "multi: State[Selection[int]] = p.state(Selection((1,)))\n"
+        "assert_type(p.select('S1', [1, 2], multiple=True, bind=multi), State[Selection[int]])\n"
+        "assert_type(p.select('S2', lambda: [1, 2], multiple=True, bind=multi), Derived[Selection[int]])\n"
+        "assert_type(p.select('S3', [1, 2], multiple=True, value=[1]), State[Selection[int]])\n"
+        "assert_type(p.select('S4', lambda: [1, 2], multiple=True, value=[1]), Derived[Selection[int]])\n"
+        "assert_type(p.select('S5', [1, 2], multiple=False, bind=scalar), State[int])\n"
+        "assert_type(p.select('S6', lambda: [1, 2], multiple=False, bind=scalar), Derived[int | None])\n"
         "def dyn_select(many: bool) -> None:\n"
         "    assert_type(p.select('Dyn', ['a', 'b'], multiple=many), State[str] | State[Selection[str]])\n"
+        "    assert_type(p.select('DynL', lambda: ['a', 'b'], multiple=many), Derived[Selection[str]] | Derived[str | None])\n"
         "d = p.derived(lambda: n() + 1)\n"
         "assert_type(d, Derived[int])\n"
         "p.metric('X', d, format='EUR')\n"
         "rows = p.data([{'city': 'Lyon', 'month': 'm1', 'amount': 10, 'target': 12}])\n"
-        "assert_type(rows, Dataset)\n"
+        "assert_type(rows, Dataset | Warehouse)\n"
+        "rows_any: list[dict[str, Any]] = [{'city': 'Lyon', 'month': 'm1', 'amount': 10, 'target': 12}]\n"
+        "assert_type(p.data(rows_any), Dataset | Warehouse)\n"
+        "dict_any: dict[str, list[Any]] = {'city': ['Lyon']}\n"
+        "assert_type(p.data(dict_any), Dataset | Warehouse)\n"
+        "sig_any: State[list[dict[str, Any]]] = p.state(rows_any)\n"
+        "assert_type(p.data(sig_any), Dataset | Warehouse)\n"
+        "drv_any: Derived[list[dict[str, Any]]] = p.derived(lambda: rows_any)\n"
+        "assert_type(p.data(drv_any), Dataset | Warehouse)\n"
         "orders = p.data(p.sql.duckdb('orders', database='shop.duckdb'), ttl='1m')\n"
         "assert_type(orders, Warehouse)\n"
         "orders.refresh()\n"
@@ -79,8 +96,14 @@ def test_installed_package_typing_contract_positive_and_negative(tmp_path: Path)
         "assert_type(p.waterfall(rows, x='city', y='amount', select='city'), Chart)\n"
         "assert_type(p.bullet(rows, x='city', y='amount', target='target', select='city'), Chart)\n"
         "assert_type(p.heatmap(rows, x='city', y='month', value='amount', select=('city', 'month')), Chart)\n"
-        "assert_type(p.area(rows, x='month', y='amount'), None)\n"
-        "assert_type(p.scatter(rows, x='amount', y='target'), None)\n"
+        "assert_type(p.bar(rows, x='city', y='amount', bind=None), None)\n"
+        "assert_type(p.line(rows, x='month', y='amount', bind=None), None)\n"
+        "assert_type(p.area(rows, x='month', y='amount', bind=None), None)\n"
+        "assert_type(p.scatter(rows, x='amount', y='target', bind=None), None)\n"
+        "assert_type(p.waterfall(rows, x='city', y='amount', bind=None), None)\n"
+        "assert_type(p.bullet(rows, x='city', y='amount', target='target', bind=None), None)\n"
+        "assert_type(p.heatmap(rows, x='city', y='month', value='amount', bind=None), None)\n"
+        "assert_type(p.histogram(rows, x='amount', bind=None), None)\n"
         "opt_ref: p.Derived[str | None] = p.derived(lambda: 'm1' if r() == 'a' else None)\n"
         "p.line(rows, x='month', y='amount', color='city', reference=opt_ref, title=opt_ref, y_ref=p.slider('Y', 0, 20, 10))\n"
         "@p.query\n"
@@ -108,10 +131,28 @@ def test_installed_package_typing_contract_positive_and_negative(tmp_path: Path)
         ("bad_state: p.State[str] = n", "[assignment]"),
         ("p.metric('X', 1, formatt='EUR')", "[call-arg]"),
         ("p.select('R', ['a', 'b'], empty='none')", "[call-overload]"),
+        ("p.select('B1', [1, 2], multiple=True, bind=scalar)", "[call-overload]"),
+        ("p.select('B2', lambda: [1, 2], multiple=True, bind=scalar)", "[call-overload]"),
+        ("p.select('B3', [1, 2], multiple=True, value=1)", "[call-overload]"),
+        ("p.select('B4', lambda: [1, 2], multiple=True, value=1)", "[call-overload]"),
+        ("p.select('B5', [1, 2], multiple=False, bind=multi)", "[call-overload]"),
+        ("p.select('B6', lambda: [1, 2], multiple=False, bind=multi)", "[call-overload]"),
+        ("p.select('B7', [1, 2], multiple=_flag(), empty='none')", "[call-overload]"),
         ("p.histogram(rows, x='amount').filtered", "[attr-defined]"),
         ("p.heatmap(rows, x='city', y='month', value='amount', select='city')", "[call-overload]"),
+        ("p.bar(rows, x='city', y='amount', bind=sel)", "[call-overload]"),
+        ("p.line(rows, x='month', y='amount', bind=sel)", "[call-overload]"),
+        ("p.area(rows, x='month', y='amount', bind=sel)", "[call-overload]"),
         ("p.scatter(rows, x='amount', y='target', bind=sel)", "[call-overload]"),
-        ("rows.refresh()", "[attr-defined]"),
+        ("p.waterfall(rows, x='city', y='amount', bind=sel)", "[call-overload]"),
+        ("p.bullet(rows, x='city', y='amount', target='target', bind=sel)", "[call-overload]"),
+        ("p.heatmap(rows, x='city', y='month', value='amount', bind=sel)", "[call-overload]"),
+        ("p.histogram(rows, x='amount', bind=sel)", "[call-overload]"),
+        ("rows.refresh()", "[union-attr]"),
+        ("d_any.refresh()", "[union-attr]"),
+        ("d_any.totally_fake()", "[union-attr]"),
+        ("p.data(sig_any).refresh()", "[union-attr]"),
+        ("p.data(drv_any).refresh()", "[union-attr]"),
         ("p.data([{'a': 1}], ttl='1m')", "[call-overload]"),
         ("p.line(rows, x='month', y='amount', reference=p.derived(lambda: 123))", "[arg-type]"),
         ("p.line(rows, x='month', y='amount', y_ref=p.state('bad'))", "[arg-type]"),
@@ -119,10 +160,19 @@ def test_installed_package_typing_contract_positive_and_negative(tmp_path: Path)
         ("total.data().nope()", "[attr-defined]"),
     ]
     preamble = [
+        "from typing import Any",
         "import palier as p",
         "n = p.state(1)",
+        "scalar = p.state(1)",
+        "multi: p.State[p.Selection[int]] = p.state(p.Selection((1,)))",
         "rows = p.data([{'city': 'Lyon', 'month': 'm1', 'amount': 10, 'target': 12}])",
+        "rows_any: list[dict[str, Any]] = [{'city': 'Lyon', 'month': 'm1', 'amount': 10, 'target': 12}]",
+        "d_any = p.data(rows_any)",
+        "sig_any: p.State[list[dict[str, Any]]] = p.state(rows_any)",
+        "drv_any: p.Derived[list[dict[str, Any]]] = p.derived(lambda: rows_any)",
         "sel: p.State[p.Selection[str]] = p.state(p.Selection())",
+        "def _flag() -> bool:",
+        "    return True",
         "@p.query(scope='user')",
         "async def total() -> int:",
         "    return 1",

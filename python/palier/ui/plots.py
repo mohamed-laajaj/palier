@@ -108,7 +108,7 @@ def scatter(
     zoom_group: str | None = ..., span: int | None = ...,
     format: str | None = ..., unit: str | None = ...,
     y_ref: float | NumberSignal | None = ..., label: str | None = ...,
-    select: None = ...,
+    select: None = ..., bind: None = ...,
 ) -> None: ...
 
 
@@ -191,7 +191,7 @@ def waterfall(
     data: Any, *, x: str, y: str, start: float = ..., start_label: str | None = ...,
     end_label: str | None = ..., format: str | None = ..., unit: str | None = ...,
     title: str | TextSignal | None = ..., height: int = ..., key: str | None = ..., span: int | None = ...,
-    select: None = ...,
+    select: None = ..., bind: None = ...,
 ) -> None: ...
 
 
@@ -243,7 +243,7 @@ def bullet(
     data: Any, *, x: str, y: str, target: str | float, format: str | None = ...,
     unit: str | None = ..., title: str | TextSignal | None = ..., height: int = ...,
     key: str | None = ..., span: int | None = ...,
-    select: None = ...,
+    select: None = ..., bind: None = ...,
 ) -> None: ...
 
 
@@ -286,7 +286,7 @@ def heatmap(
     data: Any, *, x: str, y: str, value: str, agg: Literal["sum", "mean"] = ...,
     format: str | None = ..., unit: str | None = ..., title: str | TextSignal | None = ...,
     height: int = ..., key: str | None = ..., span: int | None = ...,
-    select: None = ...,
+    select: None = ..., bind: None = ...,
 ) -> None: ...
 
 
@@ -337,7 +337,7 @@ def histogram(
 def histogram(
     data: Any, *, x: str, bins: int = ..., format: str | None = ..., unit: str | None = ...,
     title: str | TextSignal | None = ..., height: int = ..., key: str | None = ..., span: int | None = ...,
-    select: None = ...,
+    select: None = ..., bind: None = ...,
 ) -> None: ...
 
 

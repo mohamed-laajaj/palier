@@ -29,7 +29,7 @@ La CI vérifie aussi un [profil minimal et un profil courant](DEPENDENCIES.md) s
 
 ### Vérification des types
 
-Le paquet fournit ses annotations de types (`py.typed`). Sur un jeu local, `distinct(column)` renvoie une liste pour des données statiques ou dans un calcul dérivé, et un `Derived` pour des données réactives hors de ce calcul. Un entrepôt SQL renvoie un `Derived`. Passez directement le résultat à `p.select`. Pour une lecture ponctuelle hors calcul, distinguez les deux cas : `values = result.peek() if isinstance(result, p.Derived) else result`.
+Le paquet fournit ses annotations de types (`py.typed`). Sur un jeu local, `distinct(column)` renvoie une liste pour des données statiques ou dans un calcul dérivé, et un `Derived` pour des données réactives hors de ce calcul. Un entrepôt SQL renvoie un `Derived`. Passez directement le résultat à `p.select`. Pour une lecture ponctuelle hors calcul, distinguez les deux cas : `values = result.peek() if isinstance(result, p.Derived) else result`. Attendez que le résultat soit disponible avant d’appeler `peek()` : la requête SQL peut encore être en cours. Au montage, passez la valeur dérivée au widget plutôt que de la lire une fois.
 
 ### Plateformes
 

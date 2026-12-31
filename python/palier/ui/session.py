@@ -11,7 +11,7 @@ from types import CodeType
 from typing import Any
 
 from ..config import Project, load_project
-from ..diagnostics import without_frames
+from ..diagnostics import report, with_reference, without_frames
 from ..reactive import State
 from ..user import UserContext
 from .jobs import Broker, WorkerLoop
@@ -168,13 +168,14 @@ class ReactiveSession:
     def _drain_jobs(screen: Screen) -> None:
         try:
             screen.jobs.drain()
-        except Exception:
+        except Exception as exc:
             if not screen.runtime.failure:
                 if screen.chat:
                     screen.chat.journal.settle(aborted_batch=True)
                 raise
             # A fatal failure is handled by _flush, including pending cards
             # and other commands that were not in this particular batch.
+            screen.fatal = exc
 
     def resume(self, query: Props | None) -> None:
         screen = self.screen
@@ -318,10 +319,10 @@ class ReactiveSession:
                         screen.jobs.resume()
                     for state, value in {**screen.changed_files(), **changes}.items():
                         state.set(value)
-        except Exception:
+        except Exception as exc:
             if not screen.runtime.failure:
                 raise
-            # A disposed branch cannot display its own command error.
+            screen.fatal = exc  # A disposed branch cannot display its own command error.
         self._flush()
 
     def _flush(self, *, sync_url: bool = False) -> None:
@@ -361,7 +362,7 @@ class ReactiveSession:
                                          "read_only": True, "disabled": True})
             self._retired.update(screen.ids)
             self._retired.update(screen._removed)
-            reason, work = screen.runtime.failure, screen.runtime.work
+            reason, work, fatal = screen.runtime.failure, screen.runtime.work, screen.fatal
             locale = screen.locale
             if screen.french:
                 reason = {
@@ -370,6 +371,9 @@ class ReactiveSession:
                     "Source file changed during read. Reload the application.":
                         "Le fichier source a changé pendant la lecture. Rechargez l’application.",
                 }.get(reason, reason)
+            if fatal is not None:
+                report(fatal)
+                reason = with_reference(reason, fatal, french=screen.french)
             screen.close()
             screen = self.screen = self._new_screen()
             screen.locale = locale

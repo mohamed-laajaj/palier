@@ -11,7 +11,9 @@ Le message d’une exception peut contenir le nom d’un client, une requête ou
 | Une commande arrêtée par une `TimeoutError` ou une `ConnectionError` | « Issue indéterminée. » L’écriture a pu aboutir : vérifiez avant de recommencer. |
 | Une réponse du chat | La réponse est signalée en échec. |
 
-`query.error` contient ce même texte fixe : vous pouvez l’afficher. Quelques refus viennent de Palier, par exemple quand une commande lit une requête qui n’est pas prête. Ils gardent leur propre texte, qui ne contient jamais de valeur.
+Chaque message se termine par une référence que le visiteur peut vous transmettre, par exemple `Référence : E-1A65032E`. La section [Trouver la cause](#trouver-la-cause) indique où la chercher.
+
+`query.error` contient ce même texte fixe et la référence : vous pouvez l’afficher. Quelques refus viennent de Palier, par exemple quand une commande lit une requête qui n’est pas prête. Ils gardent leur propre texte, qui ne contient jamais de valeur, et n’ont pas de référence.
 
 ## Expliquer un refus au visiteur
 
@@ -44,6 +46,26 @@ Une formule qui intercepte l’échec d’une lecture asynchrone reçoit aussi l
 
 ## Trouver la cause
 
-Lancez `palier run --inspect app.py`. La trace complète s’affiche dans votre terminal, pas dans la page. Elle peut contenir des données : n’utilisez pas `--inspect` pour un service dont la sortie est collectée.
+Cherchez la référence dans la sortie de `palier run` :
 
-`palier export html` s’arrête si une formule, une lecture ou le script échoue. La cause s’affiche dans le terminal et aucun rapport n’est écrit.
+```text
+palier: E-1A65032E ValueError at app.py:7 in charger, called at app.py:14 in lignes
+```
+
+La référence désigne un endroit de votre code, pas un visiteur ni un instant. Deux visiteurs qui citent la même ont rencontré la même erreur. Elle ne change pas au redémarrage, mais change si vous déplacez les lignes concernées.
+
+Une erreur affichée par plusieurs éléments est écrite et comptée une seule fois. Si elle se reproduit, sa ligne n’est réécrite qu’après une minute, avec le nombre de répétitions. Chaque worker applique cette limite de son côté.
+
+Pour une alerte, surveillez le compteur de `/metrics` : `app_errors` en JSON, `palier_app_errors_total` au format Prometheus. Il compte toutes les erreurs depuis le démarrage du serveur, y compris les répétitions qui ne sont pas écrites. Une exception interceptée par votre code, une lecture remplacée par de nouveaux paramètres ou une demande annulée ne sont pas des erreurs.
+
+Une page de tableau distant impossible à lire est aussi écrite et comptée, mais le tableau n’affiche pas de référence.
+
+### Ce que contient le journal
+
+Une ligne contient des types d’exception, des noms de fichiers relatifs au dossier d’import, des numéros de ligne et des noms de fonctions. Elle ne contient ni message, ni valeur, ni chemin absolu. Les noms de fichiers et de fonctions décrivent tout de même votre application : protégez le journal comme le code source. Palier ne filtre pas ce que votre code affiche ou journalise lui-même.
+
+### Voir la trace complète
+
+Lancez `palier run --inspect app.py`. La trace de chaque erreur s’affiche dans votre terminal, pas dans la page. Elle peut contenir des données : n’utilisez pas `--inspect` pour un service dont la sortie est collectée.
+
+`palier export html` s’arrête si une formule, une lecture ou le script échoue. La cause s’affiche dans le terminal et aucun rapport n’est écrit. Un rapport qui affiche `query.error` est bien écrit, et la ligne de sa référence s’affiche dans le terminal.

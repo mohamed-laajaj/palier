@@ -179,8 +179,8 @@ Réserver la même place dans deux sessions
 Ouvrir la page dans deux fenêtres indépendantes, par exemple une normale et
 une privée. Les deux proposent initialement la place 1 de l’atelier Python.
 Réserver dans la première, puis dans la seconde : la seconde reçoit un
-conflit. Actualiser et réserver à nouveau dans celle-ci pour obtenir la
-place 2. Le fichier reservations.palier.sqlite3 est créé à côté de l’exemple
+conflit. La disponibilité se met à jour automatiquement. Cliquer à nouveau
+dans cette fenêtre pour obtenir la place 2. Le fichier reservations.palier.sqlite3 est créé à côté de l’exemple
 et conserve les réservations entre lancements.
 
 Le navigateur fixe la génération, la révision affichée et l’identifiant

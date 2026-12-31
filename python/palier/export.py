@@ -21,7 +21,7 @@ import pyarrow as pa
 
 from . import __version__
 from .config import load_project
-from .diagnostics import observing
+from .diagnostics import Journal, claim, observing
 from .hashing import csp_sha256_b64
 from .ui.snapshot import SnapshotError, capture
 
@@ -1227,13 +1227,19 @@ def export_html(
             if script_dir not in sys.path:
                 sys.path.insert(0, script_dir)
                 added_sys_path = script_dir
-        causes: list[str] = []
+        failures: list[BaseException] = []
         try:
-            with observing(lambda error, _: causes.append(f"{type(error).__name__}: {error}")):
+            with observing(lambda error, _: failures.append(error)):
                 screen = capture(source, path, project, emit, query, timeout)
         except SnapshotError as exc:
             # No report is written. Tell the caller, who ran the script, why.
+            causes = [f"{type(error).__name__}: {error}" for error in failures]
             raise ExportScriptError(" ".join(dict.fromkeys([str(exc), *causes]))) from exc
+        # The app wrote a reference in its report instead of failing. Leave the line it points to.
+        journal = Journal()
+        for error in failures:
+            if failure := claim(error):
+                journal.record(**failure.record)
     finally:
         if added_sys_path is not None:
             sys.path.remove(added_sys_path)

@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
+from urllib.request import urlopen
 
 import pytest
 import websockets
+from test_error_privacy import fixed
 from test_server_e2e import _reactive_server
 
 PRIVATE = "PRIVATE-VALUE-7F3A"
@@ -103,18 +106,35 @@ def test_every_failure_is_neutral_for_the_visitor(app, tmp_path, capfd, flags):
         visitor, again = asyncio.run(visit(port))
     for reader in (visitor, again):
         assert PRIVATE not in "".join(reader.raw)
-        assert set(reader.props("error", "body")) == {"This content could not be loaded."}
-        assert {"Healthy sibling", "State: This content could not be loaded."} <= set(reader.props("text", "body"))
-        assert reader.props("button", "error") == ["Command failed."]
+        assert {fixed(body) for body in reader.props("error", "body")} == {"This content could not be loaded."}
+        state, = (body for body in reader.props("text", "body") if body.startswith("State: "))
+        assert fixed(state) == "State: This content could not be loaded."
+        assert "Healthy sibling" in reader.props("text", "body")
+        assert [fixed(error) for error in reader.props("button", "error")] == ["Command failed."]
     printed = "".join(capfd.readouterr())
+    # What the visitor quotes leads to the cause, and one place is written once.
+    journal = [line for line in printed.splitlines() if line.startswith("palier: E-")]
+    told = set(re.findall(r"E-[0-9A-F]{8}", "".join(visitor.raw)))
+    assert told == {line.split()[1] for line in journal} and len(journal) == len(told) == 6, printed
+    assert all(line.split()[2] == "ValueError" and " at app.py:" in line for line in journal)
     if "--inspect" in flags:  # The developer's terminal has the detail, and only on request.
-        assert "Traceback" in printed and printed.count(f"ValueError: refused for {PRIVATE}") >= 6
+        assert printed.count(f"ValueError: refused for {PRIVATE}") == printed.count("Traceback") == 6
     else:
-        assert PRIVATE not in printed
+        assert PRIVATE not in printed and "Traceback" not in printed
+
+
+def counters(port):
+    """The same count in both public formats."""
+    base = f"http://127.0.0.1:{port}/metrics"
+    with urlopen(base, timeout=5) as reply:
+        value = json.load(reply).get("app_errors")
+    with urlopen(base + "?format=prometheus", timeout=5) as reply:
+        found = re.search(r"^palier_app_errors_total (\d+)$", reply.read().decode(), re.MULTILINE)
+    return value, found and int(found[1])
 
 
 @pytest.mark.parametrize("flags", [(), ("--isolate-sessions",)], ids=["service", "isolated"])
-def test_script_that_fails_to_start_is_not_described(app, tmp_path, capfd, flags):
+def test_script_that_fails_for_every_visitor_is_written_once(app, tmp_path, capfd, flags):
     async def visit(port):
         async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
             visitor = Visitor(ws)
@@ -122,9 +142,37 @@ def test_script_that_fails_to_start_is_not_described(app, tmp_path, capfd, flags
             return visitor
 
     with _reactive_server(app(SOURCE + "fail()\n"), tmp_path, *flags) as port:
-        visitor = asyncio.run(visit(port))
-    assert visitor.props("error", "body") == ["This content could not be loaded."]
-    assert PRIVATE not in "".join(visitor.raw) + "".join(capfd.readouterr())
+        visitors = [asyncio.run(visit(port)) for _ in range(3)]
+    bodies = [body for visitor in visitors for body in visitor.props("error", "body")]
+    assert len(bodies) == 3 and len(set(bodies)) == 1 and fixed(bodies[0]) == "This content could not be loaded."
+    printed = "".join(capfd.readouterr())
+    assert PRIVATE not in "".join(raw for visitor in visitors for raw in visitor.raw) + printed
+    assert [line.split()[1] for line in printed.splitlines() if "ValueError" in line] == bodies[0].split()[-1:]
+
+
+@pytest.mark.parametrize("flags", [(), ("--isolate-sessions",)], ids=["service", "isolated"])
+def test_each_failure_moves_the_public_counter_by_one(app, tmp_path, flags):
+    async def visit(port):
+        async with websockets.connect(f"ws://127.0.0.1:{port}/ws") as ws:
+            visitor = Visitor(ws)
+            await visitor.until(visitor.idle)
+            seen = [counters(port)]
+            for value in (1, 2, 0, 3):
+                await visitor.send({"k:level": value})
+                await visitor.until(visitor.idle)
+                seen.append(counters(port))
+            return seen
+
+    source = SOURCE + """
+level = p.slider("Level", 0, 9, 0, key="level")
+@p.derived
+def total(): return fail() if level() else 0
+p.text(total)
+p.text(p.derived(lambda: f"Total {total()}"))
+"""
+    with _reactive_server(app(source), tmp_path, *flags) as port:
+        seen = asyncio.run(visit(port))
+    assert seen == [(count, count) for count in (0, 1, 2, 2, 3)]
 
 
 def test_export_command_explains_the_failure_to_its_caller(app, tmp_path):

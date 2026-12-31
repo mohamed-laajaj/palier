@@ -1,0 +1,333 @@
+"""One failure, one incident: a reference for the visitor, a line and a count for the operator."""
+
+import re
+import sys
+import textwrap
+import threading
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+from palier import diagnostics
+from palier.diagnostics import ContainedError, Journal, observing, trace
+from palier.export import export_html
+from palier.ui.session import Program
+from palier.worker import Runner
+from test_chat_actions import _cards, _decide
+from test_chat_foundations import _events, _request
+from test_error_privacy import (  # noqa: F401
+    MOUNTS,
+    PRIVATE,
+    READ,
+    SOURCE,
+    click,
+    fixed,
+    leaves,
+    texts,
+    vault,
+)
+
+REFERENCE = re.compile(r"\bE-[0-9A-F]{8}\b")
+
+
+def test_recursive_cause_is_finite():
+    wrapper = ContainedError()
+    wrapper.__cause__ = wrapper
+    assert trace(wrapper).line == "ContainedError from ContainedError"
+
+
+@pytest.fixture
+def visit(tmp_path, monkeypatch, vault):  # noqa: F811 - the shared fixture
+    """Run sessions as the worker does: same observer, same journal, frames as they leave."""
+    monkeypatch.syspath_prepend(tmp_path)
+    runners, scopes = [], []
+
+    def start(source, journal=None, *, settle=True):
+        path, frames = tmp_path / "app.py", []
+        path.write_text(SOURCE + textwrap.dedent(source), encoding="utf-8")
+        runner = Runner("synthetic", Program.load(path), SimpleNamespace(send=lambda op, _: frames.append(op) or 0),
+                        journal=journal or Journal())
+        runners.append(runner)
+        scopes.append(observing(runner._observe))
+        scopes[-1].__enter__()
+        runner.session.run()
+        if settle:
+            runner.session.settle()
+        return runner.session, frames
+
+    yield start
+    for scope in reversed(scopes):
+        scope.__exit__(None, None, None)
+    for runner in runners:
+        runner.session.close()
+
+
+@pytest.fixture
+def journal(capfd, tmp_path):
+    """The lines written since the last call. None can hold a message or a private folder."""
+    def read():
+        written = capfd.readouterr().err
+        assert PRIVATE not in written and str(tmp_path) not in written and "Traceback" not in written
+        return [line.removeprefix("palier: ") for line in written.splitlines()]
+    return read
+
+
+def incidents(frames):
+    return [op for op in frames if op["op"] == "app_error"]
+
+
+def told(frames):
+    """Every reference that a visitor can read, wherever it is shown."""
+    return set(REFERENCE.findall(repr([op for op in frames if op["op"] != "app_error"])))
+
+
+COMMAND = "@p.command\n{0}def act(): vault.fail()\np.button('Act', command=act, key='act')"
+SURFACES = {
+    **MOUNTS,
+    "command": COMMAND.format(""),
+    "async command": COMMAND.format("async "),
+    "navigation during a command": """
+def first():
+    @p.command
+    async def act():
+        await asyncio.to_thread(vault.release.wait, 5)
+        vault.fail()
+    p.button("Act", command=act, key="act")
+p.navigation({"First": first, "Second": lambda: p.text("Second")})""",
+}
+
+
+@pytest.mark.parametrize("name", SURFACES)
+def test_each_failure_is_told_written_and_counted_once(visit, journal, vault, name):  # noqa: F811
+    app, frames = visit(SURFACES[name])
+    if "command" in name:
+        assert not incidents(frames) and not told(frames)
+        app.update(app.prepare({"k:act": True}, intent="click"))
+        if name.startswith("navigation"):
+            tabs = next(op["id"] for op in frames if op.get("kind") == "tabs")
+            app.update(app.prepare({tabs: 1}))
+        vault.release.set()
+        app.settle()
+    [incident], [line] = incidents(frames), journal()
+    assert told(frames) == {incident["reference"]}
+    assert line == f"{incident['reference']} {incident['line']}"
+    kind = "SystemExit" if name == "exit" else "ValueError"
+    assert incident["line"].startswith(f"{kind} at test_error_privacy.py:") and " in fail" in line
+    # The application gave vault.fail itself to Palier: there is no caller to name.
+    assert ("called at app.py:" in line) is (name not in ("formula", "formula chain", "page"))
+    assert set(incident) == {"op", "sid", "reference", "line"}
+
+
+def test_chat_answer_block_and_proposal_quote_their_own_line(visit, journal):
+    app, frames = visit("""
+@p.command
+def write(): vault.fail()
+bot = p.chat(key="assistant")
+@bot.block
+def report(): vault.fail()
+@bot.on_message()
+def reply(turn):
+    if turn.text == "answer":
+        vault.fail()
+    yield turn.block(report) if turn.text == "block" else turn.propose("Write", command=write, key="w")""")
+    _request(app, text="answer")
+    end, lines = _events(frames)[-1], journal()
+    assert end["status"] == "failed" and [end["reference"]] == [line.split()[0] for line in lines]
+    assert lines[0].endswith(" in reply")
+    _request(app, text="block")
+    [line] = journal()
+    assert REFERENCE.findall(leaves(frames)[-1]) == [line.split()[0]] and line.endswith(" in report")
+    _request(app, text="offer")
+    _decide(app, _cards(frames)[-1])
+    decisions = [e for e in _events(frames) if e["op"] == "chat_decision"]
+    [line] = journal()
+    assert "reference" not in decisions[0] and decisions[-1]["reference"] == line.split()[0]
+    assert line.endswith(" in write") and len(incidents(frames)) == 3
+
+
+def test_a_read_shown_in_several_places_is_one_incident(visit, journal):
+    _, frames = visit(READ.format("async ") + """
+p.text(rows)
+p.metric("Rows", rows)
+p.text(p.derived(lambda: f"Rows {rows()}"))
+p.text(p.derived(lambda: f"State: {rows.error()}"))""")
+    assert len({op["id"] for op in frames if op.get("kind") == "error"}) == 3
+    [incident] = incidents(frames)
+    assert told(frames) == {incident["reference"]} and len(journal()) == 1
+    assert REFERENCE.search(texts(frames)[-1])
+
+
+def test_a_repeated_failure_is_counted_each_time_but_not_written_each_time(visit, journal, monkeypatch):
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(diagnostics, "monotonic", lambda: clock.now)
+    app, frames = visit("""
+level = p.slider("Level", 0, 100, 1, key="level")
+def broken(): vault.fail(ValueError if level() else KeyError)
+p.text(p.derived(broken))""")
+    for value in range(2, 22):
+        app.update(app.prepare({"k:level": value}))
+    assert len(incidents(frames)) == 21 and len(told(frames)) == 1
+    [first] = journal()
+    clock.now += diagnostics.QUIET_SECONDS
+    app.update(app.prepare({"k:level": 50}))
+    assert journal() == [f"{first} (20 more since the last line)"]
+    app.update(app.prepare({"k:level": 0}))  # Another reason at the same place is not a repeat.
+    [other] = journal()
+    assert "KeyError" in other and other.split()[0] != first.split()[0]
+
+
+def test_the_journal_forgets_the_oldest_places(capfd):
+    journal = Journal()
+    for i in range(diagnostics.MAX_PLACES + 1):
+        journal.record(f"E-{i:08X}", "ValueError")
+    capfd.readouterr()
+    journal.record(f"E-{1:08X}", "ValueError")
+    assert not capfd.readouterr().err
+    journal.record(f"E-{0:08X}", "ValueError")
+    assert capfd.readouterr().err == "palier: E-00000000 ValueError\n"
+    assert len(journal._places) == diagnostics.MAX_PLACES
+
+
+def test_a_closed_journal_does_not_stop_the_session(visit, monkeypatch):
+    monkeypatch.setattr(sys, "stderr", SimpleNamespace(write=lambda _: (_ for _ in ()).throw(BrokenPipeError())))
+    _, frames = visit("p.text('Healthy sibling')\n" + MOUNTS["formula"])
+    assert len(incidents(frames)) == 1 and "Healthy sibling" in texts(frames)
+
+
+def test_a_failure_handled_by_the_application_is_no_incident(visit, journal):
+    _, frames = visit("""
+def safe():
+    try:
+        vault.fail()
+    except ValueError:
+        return "No data"
+p.text(p.derived(safe))""")
+    assert texts(frames) == ["No data"]
+    assert not incidents(frames) and not journal() and not told(frames)
+
+
+def test_a_failed_read_that_nobody_waits_for_is_no_incident(visit, journal, vault):  # noqa: F811
+    vault.raised = threading.Event()
+    app, frames = visit("""
+item = p.slider("Item", 0, 9, 0, key="item")
+@p.query(inputs={"item": item})
+def rows(item):
+    if item == 1:
+        vault.entered.set()
+        vault.release.wait(5)
+        vault.raised.set()
+        vault.fail()
+    return item
+p.text(p.derived(lambda: f"Rows {rows()}"))""")
+    app.update(app.prepare({"k:item": 1}))
+    assert vault.entered.wait(3)
+    app.update(app.prepare({"k:item": 2}))
+    vault.release.set()
+    assert vault.raised.wait(3)
+    app.settle()
+    assert texts(frames)[-1] == "Rows 2"
+    assert not incidents(frames) and not journal() and not told(frames)
+
+
+@pytest.mark.parametrize(("prefix", "advice"), [("", "This value is pending."), ("async ", "Bind it to button args=.")])
+def test_a_refusal_from_palier_stays_readable_and_is_no_incident(visit, journal, vault, prefix, advice):  # noqa: F811
+    app, frames = visit(f"""
+@p.query
+async def rows(): await asyncio.to_thread(vault.release.wait, 5)
+@p.command
+{prefix}def act(): rows()
+p.text(rows)
+p.button("Act", command=act, key="act")""", settle=False)
+    app.update(app.prepare({"k:act": True}, intent="click"))
+    vault.release.set()
+    app.settle()
+    [error] = {op["props"]["error"] for op in frames if op.get("id") == "k:act" and op["props"].get("error")}
+    assert error.endswith(advice) and not told(frames)
+    assert not incidents(frames) and not journal()
+
+
+def test_a_place_keeps_its_reference_in_every_session(visit, journal):
+    source, shared = "p.text(p.derived(vault.fail))\np.text(p.derived(lambda: 1 / 0))", Journal()
+    (_, first), (_, second) = visit(source, shared), visit(source, shared)
+    assert told(first) == told(second) and len(told(first)) == 2
+    assert len(incidents(first)) == len(incidents(second)) == 2 and len(journal()) == 2
+
+
+@dataclass(frozen=True)
+class Rejected(Exception):
+    """An application's exception can refuse the attributes that Palier would like to set."""
+
+    code: str
+
+
+class Uncopyable(Exception):
+    def __copy__(self):
+        raise TypeError("not copyable")
+
+
+@pytest.mark.parametrize("kind", [Rejected, Uncopyable])
+@pytest.mark.parametrize("prefix", ["", "async "], ids=["thread", "async"])
+def test_exceptions_that_resist_are_still_reported(visit, journal, vault, monkeypatch, kind, prefix):  # noqa: F811
+    monkeypatch.setattr(vault, "kind", kind, raising=False)
+    _, frames = visit(f"""
+@p.query
+{prefix}def rows(): vault.fail(vault.kind)
+total = p.derived(rows)
+p.text(total)
+p.text(p.derived(lambda: f"Total {{total()}}"))""")
+    assert len(leaves(frames)) >= 2 and {fixed(body) for body in leaves(frames)} == {"This content could not be loaded."}
+    [incident], [line] = incidents(frames), journal()
+    assert told(frames) == {incident["reference"]} and f" {kind.__name__} at " in line
+
+
+def failed(action):
+    try:
+        action()
+    except BaseException as exc:  # noqa: BLE001 - the subject of these tests
+        return trace(exc)
+    raise AssertionError("Nothing was raised.")
+
+
+def test_the_line_names_causes_groups_and_the_library_that_raised():
+    def translated():
+        try:
+            raise LookupError(PRIVATE)
+        except LookupError as exc:
+            raise RuntimeError(PRIVATE) from exc
+
+    def several():
+        raise ExceptionGroup(PRIVATE, [ValueError(PRIVATE), KeyError(PRIVATE), ValueError(PRIVATE)])
+
+    here = r"test_error_diagnostics\.py:\d+"
+    assert re.fullmatch(rf"RuntimeError from LookupError at {here} in translated, called at {here} in failed",
+                        failed(translated).line)
+    assert failed(several).line.startswith("ExceptionGroup[KeyError, ValueError] at ")
+    library = failed(lambda: textwrap.dedent(7)).line
+    assert re.match(rf"\w+ at {here} in <lambda> \(raised at \S+\.py:\d+\)", library), library
+
+
+def test_an_exception_without_a_position_says_where_it_is_shown(visit, journal, tmp_path):
+    duckdb = pytest.importorskip("duckdb")
+    pytest.importorskip("polars")
+    with duckdb.connect(str(tmp_path / "d.db")) as db:
+        db.execute("CREATE TABLE raw(label VARCHAR)")
+        db.execute("INSERT INTO raw VALUES (?)", [PRIVATE])
+        db.execute("CREATE VIEW sales AS SELECT CAST(label AS INTEGER) AS amount FROM raw")
+    (tmp_path / "palier.toml").write_text('[warehouses.sales]\ndriver="duckdb"\ndatabase="d.db"\ntable="sales"\n')
+    _, frames = visit("\n\np.metric('Total', p.data('sales').sum('amount'))")
+    [incident], [line] = incidents(frames), journal()
+    assert "ConversionException" in line and line.endswith(", shown at app.py:4")
+    assert told(frames) == {incident["reference"]}
+
+
+def test_a_script_that_does_not_compile_is_located(visit, journal):
+    _, frames = visit("total = (\n")
+    [incident], [line] = incidents(frames), journal()
+    assert incident["line"] == "SyntaxError at app.py:2" and told(frames) == {line.split()[0]}
+
+
+def test_an_exported_reference_leads_to_a_line(tmp_path, vault, journal):  # noqa: F811
+    report, _ = export_html(SOURCE + READ.format("async ") + "p.text(p.derived(lambda: rows.error()))",
+                            path=str(tmp_path / "app.py"))
+    [line] = journal()
+    assert set(REFERENCE.findall(report)) == {line.split()[0]} and PRIVATE not in report

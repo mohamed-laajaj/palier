@@ -8,6 +8,7 @@ from typing import Any
 
 from ..dataset import Selection
 from ..dataset.sql import Statement
+from ..diagnostics import Observer, observing, report
 from ..reactive import Derived, State
 from ._filters import InvalidFilter
 from .jobs import Context
@@ -28,10 +29,11 @@ from .warehouse import Warehouse
 class RemoteReads:
     """One credit per stream. Only the worker loop touches readers, never a graph thread."""
 
-    def __init__(self, send: Callable[..., Any]) -> None:
+    def __init__(self, send: Callable[..., Any], observe: Observer | None = None) -> None:
         self.readers: dict[str, Reader] = {}
         self.busy: set[str] = set()
         self.send = send
+        self.observe = observe  # the loop is shared: it has no session of its own to report to
 
     async def close(self) -> None:
         readers, self.readers = self.readers, {}
@@ -83,7 +85,9 @@ class RemoteReads:
                 meta, blob = {"error": "xlsx_limit", "done": True}, b""
             except InvalidFilter:
                 meta, blob = {"error": "invalid_filter", "done": True}, b""
-            except Exception:  # noqa: BLE001 - do not leak SQL, local paths or credential details over HTTP
+            except Exception as exc:  # noqa: BLE001 - do not leak SQL, local paths or credential details over HTTP
+                with observing(self.observe):
+                    report(exc)
                 meta, blob = (
                     {"error": "Result unavailable or too large.", "done": True},
                     b"",

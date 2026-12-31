@@ -5,6 +5,9 @@ import { composer, icon } from "./chat_input.js";
 import { historyPanel } from "./chat_history.js";
 import { expired, outcome, proposalCard, Reply, saveTranscript, sources } from "./chat_text.js";
 
+// The same label is in the service journal, never the reason itself.
+const quote = reference => `${french() ? "Référence :" : "Reference:"} ${reference}`;
+
 export class Conversations {
   constructor(control) {
     this.control = control;
@@ -66,6 +69,7 @@ export class Conversations {
       const part = turn?.parts.find(p => p.proposal_id === event.proposal_id);
       if (part) {
         part.status = event.status;
+        part.reference = event.reference;
         view?.proposal(turn, part);
       }
     } else if (last?.run !== run || last.status !== "running") {
@@ -93,6 +97,7 @@ export class Conversations {
       view?.reserve(part);
     } else if (op === "chat_end") {
       last.status = event.status;
+      last.reference = event.reference;
       delete last.progress;
       view?.finish(last);
     } else return true;
@@ -162,6 +167,7 @@ export class Conversations {
     const proposal = (turn, part) => {
       const previous = cards.get(part);
       const card = proposalCard(part);
+      if (part.reference) card.append(h("small", {class: "muted"}, quote(part.reference)));
       let enable;
       if (part.status === "proposed" && !props.read_only) {
         const notice = h("small", {role: "alert"});
@@ -239,7 +245,10 @@ export class Conversations {
     const finish = turn => {
       seal();
       if (turn.status === "done") for (const part of turn.parts) cards.get(part)?.enable?.();
-      if (outcome(turn.status)) add(h("small", {class: "muted", role: "status"}, outcome(turn.status)));
+      if (outcome(turn.status)) {
+        const status = turn.reference ? `${outcome(turn.status)} · ${quote(turn.reference)}` : outcome(turn.status);
+        add(h("small", {class: "muted", role: "status"}, status));
+      }
       if (archive && !props.read_only) current.append(archive.branch(turn));
       controls(null);
       follow();

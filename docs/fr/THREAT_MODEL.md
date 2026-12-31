@@ -8,6 +8,8 @@ Un script Palier est un programme Python exécuté avec les droits du processus.
 
 Utilisez `--isolate-sessions` pour séparer les interpréteurs. Un délai positif `--run-timeout` active aussi cette isolation par défaut. `--cancel-grace-ms` règle le délai avant arrêt d’un interpréteur isolé bloqué. Une interruption ne garantit ni l’annulation d’une opération distante ni le retour à l’état précédent. Un processus tué peut perdre sa session.
 
+Les [erreurs applicatives](ERRORS.md) portent une référence publique. Limitez l’accès au journal du service. Avec `--inspect`, les traces peuvent inclure des données applicatives.
+
 ## Utilisateurs et données
 
 - Le serveur écoute par défaut sur `127.0.0.1:8600`. L’inspecteur `--inspect` est réservé à la boucle locale.

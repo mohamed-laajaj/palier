@@ -13,6 +13,7 @@ import threading
 from collections import deque
 from pathlib import Path
 
+from .diagnostics import Journal
 from .knobs import DEFAULT_CANCEL_GRACE_MS, MAX_CANCEL_GRACE_MS, env_bool, env_int
 from .worker import Pipe, read_frame
 
@@ -33,6 +34,7 @@ class Supervisor:
             / 1000
         )
         self.children: dict[str, _Child] = {}
+        self.journal = Journal()  # a child per visitor cannot tell that a failure repeats
         self.lock = threading.Lock()
         atexit.register(self.close)
 
@@ -250,6 +252,8 @@ class _Child:
                     op, blob = frame
                     if op["op"] == "invalidate":
                         self.parent.invalidate(self)
+                    elif op["op"] == "app_error":
+                        self.parent.journal.record(op["reference"], op["line"])
                     with self.lock:
                         if self.closed or self.proc is not proc:
                             return

@@ -8,6 +8,8 @@ A Palier script is a Python program with the rights of its process. Mount, reloa
 
 `--isolate-sessions` separates Python interpreters. A positive `--run-timeout` enables this isolation. `--cancel-grace-ms` controls how long a blocked interpreter has to stop. Isolation does not provide different operating-system identities, revoke credentials or roll back an external transaction.
 
+[Application errors](ERRORS.md) have a public reference. Restrict access to the service journal. With `--inspect`, tracebacks may include application data.
+
 ## Identity and access
 
 - Default bind: `127.0.0.1:8600`. Inspection is loopback-only. In `PALIER_AUTH_MODE=none`, requests have no distinct authenticated identity. In `headers` and `jwt` modes, the app receives `ctx.user`. For header authentication, use a trusted proxy that strips incoming identity headers, supplies verified values and prevents direct access to Palier.

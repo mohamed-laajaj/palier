@@ -252,6 +252,7 @@ pub struct App {
     /// A slot is routable only after its Python worker has initialized.
     worker_ready: watch::Sender<Vec<bool>>,
     worker_exits: AtomicU64,
+    app_errors: AtomicU64,
     worker_loads: Vec<AtomicUsize>,
     session_worker: Mutex<HashMap<String, usize>>,
     next_worker: AtomicUsize,
@@ -310,6 +311,7 @@ impl App {
             workers: workers.into_iter().map(AsyncMutex::new).collect(),
             worker_ready,
             worker_exits: AtomicU64::new(0),
+            app_errors: AtomicU64::new(0),
             worker_loads,
             session_worker: Mutex::new(HashMap::new()),
             next_worker: AtomicUsize::new(0),
@@ -863,6 +865,7 @@ impl App {
             "workers": self.workers.len(),
             "ready_workers": self.ready_workers(),
             "worker_exits": self.worker_exits.load(Ordering::Relaxed),
+            "app_errors": self.app_errors.load(Ordering::Relaxed),
             "worker_loads": worker_loads,
             "table_cas_entries": table_cas_entries,
             "table_cas_bytes": table_cas_bytes,
@@ -911,6 +914,9 @@ impl App {
              # HELP palier_worker_exits_total Unexpected Python worker exits.\n\
              # TYPE palier_worker_exits_total counter\n\
              palier_worker_exits_total {}\n\
+             # HELP palier_app_errors_total Application failures replaced by a neutral message.\n\
+             # TYPE palier_app_errors_total counter\n\
+             palier_app_errors_total {}\n\
              # HELP palier_cancel_requests_total Cancellation requests sent to Python.\n\
              # TYPE palier_cancel_requests_total counter\n\
              palier_cancel_requests_total {}\n\
@@ -944,6 +950,7 @@ impl App {
             get_u64("upload_bytes"),
             get_u64("ready_workers"),
             get_u64("worker_exits"),
+            get_u64("app_errors"),
             get_u64("cancel_requests"),
             get_u64("total_runs"),
             get_u64("cancelled_runs"),
@@ -1128,6 +1135,9 @@ impl App {
                 FromWorker::Remote { sid, id, params } => {
                     self.remote.complete(&sid, &id, params, blob);
                 }
+                FromWorker::AppError => {
+                    self.app_errors.fetch_add(1, Ordering::Relaxed);
+                }
                 FromWorker::Ready => return Err(io::Error::other("duplicate worker greeting")),
                 message => {
                     let check_detached = match &message {
@@ -1259,7 +1269,9 @@ impl App {
                 }
             }
             FromWorker::Table { .. } | FromWorker::TableSlice { .. } | FromWorker::Asset { .. } => unreachable!(),
-            FromWorker::Remote { .. } | FromWorker::Ready | FromWorker::Invalidate => unreachable!("worker control frame"),
+            FromWorker::Remote { .. } | FromWorker::AppError | FromWorker::Ready | FromWorker::Invalidate => {
+                unreachable!("worker control frame")
+            }
         }
     }
 
@@ -1516,6 +1528,24 @@ mod tests {
         }, vec![]);
         assert_eq!(app.metrics()["cancelled_runs"], 1);
         assert!(app.metrics_prometheus().contains("palier_cancelled_runs_total 1"));
+    }
+
+    #[tokio::test]
+    async fn each_app_error_moves_the_counter_by_one_in_both_formats() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        assert_eq!(app.metrics()["app_errors"], 0);
+        assert!(app.metrics_prometheus().contains("palier_app_errors_total 0\n"));
+        let mut output = Vec::new();
+        for reference in ["E-0A1B2C3D", "E-0A1B2C3D", "E-FFFFFFFF"] {
+            let json = json!({"op":"app_error","sid":"s","reference":reference,"line":"ValueError at app.py:7"}).to_string();
+            output.extend((json.len() as u32).to_be_bytes());
+            output.extend(0u32.to_be_bytes());
+            output.extend(json.as_bytes());
+        }
+        app.follow_worker(0, output.as_slice()).await.unwrap();
+        assert_eq!(app.metrics()["app_errors"], 3);
+        assert!(app.metrics_prometheus().contains("palier_app_errors_total 3\n"));
     }
 
     #[tokio::test]

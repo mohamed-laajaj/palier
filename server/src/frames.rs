@@ -102,6 +102,9 @@ pub enum FromWorker {
         file_id: Option<String>,
         file_ids: Vec<String>,
     },
+    /// One application failure. The worker already wrote its journal line:
+    /// the reference and the position stay on the private pipe.
+    AppError,
     Ready,
     Invalidate,
 }
@@ -231,6 +234,7 @@ fn parse_worker_frame(bytes: &[u8]) -> io::Result<FromWorker> {
             file_id: env.file_id,
             file_ids: env.file_ids,
         }),
+        "app_error" => Ok(FromWorker::AppError),
         "ready" => Ok(FromWorker::Ready),
         "invalidate" => Ok(FromWorker::Invalidate),
         other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown op: {other}"))),
@@ -317,6 +321,12 @@ mod tests {
         assert_eq!(encoded["query"]["tag"][0], "hello");
         assert_eq!(encoded["restore"]["count"], 3);
         assert!(encoded.get("values").is_none());
+    }
+
+    #[test]
+    fn an_app_error_carries_nothing_to_the_session() {
+        let message = br#"{"op":"app_error","sid":"s1","reference":"E-0A1B2C3D","line":"ValueError at app.py:7 in fail"}"#;
+        assert!(matches!(parse_worker_frame(message).unwrap(), FromWorker::AppError));
     }
 
     #[test]

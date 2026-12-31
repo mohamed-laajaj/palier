@@ -18,7 +18,7 @@ from struct import pack
 from time import perf_counter_ns
 from typing import Any, Generic, TypeVar, cast
 
-from ..diagnostics import Refusal
+from ..diagnostics import Refusal, follow, trace
 from .owner import Owner, ReactiveError, current_owner, evaluating
 
 T = TypeVar("T")
@@ -143,11 +143,10 @@ class Signal(Generic[T]):
                 failure = copy(self._error)
             except Exception:  # noqa: BLE001 - custom exceptions need not be copyable
                 failure = self._error
+            cause = self._error.__cause__  # copy() drops the reason
             if failure is self._error:
-                raise ReactiveError(f"Calculation {self.id} failed.") from self._error
-            if self._error.__cause__ is not None:
-                failure.__cause__ = self._error.__cause__  # copy() drops the reason
-            raise failure
+                failure, cause = ReactiveError(f"Calculation {self.id} failed."), self._error
+            raise follow(failure, self._error, cause)
         return cast(T, self._value)
 
     def _pull(self) -> None:
@@ -161,7 +160,10 @@ class Signal(Generic[T]):
         if error is None and self._error is None and _same(self._value, value):
             return False
         self._value = value
-        self._error = error.with_traceback(None) if error is not None else None
+        if error is not None:
+            trace(error)
+            error = error.with_traceback(None)
+        self._error = error
         self.version += 1
         return True
 

@@ -1,16 +1,32 @@
-"""A failure has two audiences. Visitors read fixed text; its cause stays on the operator's side."""
+"""A failure has two audiences. Visitors read fixed text and a reference; its cause stays on the operator's side."""
 
 from __future__ import annotations
 
+import math
+import os
 import sys
+import threading
 import traceback
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import sha256
+from time import monotonic
+from types import FrameType
 from typing import ClassVar
+
+from .knobs import env_bool
 
 Observer = Callable[[BaseException, str], None]
 _observer: ContextVar[Observer | None] = ContextVar("palier_failure_observer", default=None)
+_claims = threading.Lock()
+_PALIER = os.path.dirname(os.path.abspath(__file__))
+_STDLIB = os.path.dirname(os.path.abspath(os.__file__))
+QUIET_SECONDS = 60.0  # the same place is written once in this period, then with the number of repeats
+MAX_PLACES = 256
 
 
 class Refusal(Exception):
@@ -26,15 +42,140 @@ class ContainedError(RuntimeError):
     """What the readers of an asynchronous result can catch. The original is its __cause__."""
 
 
+class Cancelled(ContainedError):
+    """Work stopped on request. Its outcome can be unknown, but nothing went wrong."""
+
+
+@dataclass
+class Failure:
+    """One exception, however many copies, elements and sessions read it."""
+
+    line: str
+    reference: str
+    located: bool
+    shown: str = ""
+    claimed: bool = False
+    detail: str = ""  # the full traceback, only with --inspect
+
+    @property
+    def record(self) -> dict[str, str]:
+        return {"reference": self.reference, "line": self.line + (f", shown at {self.shown}" if self.shown else "")}
+
+
+# ---- What a visitor reads ----------------------------------------------------
+
+
+def with_reference(text: str, error: BaseException, *, french: bool = False) -> str:
+    failure = trace(error)
+    if failure is None:
+        return text
+    return f"{text} {'Référence :' if french else 'Reference:'} {failure.reference}"
+
+
 def public_message(error: BaseException, *, french: bool = False) -> str:
     """The only text about a failure that may enter a frame, a page or a report."""
     if isinstance(error, Refusal):
         return type(error).public
+    return with_reference(_neutral(french), error, french=french)
+
+
+def _neutral(french: bool = False) -> str:
     return "Ce contenu n’a pas pu être chargé." if french else "This content could not be loaded."
+
+
+# ---- Where it happened -------------------------------------------------------
+
+
+def _printable(text: str, limit: int) -> str:
+    return "".join(c if c.isprintable() else "?" for c in text[-limit:])
+
+
+@lru_cache(maxsize=1024)
+def _source(filename: str) -> tuple[str, bool]:
+    """Return the name relative to an import root, never the private folder above it, and if it is the app's."""
+    roots = [root for path in sys.path if filename.startswith((root := os.path.abspath(path)) + os.sep)]
+    name = filename[len(max(roots, key=len)) + 1:] if roots else os.path.basename(filename)
+    ours = os.path.isabs(filename) and not filename.startswith((_PALIER + os.sep, _STDLIB + os.sep))
+    return _printable(name, 160), ours and not {"site-packages", "dist-packages"}.intersection(filename.split(os.sep))
+
+
+def _place(error: BaseException) -> tuple[str, bool]:
+    if isinstance(error, SyntaxError) and error.filename and os.path.isabs(error.filename):
+        return f" at {_source(error.filename)[0]}:{error.lineno}", True
+    # A wrapper built by hand has no frames of its own.
+    seen: set[int] = set()
+    while error.__traceback__ is None and error.__cause__ is not None and id(error) not in seen:
+        seen.add(id(error))
+        error = error.__cause__
+    frames = [(*_source(frame.f_code.co_filename), line, frame.f_code.co_name)
+              for frame, line in traceback.walk_tb(error.__traceback__)]
+    if not frames:
+        return "", False
+    app = [frame for frame in frames if frame[1]]
+    name, _, line, function = (app or frames)[-1]
+    text = f" at {name}:{line} in {_printable(function, 80)}"
+    if app and app[-1] is not frames[-1]:
+        text += f" (raised at {frames[-1][0]}:{frames[-1][2]})"
+    if len(app) > 1:  # A shared helper does not say which part of the app failed.
+        name, _, line, function = app[0]
+        text += f", called at {name}:{line} in {_printable(function, 80)}"
+    return text, bool(app)
+
+
+def _kind(error: BaseException) -> str:
+    text = _printable(type(error).__name__, 80)
+    if isinstance(error, BaseExceptionGroup):
+        inner = sorted({_printable(type(e).__name__, 80) for e in error.exceptions})
+        text += f"[{', '.join(inner[:3])}{', …' if len(inner) > 3 else ''}]"
+    cause = error.__cause__
+    seen: set[int] = set()
+    while isinstance(cause, ContainedError) and id(cause) not in seen:
+        seen.add(id(cause))
+        cause = cause.__cause__
+    return text if cause is None else f"{text} from {_printable(type(cause).__name__, 80)}"
+
+
+def _detail(error: BaseException) -> str:
+    """The developer's terminal. Messages can hold application data: explicit --inspect only."""
+    try:
+        return "".join(traceback.format_exception(error)) if env_bool("PALIER_INSPECT") else ""
+    except Exception:  # noqa: BLE001 - a diagnostic must not replace the failure that it describes
+        return ""
+
+
+def trace(error: BaseException) -> Failure | None:
+    """Identify a failure. Call it before its frames are dropped; None if nothing went wrong in the app."""
+    if isinstance(error, (Refusal, Cancelled)):
+        return None
+    if isinstance(error, ContainedError) and error.__cause__ is not None:
+        error = error.__cause__
+    failure = error.__dict__.get("_palier_failure")
+    if failure is None:
+        place, located = _place(error)
+        line = _kind(error) + place
+        # The place names the failure: it keeps its reference across sessions, workers and restarts.
+        failure = Failure(line, "E-" + sha256(line.encode()).hexdigest()[:8].upper(), located, detail=_detail(error))
+        _set(error, "_palier_failure", failure)
+    return failure
+
+
+def _set(error: BaseException, name: str, value: object) -> None:
+    # An application's exception can be a frozen dataclass, or guard its own attributes.
+    BaseException.__setattr__(error, name, value)
+
+
+def follow(error: BaseException, original: BaseException, cause: BaseException | None) -> BaseException:
+    """Let a stand-in carry the reason and the reference of the failure it repeats."""
+    if cause is not None:
+        _set(error, "__cause__", cause)
+    if (failure := trace(original)) is not None:
+        _set(error, "_palier_failure", failure)
+    return error
 
 
 def without_frames(error: BaseException) -> BaseException:
     """Keep the cause, not the locals of a finished call or another session."""
+    trace(error)
     pending: list[BaseException | None] = [error]
     seen: set[int] = set()
     while pending:
@@ -42,7 +183,7 @@ def without_frames(error: BaseException) -> BaseException:
         if item is None or id(item) in seen:
             continue
         seen.add(id(item))
-        item.__traceback__ = None
+        item.with_traceback(None)
         pending += [item.__cause__, item.__context__]
         if isinstance(item, BaseExceptionGroup):
             pending += item.exceptions
@@ -52,11 +193,14 @@ def without_frames(error: BaseException) -> BaseException:
 def contain(error: BaseException) -> Exception:
     """Hand a failure over to other threads and sessions without its text or its frames."""
     without_frames(error)
-    if isinstance(error, Refusal):
+    if isinstance(error, (Refusal, ContainedError)):
         return error
-    contained = ContainedError(public_message(error))
+    contained = ContainedError(_neutral())
     contained.__cause__ = error
     return contained
+
+
+# ---- What the operator reads -------------------------------------------------
 
 
 @contextmanager
@@ -69,26 +213,55 @@ def observing(observer: Observer | None) -> Iterator[None]:
         _observer.reset(token)
 
 
-def report(error: BaseException, element: str = "") -> None:
+def declared() -> str:
+    """Where the app is declaring something. A failed SQL read has no other link with its source."""
+    frame: FrameType | None = sys._getframe(1)
+    while frame is not None:
+        name, ours = _source(frame.f_code.co_filename)
+        if ours:
+            return f"{name}:{frame.f_lineno}"
+        frame = frame.f_back
+    return ""
+
+
+def report(error: BaseException, element: str = "", *, shown: str = "") -> None:
     """Call wherever a failure replaces something a visitor was about to see."""
+    failure = trace(error)
+    if failure is not None and not failure.located and not failure.shown:
+        failure.shown = shown
     if observer := _observer.get():
         observer((error.__cause__ or error) if isinstance(error, ContainedError) else error, element)
 
 
-def print_details(error: BaseException, element: str = "") -> None:
-    """The developer's terminal. Messages can hold application data: explicit --inspect only."""
-    traceback.print_exception(error)
+def claim(error: BaseException) -> Failure | None:
+    """Return a failure to its first observer only. Three elements can show the same one."""
+    failure = trace(error)
+    with _claims:
+        if failure is None or failure.claimed:
+            return None
+        failure.claimed = True
+    return failure
 
 
-def print_location(error: BaseException) -> None:
-    """The service journal. Types and positions only, neither messages nor source lines."""
-    lines: list[str] = []
-    seen: set[int] = set()
-    cause: BaseException | None = error
-    while cause is not None and id(cause) not in seen:
-        seen.add(id(cause))
-        lines.append(f"palier: {type(cause).__name__}")
-        lines += [f"  {frame.f_code.co_filename}:{line} in {frame.f_code.co_name}"
-                  for frame, line in traceback.walk_tb(cause.__traceback__)]
-        cause = cause.__cause__ or cause.__context__
-    print("\n".join(lines), file=sys.stderr, flush=True)
+class Journal:
+    """The service journal of one process. Types and positions only, and no flood when a failure repeats."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._places: OrderedDict[str, tuple[float, int]] = OrderedDict()
+
+    def record(self, reference: str, line: str) -> None:
+        now = monotonic()
+        with self._lock:
+            written, repeats = self._places.pop(reference, (-math.inf, 0))
+            quiet = now - written < QUIET_SECONDS
+            self._places[reference] = (written, repeats + 1) if quiet else (now, 0)
+            if len(self._places) > MAX_PLACES:
+                self._places.popitem(last=False)
+        if quiet:
+            return
+        more = f" ({repeats} more since the last line)" if repeats else ""
+        try:
+            print(f"palier: {reference} {line}{more}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # deliberate: a closed journal must not stop a session

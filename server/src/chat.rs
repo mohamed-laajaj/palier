@@ -32,6 +32,8 @@ struct Turn {
     historical: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sources: Vec<Source>,
     // Keep only the previous attempt's receipts until the stream places
@@ -89,6 +91,18 @@ struct Card {
     detail: Value,
     tone: String,
     status: Decision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+}
+
+// The label of a journal line, so that a visitor can quote it. Its narrow
+// shape leaves no room for a message. The outer None refuses the event.
+fn reference(e: &Value) -> Option<Option<String>> {
+    let Some(value) = e.get("reference") else { return Some(None) };
+    let text = value.as_str()?;
+    let code = text.strip_prefix("E-")?;
+    let valid = code.len() == 8 && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'));
+    valid.then(|| Some(text.to_owned()))
 }
 
 // Events are broadcast as received. Never forward a command, arguments or
@@ -125,6 +139,7 @@ impl Card {
             detail: e["detail"].clone(),
             tone: tone.into(),
             status: Decision::read(&e["status"])?,
+            reference: None,
         })
     }
 }
@@ -161,7 +176,7 @@ impl Turn {
         }
         Some(Self {
             turn: turn.into(), run: run.into(), intent: intent.into(), question: question.into(), files,
-            parts: vec![], status: "running".into(), historical: false, progress: None, sources: vec![],
+            parts: vec![], status: "running".into(), historical: false, progress: None, reference: None, sources: vec![],
             stopping: false, bytes: 0, previous: vec![],
         })
     }
@@ -343,8 +358,9 @@ impl Transcript {
             }
             self.turns.push_back(next);
         } else if op == "chat_decision" {
-            card_fields(e, &[])?;
+            card_fields(e, &["reference"])?;
             let id = field(e, "proposal_id", 64)?;
+            let cause = reference(e)?;
             let next = Decision::read(&e["status"])?;
             let turn = self.turns.iter_mut().find(|t| t.run == run)?;
             let card = turn.parts.iter_mut().find_map(|p| match p {
@@ -359,6 +375,7 @@ impl Transcript {
             );
             if !settled && !card.status.permits(next, turn.status == "done") { return None; }
             card.status = next;
+            card.reference = cause;
         } else if op == "chat_freeze" {
             let block = field(e, "block", 64)?;
             let previous = self.turns.iter_mut().find(|t| t.run == run)?;
@@ -408,6 +425,7 @@ impl Transcript {
                 "chat_end" => {
                     let status = e["status"].as_str()?;
                     if !matches!(status, "done" | "interrupted" | "failed" | "incomplete" | "refused") { return None; }
+                    current.reference = reference(e)?;
                     current.progress = None;
                     current.status = status.into();
                 }
@@ -552,6 +570,35 @@ mod tests {
             annotation(&bus, 3, decision("id", "running"));
             assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][2]["status"], outcome);
         }
+    }
+
+    #[test]
+    fn a_failure_reference_survives_reconnection_and_cannot_carry_a_message() {
+        for invalid in [json!("ValueError: private"), json!("E-0a1b2c3d"), json!("E-0A1B2C3D private"), json!(7), json!(null)] {
+            let bus = ChatBus::default();
+            let (_, mut reader) = bus.subscribe(true);
+            start(&bus, 1, "t", "r");
+            annotation(&bus, 2, proposal("id"));
+            reader.try_recv().unwrap();
+            reader.try_recv().unwrap();
+            annotation(&bus, 3, json!({"op":"chat_end","status":"failed","reference":invalid}));
+            assert!(matches!(reader.try_recv(), Err(TryRecvError::Empty)));
+            annotation(&bus, 3, json!({"op":"chat_end","status":"done"}));
+            annotation(&bus, 4, decision("id", "running"));
+            let mut failed = decision("id", "failed");
+            failed["reference"] = invalid;
+            annotation(&bus, 5, failed.clone());
+            assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][0]["status"], "running");
+            failed["reference"] = json!("E-0A1B2C3D");
+            annotation(&bus, 5, failed);
+            assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["parts"][0]["reference"], "E-0A1B2C3D");
+        }
+        let bus = ChatBus::default();
+        let (_, _reader) = bus.subscribe(true);
+        start(&bus, 1, "t", "r");
+        assert!(snapshot(&bus)["chats"]["c"]["turns"][0].get("reference").is_none());
+        annotation(&bus, 2, json!({"op":"chat_end","status":"failed","reference":"E-0A1B2C3D"}));
+        assert_eq!(snapshot(&bus)["chats"]["c"]["turns"][0]["reference"], "E-0A1B2C3D");
     }
 
     #[test]

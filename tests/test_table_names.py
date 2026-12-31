@@ -6,6 +6,7 @@ import ast
 import csv
 import io
 import json
+import re
 import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
@@ -292,7 +293,7 @@ def test_http_page_and_csv_reject_collisions_and_preserve_valid_tables(tmp_path:
             "k:bad_cross_int_str",
         ):
             assert elements[bad_key]["kind"] == "error", (bad_key, elements[bad_key])
-            assert elements[bad_key]["props"]["body"] == "This content could not be loaded."
+            assert re.fullmatch(r"This content could not be loaded\. Reference: E-[0-9A-F]{8}", elements[bad_key]["props"]["body"])
             assert "ref" not in elements[bad_key]["props"]
 
         expected: dict[str, tuple[list[str], list[list[str | None]], list[list[str]]]] = {

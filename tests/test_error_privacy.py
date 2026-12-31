@@ -1,6 +1,7 @@
 """A visitor never receives the text of an exception, whatever path it takes to the screen."""
 
 import json
+import re
 import sys
 import threading
 from functools import partial
@@ -8,7 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from palier.diagnostics import ContainedError, contain, public_message
+from palier.diagnostics import (
+    ContainedError,
+    Journal,
+    contain,
+    observing,
+    public_message,
+)
 from palier.export import ExportScriptError, export_html
 from palier.reactive import ReactiveError
 from palier.ui.session import Program, ReactiveSession
@@ -18,6 +25,7 @@ from test_chat_foundations import _events, _request
 PRIVATE = "PRIVATE-VALUE-7F3A"
 NEUTRAL = "This content could not be loaded."
 SOURCE = "import asyncio, palier as p, _vault as vault\n"
+REFERENCE = re.compile(r" (?:Reference:|Référence :) E-[0-9A-F]{8}\b")
 
 
 @pytest.fixture
@@ -56,6 +64,13 @@ def texts(ops):
     return [op["props"]["body"] for op in ops if op.get("kind") == "text"]
 
 
+def fixed(text):
+    """The text without the one reference that a visitor can quote."""
+    text, references = REFERENCE.subn("", text)
+    assert references == 1, text
+    return text
+
+
 def assert_private(ops, causes):
     assert PRIVATE not in repr(ops)
     assert PRIVATE in str(causes[-1][1]), "The operator's side must still know the cause."
@@ -81,11 +96,12 @@ def test_failed_content_is_replaced_by_fixed_text(visit, causes, tmp_path, sourc
     (tmp_path / "palier.toml").write_text(f'[ui]\nlocale = "{locale}"\n')
     _, ops = visit(source)
     assert_private(ops, causes)
-    assert leaves(ops)[-1] == (NEUTRAL if locale == "en" else "Ce contenu n’a pas pu être chargé.")
+    assert fixed(leaves(ops)[-1]) == (NEUTRAL if locale == "en" else "Ce contenu n’a pas pu être chargé.")
 
 
+ERROR_SIGNAL = "p.text(p.derived(lambda: f'State: {rows.error()}'))"
 PROPAGATED = {
-    "error signal": "p.text(p.derived(lambda: f'State: {rows.error()}'))",
+    "error signal": ERROR_SIGNAL,
     "caught by a formula": """
 def safe():
     try:
@@ -107,7 +123,9 @@ p.text(p.derived(label))""",
 def test_a_failed_read_carries_no_private_text_into_other_strings(visit, source):
     _, ops = visit(READ.format("async ") + source)
     assert PRIVATE not in repr(ops)
-    assert (texts(ops) + leaves(ops))[-1] in (f"State: {NEUTRAL}", NEUTRAL)
+    shown = (texts(ops) + leaves(ops))[-1]
+    # An application that handled the failure itself has no journal line to quote.
+    assert shown == f"State: {NEUTRAL}" or fixed(shown) in (f"State: {NEUTRAL}", NEUTRAL)
 
 
 def test_application_can_still_tell_failures_apart_on_the_server(visit):
@@ -128,7 +146,7 @@ def test_command_button_states_the_outcome_only(visit, causes, prefix, kind, tol
     click(app)
     assert_private(ops, causes)
     button = [op["props"] for op in ops if op.get("id") == "k:act"][-1]
-    assert button["error"] == told and not button["pending"] and not button["disabled"]
+    assert fixed(button["error"]) == told and not button["pending"] and not button["disabled"]
 
 
 def test_command_cannot_forward_the_text_of_a_failed_read(visit):
@@ -162,7 +180,7 @@ p.navigation({"First": first, "Second": lambda: p.text("Second")})""")
     vault.release.set()
     app.settle()
     assert_private(ops, causes)
-    assert [op["body"] for op in ops if op["op"] == "toast"] == ["Command failed."]
+    assert [fixed(op["body"]) for op in ops if op["op"] == "toast"] == ["Command failed."]
 
 
 def test_chat_answer_block_and_proposal_stay_neutral(visit, causes):
@@ -180,7 +198,7 @@ def reply(turn):
     _request(app, text="answer")
     assert _events(ops)[-1]["status"] == "failed" and PRIVATE not in repr(ops)
     _request(app, text="block")
-    assert leaves(ops) == [NEUTRAL]
+    assert [fixed(body) for body in leaves(ops)] == [NEUTRAL]
     assert_private(ops, causes)
     causes.clear()
     _request(app, text="offer")
@@ -206,7 +224,7 @@ def test_source_that_does_not_compile_is_not_described(tmp_path):
     path.write_text("total = (\n")
     app = ReactiveSession(Program.load(path), ops.append)
     app.run()
-    assert leaves(ops) == [NEUTRAL] and PRIVATE not in repr(ops)
+    assert fixed(*leaves(ops)) == NEUTRAL and PRIVATE not in repr(ops)
     assert isinstance(app.program.error, SyntaxError) and app.program.error.lineno == 1
     app.close()
 
@@ -214,7 +232,7 @@ def test_source_that_does_not_compile_is_not_described(tmp_path):
 @pytest.mark.parametrize("source", [MOUNTS["formula"], MOUNTS["async read"]])
 def test_inspector_frames_are_no_exception(visit, source):
     app, ops = visit(source, inspect=True)
-    assert leaves(ops)[-1] == NEUTRAL and PRIVATE not in repr(ops) + json.dumps(app.stats())
+    assert fixed(leaves(ops)[-1]) == NEUTRAL and PRIVATE not in repr(ops) + json.dumps(app.stats())
 
 
 def test_only_fixed_refusals_are_published():
@@ -224,7 +242,7 @@ def test_only_fixed_refusals_are_published():
     assert "args=" in public_message(refusal) and PRIVATE not in str(refusal) + public_message(refusal)
     assert contain(refusal) is refusal and isinstance(refusal, ReactiveError)
     # The same family raised by an application is an ordinary exception.
-    assert public_message(ReactiveError(PRIVATE)) == NEUTRAL
+    assert fixed(public_message(ReactiveError(PRIVATE))) == NEUTRAL
 
 
 def test_contained_failure_keeps_its_cause_but_no_frames():
@@ -251,19 +269,21 @@ def test_uncontained_failure_is_logged_by_position_not_by_message(tmp_path, capf
         raise ValueError(PRIVATE)
 
     sent = []
-    runner = Runner("synthetic", Program.load(path), SimpleNamespace(send=lambda op, blob: sent.append(op) or 0))
-    runner._timed(broken)
+    pipe = SimpleNamespace(send=lambda op, blob: sent.append(op) or 0)
+    runner = Runner("synthetic", Program.load(path), pipe, journal=Journal())
+    with observing(runner._observe):
+        runner._timed(broken)
     runner.session.close()
     log = capfd.readouterr().err
-    assert "ValueError" in log and f"{__file__}:" in log and " in broken" in log
-    assert PRIVATE not in log + repr(sent)
+    assert "ValueError" in log and f"{Path(__file__).name}:" in log and " in broken" in log
+    assert PRIVATE not in log + repr(sent) and str(Path(__file__).parent) not in log
 
 
 def test_export_tells_its_caller_but_not_the_report(tmp_path, vault):
     export = partial(export_html, path=str(tmp_path / "app.py"))
     with pytest.raises(ExportScriptError, match=PRIVATE):
         export(SOURCE + MOUNTS["async read"])
-    report, _ = export(SOURCE + READ.format("async ") + PROPAGATED["error signal"])
+    report, _ = export(SOURCE + READ.format("async ") + ERROR_SIGNAL)
     assert f"State: {NEUTRAL}" in report and PRIVATE not in report
 
 

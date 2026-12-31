@@ -1,6 +1,7 @@
 """Cross-layer checks: failed commits, session lifetimes and versioned inputs."""
 
 import json
+import re
 import sys
 import threading
 from pathlib import Path
@@ -141,7 +142,10 @@ def test_command_survives_navigation_and_announces_completion(mount, causes, mon
     app.settle()
     assert gate.effects == ([] if fail else ["payment"])
     (notice,) = [o for o in ops if o["op"] == "toast"]
-    assert notice["body"] == ("Command failed." if fail else "Command completed.")
+    if fail:
+        assert re.fullmatch(r"Command failed\. Reference: E-[0-9A-F]{8}", notice["body"])
+    else:
+        assert notice["body"] == "Command completed."
     assert [str(error) for _, error in causes] == (["payment refused"] if fail else [])
     assert not app.screen.jobs.active
 

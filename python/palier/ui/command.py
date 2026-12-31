@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from copy import deepcopy
 from typing import Any, Literal, overload
 
-from ..diagnostics import Refusal, public_message, report
+from ..diagnostics import Refusal, public_message, report, trace, with_reference
 from ..reactive import Derived, Signal, State
 from ..reactive.owner import acting, current_owner
 from ..reactive.signal import _Pending, command_runtime
@@ -62,19 +62,24 @@ class Command:
         positional, named = self._arguments(args, ctx)
         return self._func(*positional, **named)
 
-    def _failure(self, error: BaseException, uncertain: bool) -> str:
+    def _failure(self, error: BaseException, uncertain: bool, proposal: str = "") -> str:
         # Shared by buttons, completion notices and chat proposals. An
         # exception message can echo private arguments: never publish it.
         report(error)
+        if proposal and self.screen.chat and (failure := trace(error)):
+            self.screen.chat.references[proposal] = failure.reference
+        french = self.screen.french
         if isinstance(error, Refusal):
             return public_message(error)
         if uncertain:
-            return "Issue indéterminée." if self.screen.french else "Outcome unknown."
-        return "La commande a échoué." if self.screen.french else "Command failed."
+            text = "Issue indéterminée." if french else "Outcome unknown."
+        else:
+            text = "La commande a échoué." if french else "Command failed."
+        return with_reference(text, error, french=french)
 
-    def _finish(self, outcome: Result, *, proposal: bool = False) -> None:
+    def _finish(self, outcome: Result, *, proposal: str = "") -> None:
         self._ticket = None
-        error = None if outcome.error is None else self._failure(outcome.error, outcome.uncertain)
+        error = None if outcome.error is None else self._failure(outcome.error, outcome.uncertain, proposal)
         # A command belongs to the session, not the page that launched it.
         # Jobs.close() still cancels outstanding work at session shutdown.
         if (self.pending.owner.disposed or self.pending.owner.suspended) and not proposal:
@@ -94,6 +99,7 @@ class Command:
     def _dispatch(self, args: tuple[Any, ...], intent: str, *,
                   complete: Callable[[Outcome], None] | None = None) -> None:
         runtime = self.jobs.runtime
+        proposal = intent if complete else ""
         if inspect.iscoroutinefunction(self._func):
             captured = _command_snapshot(self.pending.owner)
 
@@ -109,7 +115,7 @@ class Command:
                 # publishes this candidate only after that batch commits.
                 if complete:
                     complete("unknown" if outcome.uncertain else "failed" if outcome.error else "done")
-                self._finish(outcome, proposal=complete is not None)
+                self._finish(outcome, proposal=proposal)
 
             with runtime.batch():
                 self.pending.set(True)
@@ -133,14 +139,16 @@ class Command:
                         value.close()
                     raise TypeError("Declare an asynchronous command with async def.")
                 returned = True
-                self._finish(Result(value), proposal=complete is not None)
+                self._finish(Result(value), proposal=proposal)
         except (Exception, SystemExit, asyncio.CancelledError) as exc:  # noqa: BLE001 - local command error, no replay
             uncertain = returned or isinstance(exc, (TimeoutError, ConnectionError, asyncio.CancelledError))
             if complete:
                 complete("unknown" if runtime.failure or uncertain else "failed")
+            message = self._failure(exc, uncertain, proposal)
             if runtime.failure:
+                self.screen.fatal = exc
                 return  # The session will replace the entire damaged screen.
-            self.error.set(self._failure(exc, uncertain))
+            self.error.set(message)
         else:
             if complete:
                 complete("done")

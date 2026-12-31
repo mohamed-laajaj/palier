@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 from ..config import Project
 from ..dataset.parquet import source_revision
 from ..design import Theme, load_theme, theme_to_payload
-from ..diagnostics import public_message, report
+from ..diagnostics import declared, public_message, report
 from ..reactive import Owner, ReactiveError, Runtime, Signal, State, observe
 from ..reactive.owner import current_owner
 from ..user import UserContext
@@ -103,6 +103,7 @@ class Screen:
         self.sources: dict[State[Any], Path] = {}
         self.notices: list[Props] = []
         self.table_roots: dict[str, TableRoot] = {}
+        self.fatal: BaseException | None = None  # why this screen can no longer be served
 
     @property
     def french(self) -> bool:
@@ -258,6 +259,7 @@ class Screen:
         }
         sources = {k: v for k, v in props.items() if isinstance(v, Signal)}
         branch = current_owner() if self.inspect and self.prefix else None
+        place = declared() if sources else ""
 
         def materialize() -> Props:
             try:
@@ -286,7 +288,7 @@ class Screen:
                         result["_stale"] = True
                     op = {**base, "props": result}
             except Exception as exc:  # noqa: BLE001 - a bad formula replaces only its own leaf
-                report(exc, ident)
+                report(exc, ident, shown=place)
                 result = {"body": public_message(exc, french=self.french)}
                 op = {**base, "kind": "error", "widget": False, "props": result}
             if span is not None:

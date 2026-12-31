@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 
 from ..cache import estimate_weight_bytes
 from ..dataset.parquet import ParquetPool
-from ..diagnostics import contain
+from ..diagnostics import Cancelled, contain
 from ..reactive import Runtime
 from ..user import UserContext
 from ._bigquery_usage import BigQueryUsage, JobStats
@@ -157,8 +157,9 @@ class _Loop:
                 flight.ctx.cancel_token.raise_if_cancelled()
                 value = await compute(flight.ctx, flight.publish)
                 result = Result(value)
-            except asyncio.CancelledError:
-                result = Result(error=RuntimeError("Request cancelled."), uncertain=True)
+            except asyncio.CancelledError as exc:
+                asked = flight.ctx.cancel_token.cancelled
+                result = Result(error=Cancelled("Request cancelled.") if asked else contain(exc), uncertain=True)
             except (Exception, SystemExit) as exc:  # noqa: BLE001 - confine application failures
                 result = Result(error=contain(exc), uncertain=isinstance(exc, (TimeoutError, ConnectionError)))
             try:
@@ -386,8 +387,10 @@ class _Flight:
             if self.shared and not result.error and len(readers) > 1:
                 try:
                     delivered = Result(deepcopy(result.value))
-                except Exception:  # noqa: BLE001
-                    delivered = Result(error=TypeError("A shared query must return a copyable result."))
+                except Exception as exc:  # noqa: BLE001
+                    refused = TypeError("A shared query must return a copyable result.")
+                    refused.__cause__ = exc
+                    delivered = Result(error=contain(refused))
             ticket.jobs.post(ticket, delivered)
 
 

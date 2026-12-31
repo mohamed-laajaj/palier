@@ -14,7 +14,7 @@ from copy import deepcopy
 from typing import Any, Literal, TypeVar, cast, overload
 
 from ..cache import _seconds
-from ..diagnostics import Refusal, public_message, report
+from ..diagnostics import Refusal, follow, public_message, report
 from ..reactive import Derived, ReactiveError, Signal, State
 from ..reactive.identity import reader_key
 from ..reactive.owner import Owner, current_owner
@@ -191,7 +191,7 @@ class Query(Derived[T]):
         if result is None or result.pending or result.stale:
             raise QueryUnavailable
         if result.error:
-            raise ReactiveError(str(result.error)) from result.error
+            raise follow(ReactiveError(str(result.error)), result.error, result.error)
         return cast(T, deepcopy(result.value))
 
     def data(self) -> T:

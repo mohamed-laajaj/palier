@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from .dataset.parquet import source_revision as _file_revision
-from .diagnostics import observing, print_details, print_location, without_frames
+from .diagnostics import Journal, claim, observing, report, without_frames
 from .errors import PalierError
 from .knobs import env_bool, env_str, resolve_isolation, validate_worker_env
 from .ui.jobs import WorkerLoop
@@ -69,6 +69,7 @@ class Runner(threading.Thread):
         on_exit=None,
         restore=None,
         query=None,
+        journal: Journal | None = None,
     ):
         super().__init__(daemon=True, name=f"session-{sid[:6]}")
         self.sid, self.pipe = sid, pipe
@@ -77,6 +78,8 @@ class Runner(threading.Thread):
         self._telemetry_log = telemetry_log
         self.trace_id: str | None = trace_id
         self.inbox: queue.Queue = queue.Queue(maxsize=512)
+        self._journal = journal
+        # Loopback alone does not prove development: a proxy can sit in front.
         self._inspect = env_bool("PALIER_INSPECT")
         self.session = ReactiveSession(
             program, self._emit, user=user, on_watch_file=on_watch_file,
@@ -89,7 +92,7 @@ class Runner(threading.Thread):
         self._input_floor = 0
         self._event_id: str | None = None
         from .ui.remote import RemoteReads
-        self.reads = RemoteReads(self._emit)
+        self.reads = RemoteReads(self._emit, self._observe)
 
     def _wake(self) -> None:
         self.enqueue("ready", None)
@@ -97,6 +100,19 @@ class Runner(threading.Thread):
     def _emit(self, op: dict) -> int:
         blob = op.get("blob") or b""
         return self.pipe.send({**{k: v for k, v in op.items() if k != "blob"}, "sid": self.sid}, blob)
+
+    def _observe(self, error: BaseException, element: str = "") -> None:
+        """Once per failure, whatever the number of elements that show it."""
+        failure = claim(error)
+        if failure is None:
+            return
+        if self._journal is not None:
+            self._journal.record(**failure.record)
+        if failure.detail:
+            print(failure.detail, end="", file=sys.stderr, flush=True)
+        # The server only counts it. The supervisor of isolated sessions also
+        # writes the line, so that one failure does not fill the journal per visitor.
+        self._emit({"op": "app_error", **failure.record})
 
     def enqueue(self, kind: str, payload: Any) -> bool:
         """Bound queued work. Never merge intents with different revisions."""
@@ -188,9 +204,11 @@ class Runner(threading.Thread):
                 pass  # ok: runner will observe self._closed on next wakeup
 
     def run(self) -> None:
-        # Loopback alone does not prove development: a proxy can sit in front.
-        with observing(print_details if self._inspect else None):
-            self._run()
+        with observing(self._observe):
+            try:
+                self._run()
+            except Exception as exc:  # noqa: BLE001 - the default thread hook would print the message
+                report(exc)
 
     def _run(self) -> None:
         try:
@@ -258,7 +276,7 @@ class Runner(threading.Thread):
             action(*args)
         except Exception as exc:  # noqa: BLE001 - contain app failures in this session
             self.session.last_cancelled = True
-            (print_details if self._inspect else print_location)(exc)
+            report(exc)
         finally:
             base = self.revision
             if not self.session.last_cancelled:
@@ -349,6 +367,7 @@ class Worker:
         self.path, self.pipe = path, pipe
         self.watching = env_bool("PALIER_WATCH", default=True)
         self.telemetry_log = env_str("PALIER_TELEMETRY_LOG")
+        self.journal = None if env_bool("PALIER_ISOLATED_CHILD") else Journal()
         self._extra_watched: dict[Path, tuple[int, ...] | None] = {}
         self.runners: dict[str, Runner] = {}
         self._restarting = threading.Lock()
@@ -416,6 +435,7 @@ class Worker:
                 trace_id=message.get("trace_id"),
                 on_exit=self._on_runner_exit,
                 query=message.get("query"),
+                journal=self.journal,
                 restore=message.get("restore") if env_bool("PALIER_WORKER_CHECKPOINT") else None,
             )
             self.runners[sid].start()

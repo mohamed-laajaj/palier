@@ -11,7 +11,9 @@ An exception message can contain a customer name, a query or a file path. Palier
 | A command that ends with a `TimeoutError` or a `ConnectionError` | "Outcome unknown." The write may have gone through: check before you try again. |
 | A chat answer | The answer is marked as failed. |
 
-`query.error` holds the same fixed text, so you can place it on the page. A few refusals come from Palier itself, such as a command that reads a query before it is ready. They keep their own wording, which never includes a value.
+Each message ends with a reference that the visitor can send you, such as `Reference: E-1A65032E`. [Find the cause](#find-the-cause) explains where to look it up.
+
+`query.error` holds the same fixed text and reference, so you can place it on the page. A few refusals come from Palier itself, such as a command that reads a query before it is ready. They keep their own wording, which never includes a value, and have no reference.
 
 ## Tell the visitor why
 
@@ -44,6 +46,26 @@ A formula that catches the failure of an asynchronous read receives the fixed te
 
 ## Find the cause
 
-Run `palier run --inspect app.py`. The full traceback is printed in your terminal, not on the page. It can contain data: do not use `--inspect` for a service whose output is collected.
+Search the output of `palier run` for the reference:
 
-`palier export html` stops when a formula, a read or the script fails. It names the cause in the terminal and writes no report.
+```text
+palier: E-1A65032E ValueError at app.py:7 in load, called at app.py:14 in rows
+```
+
+The reference names a place in your code, not a visitor or a moment. Two visitors who quote the same one met the same failure. It survives a restart, and changes when you move the lines it points to.
+
+A failure shown by several elements is written and counted once. If it comes back, its line is written again after a minute at the earliest, with the number of repeats. Each worker applies this limit on its own.
+
+For an alert, watch the counter in `/metrics`: `app_errors` in JSON, `palier_app_errors_total` in Prometheus format. It counts every failure since the server started, including the repeats that are not written. An exception that your code catches, a read replaced by newer inputs and a cancelled request are not failures.
+
+A page of a remote table that cannot be read is written and counted too, but the table shows no reference.
+
+### What the journal contains
+
+A line holds exception types, file names relative to the import folder, line numbers and function names. It has no message, no value and no absolute path. File and function names still describe your application, so restrict access to the journal as you do for the source code. Palier does not filter what your own code prints or logs.
+
+### See the full traceback
+
+Run `palier run --inspect app.py`. The traceback of each failure is printed in your terminal, not on the page. It can contain data: do not use `--inspect` for a service whose output is collected.
+
+`palier export html` stops when a formula, a read or the script fails. It names the cause in the terminal and writes no report. A report that displays `query.error` is written, and the line for its reference is in the terminal.

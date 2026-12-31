@@ -222,8 +222,9 @@ cache if ttl or stale_while_revalidate is positive. Choose a freshness strategy:
   invalidation.
 
 Open examples/reactive/reservations.py in two independent browser sessions.
-The SQLite primary key arbitrates a race for a workshop seat. Refresh the
-losing session before reserving again. A unique intent in the same transaction
+The SQLite primary key arbitrates a race for a workshop seat. The losing
+session shows the conflict and refreshes the available seat automatically.
+Click again to reserve the next one. A unique intent in the same transaction
 prevents a duplicate write. The local register persists across restarts.
 
 Kernel checks without a server

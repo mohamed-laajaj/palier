@@ -1,3 +1,4 @@
+import re
 import textwrap
 
 import pytest
@@ -25,7 +26,10 @@ def error_detail(reported_errors):
         assert op["kind"] == "error"
         original, cause = reported_errors[id(op)]
         assert original is op
-        assert op["props"]["body"].startswith(("This content could not be loaded.", "Ce contenu n’a pas pu être chargé."))
+        assert re.fullmatch(
+            r"(?:This content could not be loaded\. Reference:|Ce contenu n’a pas pu être chargé\. Référence :) E-[0-9A-F]{8}",
+            op["props"]["body"],
+        )
         return f"{type(cause).__name__}: {cause}"
 
     return describe

@@ -1,5 +1,6 @@
 """Public declarations under real asyncio scheduling; synchronize by events, not sleeps."""
 
+import re
 import sys
 import threading
 from contextlib import ExitStack
@@ -72,7 +73,7 @@ def test_query_failure_is_local_and_retry_feeds_dataset(mount, causes):
         p.text(rows.error)
     """)
     app.settle()
-    assert bodies(ops)[-1] == "This content could not be loaded."
+    assert re.fullmatch(r"This content could not be loaded\. Reference: E-[0-9A-F]{8}", bodies(ops)[-1])
     assert {str(error) for _, error in causes} == {"unavailable"}
     assert any(op.get("kind") == "error" for op in ops)
     app.update(app.prepare({"k:ok": True}))
@@ -263,7 +264,8 @@ def test_sync_command_batches_and_rolls_back_state_on_failure(mount, causes):
     """)
     app.update(app.prepare({"k:fail": True}, intent="A"))
     assert bodies(ops) == ["(1, 2)"]
-    assert ops[-1]["props"]["error"] == "Command failed." and str(causes[-1][1]) == "conflict"
+    assert re.fullmatch(r"Command failed\. Reference: E-[0-9A-F]{8}", ops[-1]["props"]["error"])
+    assert str(causes[-1][1]) == "conflict"
     app.update(app.prepare({"k:ok": True}, intent="B"))
     assert bodies(ops) == ["(1, 2)", "(3, 4)"]
 
@@ -282,7 +284,8 @@ def test_failed_async_command_preserves_query_and_clears_pending(mount, causes):
     app.update(app.prepare({"k:bad": True}, intent="intent"))
     app.settle()
     assert not ops[-1]["props"]["pending"] and not ops[-1]["props"]["disabled"]
-    assert ops[-1]["props"]["error"] == "Command failed." and str(causes[-1][1]) == "conflict"
+    assert re.fullmatch(r"Command failed\. Reference: E-[0-9A-F]{8}", ops[-1]["props"]["error"])
+    assert str(causes[-1][1]) == "conflict"
     assert app.screen.runtime.work.async_starts == 2
 
 

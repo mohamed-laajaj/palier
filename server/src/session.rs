@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use bytes::Bytes;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
@@ -37,7 +38,7 @@ enum Recovery {
 pub struct Asset {
     pub mime: String,
     pub filename: Option<String>,
-    pub data: Vec<u8>,
+    pub data: Bytes,
 }
 
 #[derive(Clone)]
@@ -912,7 +913,7 @@ mod tests {
         let asset = Arc::new(Asset {
             mime: "text/csv".into(),
             filename: Some("a.csv".into()),
-            data: b"a,b".to_vec(),
+            data: b"a,b".to_vec().into(),
         });
         session.add_asset("r1".into(), asset);
         session.set(
@@ -937,7 +938,7 @@ mod tests {
                 Arc::new(Asset {
                     mime: "image/png".into(),
                     filename: None,
-                    data: vec![0; 5],
+                    data: vec![0; 5].into(),
                 }),
             );
         }
@@ -1030,7 +1031,7 @@ mod tests {
             Arc::new(Asset {
                 mime: "text/javascript".into(),
                 filename: None,
-                data: b"export function mount(){}".to_vec(),
+                data: b"export function mount(){}".to_vec().into(),
             })
         };
 

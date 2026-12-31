@@ -13,7 +13,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use crate::app::{App, new_id};
 use crate::tables::{Page, Table, TableExport};
 
-const EXPORTS: usize = 4;
+pub const DEFAULT_REMOTE_EXPORTS: usize = 4;
+pub const DEFAULT_REMOTE_PAGES: usize = 8;
 const EXPORTS_PER_SESSION: usize = 2;
 const MAX_BYTES: usize = 2 << 20;
 type Payload = (Box<RawValue>, Vec<u8>);
@@ -24,25 +25,30 @@ pub struct Replies {
     // Independent capacity: stalled downloads cannot occupy the page queue.
     pages: Arc<Semaphore>,
     exports: Arc<Semaphore>,
+    max_exports: usize,
     per_session: Mutex<HashMap<String, Weak<Semaphore>>>,
 }
 
 impl Replies {
-    pub fn new() -> Self {
+    pub fn with_limits(max_exports: usize, max_pages: usize) -> Self {
+        let max_exports = max_exports.max(1);
+        let max_pages = max_pages.max(1);
         Self {
             waiting: Mutex::new(HashMap::new()),
-            pages: Arc::new(Semaphore::new(8)),
-            exports: Arc::new(Semaphore::new(EXPORTS)),
+            pages: Arc::new(Semaphore::new(max_pages)),
+            exports: Arc::new(Semaphore::new(max_exports)),
+            max_exports,
             per_session: Mutex::default(),
         }
     }
 
     pub fn active_exports(&self) -> usize {
-        EXPORTS - self.exports.available_permits()
+        self.max_exports
+            .saturating_sub(self.exports.available_permits())
     }
 
     fn session_permit(&self, sid: &str) -> io::Result<OwnedSemaphorePermit> {
-        let mut pools = self.per_session.lock().unwrap();
+        let mut pools = self.per_session.lock().unwrap_or_else(|p| p.into_inner());
         pools.retain(|_, pool| pool.strong_count() > 0);
         let entry = pools.entry(sid.to_owned()).or_default();
         let pool = entry.upgrade().unwrap_or_else(|| {
@@ -56,12 +62,12 @@ impl Replies {
     pub fn close_session(&self, sid: &str) {
         self.waiting
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .retain(|_, (owner, _)| owner != sid);
     }
 
     pub fn complete(&self, sid: &str, id: &str, meta: Box<RawValue>, bytes: Vec<u8>) {
-        let mut waiting = self.waiting.lock().unwrap();
+        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         if waiting.get(id).is_some_and(|(owner, _)| owner == sid)
             && let Some((_, tx)) = waiting.remove(id)
             && bytes.len() <= MAX_BYTES
@@ -178,7 +184,7 @@ impl Read {
             .remote
             .waiting
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .insert(id, (self.sid.clone(), tx));
         // A dropped request must never leave half a length-prefixed pipe frame.
         let (app, sid, credit) = (self.app.clone(), self.sid.clone(), self.credit.clone());
@@ -244,7 +250,12 @@ impl Read {
         .await?
     }
 
-    async fn block(&mut self, xlsx: bool) -> io::Result<Bytes> {
+    async fn block(
+        &mut self,
+        xlsx: bool,
+        safe_formulas: bool,
+        native_excel_types: bool,
+    ) -> io::Result<Bytes> {
         let part = self.part.take();
         // One IPC frame can expand to several HTTP chunks (especially XML).
         // Drain those chunks before granting the next input credit.
@@ -255,12 +266,14 @@ impl Read {
         };
         let (part, bytes) = tokio::task::spawn_blocking(move || {
             let mut view = match frame {
-                Some((meta, data)) => TableExport::remote_part(
+                Some((meta, data)) => TableExport::remote_part_with_options(
                     Table::from_ipc(data)?,
                     part,
                     xlsx,
                     meta.total,
                     meta.done,
+                    safe_formulas,
+                    native_excel_types,
                 )?,
                 None => part.expect("an unfinished lot is still attached"),
             };
@@ -273,8 +286,13 @@ impl Read {
         Ok(Bytes::from(bytes))
     }
 
-    pub async fn export(mut self, xlsx: bool) -> io::Result<Body> {
-        let first = self.block(xlsx).await?;
+    pub async fn export(
+        mut self,
+        xlsx: bool,
+        safe_formulas: bool,
+        native_excel_types: bool,
+    ) -> io::Result<Body> {
+        let first = self.block(xlsx, safe_formulas, native_excel_types).await?;
         let head = futures_util::stream::iter([Ok::<_, io::Error>(first)]);
         let finished =
             |reader: &Self| reader.done && reader.part.as_ref().is_none_or(TableExport::finished);
@@ -290,7 +308,7 @@ impl Read {
             while let Ok(Some(mut reply)) = tokio::time::timeout(idle, rx.recv()).await {
                 let bytes = tokio::select! {
                     _ = reply.closed() => break,
-                    result = self.block(xlsx) => result,
+                    result = self.block(xlsx, safe_formulas, native_excel_types) => result,
                 };
                 let last = bytes.is_err() || finished(&self);
                 if reply.send(bytes.map(|chunk| (chunk, last))).is_err() || last {
@@ -325,7 +343,12 @@ impl Read {
 impl Drop for Read {
     fn drop(&mut self) {
         if let Some(id) = self.waiting.take() {
-            self.app.remote.waiting.lock().unwrap().remove(&id);
+            self.app
+                .remote
+                .waiting
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
         }
         if !self.done {
             let (app, sid, mut cancel) = (self.app.clone(), self.sid.clone(), self.credit.clone());

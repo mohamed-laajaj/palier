@@ -1,6 +1,6 @@
 # Execution and trust boundaries
 
-[Français](fr/THREAT_MODEL.md)
+[Français](fr/THREAT_MODEL.md) · [Operating Palier](OPERATIONS.md)
 
 ## Application code
 
@@ -12,7 +12,7 @@ A Palier script is a Python program with the rights of its process. Mount, reloa
 
 ## Identity and access
 
-- Default bind: `127.0.0.1:8600`. Inspection is loopback-only. In `PALIER_AUTH_MODE=none`, requests have no distinct authenticated identity; binding `none` to a non-loopback address logs a startup warning (including the default `Dockerfile` command on `0.0.0.0`). In `headers` and `jwt` modes, the app receives `ctx.user`. For header authentication, use a trusted proxy that strips incoming identity headers, supplies verified values and prevents direct access to Palier.
+- Default bind: `127.0.0.1:8600`. Inspection is loopback-only. In `PALIER_AUTH_MODE=none`, requests have no distinct authenticated identity; binding `none` to a non-loopback address logs a startup warning (including the default `Dockerfile` command on `0.0.0.0`). In `headers` and `jwt` modes, the app receives `ctx.user`. Outside loopback, `headers` mode refuses to start without `PALIER_TRUSTED_PROXIES` or `PALIER_PROXY_SECRET`; use a trusted proxy that strips incoming identity headers, supplies verified values and prevents direct access to Palier. `jwt` mode accepts HS256 or RS256, not both simultaneously.
 - Enforce authorization in the source and on writes. A visible filter, suspended panel, search box or list of options is not row-level security. Do not mount private values for an unauthorized user.
 - Local Parquet reads use the process identity. Within a worker, buffers for the same revision and row plan can be reused between users. Controls, selections and per-session state remain distinct. Queries default to session scope. Share with `scope="user"` only if the cache identity covers all relevant permissions. Public sharing is for genuinely public results.
 - Paged SQL results belong to a session. An export that already owns a reader can continue after the grid retires its result. Revoking source access cannot recall data already sent. Protect temporary storage as you protect the source. See [remote tables](REMOTE_TABLES.md).
@@ -26,7 +26,8 @@ During [shutdown](OPERATIONS.md#stop-and-upgrade), Palier gives admitted command
 
 ## HTTP deployment
 
-- Forward HTTP and WebSocket upgrades, preserving any `PALIER_BASE_PATH`. With `/reports/` the health path is `/reports/health`. Use an authenticated TLS endpoint for non-local access.
+- Forward HTTP and WebSocket upgrades, preserving any `PALIER_BASE_PATH`. With `/reports/` the health path is `/reports/health` and `/reports` redirects (`307`) to `/reports/`. Use an authenticated TLS endpoint for non-local access.
+- **Host and Origin contract** (see [Operating Palier — Identity and proxy](OPERATIONS.md#identity-and-proxy)): on a loopback bind (`127.0.0.1`, `::1`), Palier accepts only `Host` names `localhost`, `127.0.0.1` and `[::1]` (with optional port); any other `Host`, including public hostnames and `*`, receives `403 unknown host`. There is no host-allowlist setting or wildcard bypass in 1.0.1. On WebSocket upgrades (`/ws` or `<PALIER_BASE_PATH>/ws`), Palier requires the `Origin` authority (`host[:port]`) to match `Host` verbatim, or rejects the upgrade with `403 cross-origin connection refused`. A loopback proxy that rewrites only `Host` while keeping a public browser `Origin` serves HTML (`200`) but fails WebSocket (`403`). Prefer binding Palier to a private non-loopback address reachable only by the proxy (with `PALIER_TRUSTED_PROXIES` and/or `PALIER_PROXY_SECRET` in `headers` mode) while preserving the browser’s `Host` and `Origin`. If the proxy must connect over loopback, it must enforce its own strict browser `Origin` allowlist before forwarding matching loopback `Host` and `Origin` headers (rewriting `Origin` neutralizes Palier’s own same-origin check; never disable origin validation at the proxy). The automated contract test verifies this behavior through a local loopback HTTP/WebSocket proxy with synthetic identities, not an external nginx, Caddy or TLS deployment.
 - Embedding is restricted by default. `PALIER_FRAME_ANCESTORS` allows specific parents; a framing policy does not authenticate users.
 - Without `PALIER_METRICS_TOKEN`, `/metrics` accepts only direct loopback requests without forwarded address headers. A proxy that strips those headers can look local. Block the route at the proxy or require a token. When configured, send `Authorization: Bearer …` even on loopback.
 - For JWT verification use one of `PALIER_JWT_SECRET` (HS256) or `PALIER_JWKS_FILE` (local RSA public keys, RS256). For rotation, deploy overlapping public keys and restart the server. No token-supplied key URL is fetched. RS256 always requires a recognized key ID (`kid`) and expiration (`exp`). HS256 accepts tokens without `exp` by default for compatibility with internal tokens and logs a startup warning; set `PALIER_JWT_REQUIRE_EXP=1` to reject HS256 tokens without `exp`. Configure `PALIER_JWT_ISSUER` and `PALIER_JWT_AUDIENCE` for the expected issuer and audience.

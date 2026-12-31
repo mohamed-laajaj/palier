@@ -62,3 +62,10 @@ def test_control_borders_meet_non_text_contrast_in_presets_and_flag_weak_themes(
     pairs = {(item["mode"], item["pair"]) for item in weak.check_contrast()}
     assert ("light", "border_strong/surface") in pairs
     assert ("light", "accent/surface") in pairs
+
+
+def test_task_checkboxes_stay_inline_and_five_kpi_bands_reflow() -> None:
+    cb_rule = STYLE_CSS.split("input[type=checkbox]:not(.toggle), input[type=radio] {", 1)[1].split("}", 1)[0]
+    assert "display: inline-grid;" in cb_rule
+    assert ".pal-grid:not(.auto-grid, .pal-metrics):has(> .metric:nth-child(5):last-child)" in STYLE_CSS
+    assert "grid-template-columns: repeat(6, minmax(0, 1fr));" in STYLE_CSS

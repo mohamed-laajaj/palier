@@ -665,18 +665,39 @@
   }
   .pal-grid > button.metric { align-items: stretch; }
   .pal-grid > button.metric:not([aria-pressed=true]):hover .metric-label { color: var(--accent); }
+  /* Five KPIs wrap 3+2 with wider tracks so long figures and units stay intact. */
+  @container pal-main (min-width: 761px) {
+    .pal-grid:not(.auto-grid, .pal-metrics):has(> .metric:nth-child(5):last-child):not(:has(> :not(.metric))) {
+      --kpi-cols: 3;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+    .pal-grid:not(.auto-grid, .pal-metrics):has(> .metric:nth-child(5):last-child):not(:has(> :not(.metric))) > .metric {
+      grid-column: span 2;
+      padding-inline: clamp(var(--sp-2-5), 1.2vw, 18px);
+      --number-size: clamp(1rem, calc(12cqi / var(--kpi-cols) - 3px), 1.45rem);
+    }
+    .pal-grid:not(.auto-grid, .pal-metrics):has(> .metric:nth-child(5):last-child):not(:has(> :not(.metric))) > .metric:nth-child(n+4) {
+      grid-column: span 3;
+    }
+    .pal-grid:not(.auto-grid, .pal-metrics):has(> .metric:nth-child(5):last-child):not(:has(> :not(.metric))) > .metric:nth-child(4)::before {
+      display: none;
+    }
+  }
   @container pal-main (max-width: 760px) {
     .pal-chat-slot .pal-grid:not(.auto-grid, .pal-metrics):not(:has(> .metric:only-child)) {
       grid-template-columns: minmax(0, 1fr);
     }
     .pal-chat-slot .pal-grid:not(.auto-grid, .pal-metrics) > :not(.metric) { grid-column: 1 / -1; }
     .pal-grid:not(.auto-grid, .pal-metrics):has(> .metric):not(:has(> :not(.metric))) {
-      grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
     }
     .pal-grid:not(.auto-grid, .pal-metrics):has(> .metric:nth-child(4):last-child):not(:has(> :not(.metric))) {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-    .pal-grid:has(> .metric):not(:has(> :not(.metric))) > .metric { --number-size: clamp(1.06rem, 5cqi, 1.65rem); }
+    .pal-grid:not(.auto-grid, .pal-metrics):has(> .metric:nth-child(5):last-child):not(:has(> :not(.metric))) {
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+    }
+    .pal-grid:has(> .metric):not(:has(> :not(.metric))) > .metric { --number-size: clamp(1.06rem, 3cqi, 1.45rem); }
     .pal-grid > .metric { grid-column: auto; padding-block: var(--sp-3-5); }
     .pal-grid > .metric :is(.metric-value, .loading-number) { font-size: clamp(1.06rem, 12cqi, 1.65rem); }
     .pal-grid > .metric + .metric::before { display: none; }
@@ -745,7 +766,7 @@
   .slider > input:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--accent); outline-offset: 2px; }
   .slider > input:focus-visible::-moz-range-thumb { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-  input[type=checkbox]:not(.toggle), input[type=radio] { appearance: none; flex: none; display: grid; place-items: center; width: 20px; height: 20px; margin: 0; border: 1.25px solid var(--text-muted); border-radius: 6px; background: var(--surface); cursor: pointer; }
+  input[type=checkbox]:not(.toggle), input[type=radio] { appearance: none; flex: none; display: inline-grid; place-items: center; width: 20px; height: 20px; margin: 0; border: 1.25px solid var(--text-muted); border-radius: 6px; background: var(--surface); cursor: pointer; }
   input[type=checkbox]:not(.toggle):checked { border-color: var(--accent); background: var(--solid); }
   input[type=checkbox]:not(.toggle):checked::after { content: ""; width: 14px; height: 14px; background: var(--on-accent); mask: var(--i-check) center / 14px no-repeat; }
   input[type=radio] { border-radius: 50%; }

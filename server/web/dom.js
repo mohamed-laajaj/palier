@@ -237,12 +237,12 @@ export const numberLocale = () => document.documentElement.dataset.numbers || (f
 export function metricNumber({value, number_kind}, locale = numberLocale()) {
   if (!locale || !number_kind) return value;
   const euros = number_kind === "EUR";
-  const raw = euros ? value.replace(/[\u202f ]/g, "").replace("€", "").replace(",", ".") : value;
+  const raw = euros ? value.replace(/[\u202f\u00a0 ]/g, "").replace("€", "").replace(",", ".") : value;
   if (!/^-?\d+(\.\d+)?$/.test(raw)) return value;
   const [whole, fraction] = raw.split(".");
   const fr = locale === "fr-FR";
   return whole.replace(/\B(?=(\d{3})+(?!\d))/g, fr ? "\u202f" : ",") +
-    (fraction ? (fr ? "," : ".") + fraction : "") + (euros ? " €" : "");
+    (fraction ? (fr ? "," : ".") + fraction : "") + (euros ? "\u00a0€" : "");
 }
 
 // Match _delta_html: a following comparison or exponent is not part of the change.

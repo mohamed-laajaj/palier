@@ -1,4 +1,4 @@
-// Readability and contrast contract tests for Markdown colors (PAL-066).
+// Readability and contrast contract tests for Markdown colors (PAL-066) and EUR formatting (PAL-073).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const domSource = readFileSync(join(here, "../server/web/dom.js"), "utf8");
+const { metricNumber } = await import("../server/web/dom.js");
 
 function parseHex(hex) {
   const d = hex.replace("#", "");
@@ -57,5 +58,12 @@ for (const name of ["red", "orange", "yellow", "green", "blue", "violet", "gray"
     }
   }
 }
+
+assert.equal(metricNumber({ value: "-987654321.99 €", number_kind: "EUR" }, "en-US"), "-987,654,321.99\u00a0€");
+assert.equal(metricNumber({ value: "1234567890123.45 €", number_kind: "EUR" }, "en-US"), "1,234,567,890,123.45\u00a0€");
+assert.equal(metricNumber({ value: "1234567890123.45\u00a0€", number_kind: "EUR" }, "fr-FR"), "1\u202f234\u202f567\u202f890\u202f123,45\u00a0€");
+assert.equal(metricNumber({ value: "9007199254740993", number_kind: "plain" }, "en-US"), "9,007,199,254,740,993");
+assert.equal(metricNumber({ value: "9007199254740993", number_kind: "plain" }, "fr-FR"), "9\u202f007\u202f199\u202f254\u202f740\u202f993");
+assert.equal(metricNumber({ value: "売上合計" }, "en-US"), "売上合計");
 
 console.log("test_readability.mjs: OK");

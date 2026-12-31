@@ -2,14 +2,11 @@
 
 [English](../COMPATIBILITY.md) · [Accueil](README.md) · [Migration](MIGRATION.md) · [Exploitation](OPERATIONS.md) · [Limites de confiance](THREAT_MODEL.md)
 
-Cette page sépare deux choses :
-
-- **Déclaré aujourd’hui** : ce que le dépôt et ses paquets annoncent déjà.
-- **Proposé** : une politique pour la ligne 1.x que le mainteneur **n’a pas adoptée**. N’y voyez pas un engagement.
+Cette page déclare les prérequis d’exécution, la matrice des plateformes et la **politique de compatibilité 1.x** adoptée pour Palier à partir de 1.1.0.
 
 Rien ici ne constitue une garantie ni un niveau de service. La [licence Apache 2.0](../../LICENSE) s’applique, y compris son exclusion de garantie et de responsabilité.
 
-## Déclaré aujourd’hui
+## Prérequis et plateformes
 
 ### Python et dépendances
 
@@ -48,35 +45,31 @@ Si le fournisseur de données renvoie `Any` ou `Unknown` (par exemple une table 
 - Le signalement privé de vulnérabilités est activé sur le dépôt ; voir [SECURITY.md](../../SECURITY.md).
 - Le workflow de publication est prévu pour un tag `v*` conforme à la version de `pyproject.toml`. Il exige la qualification du même commit et des distributions vérifiées avant l’étape de publication de confiance. La configuration des comptes et autorisations est externe.
 
-### Non déclaré
+## Politique de compatibilité 1.x
 
-Le projet ne déclare ni liste d’API stables ou expérimentales, ni règle de dépréciation, ni durée de prise en charge des versions, ni liste de mainteneurs. Ne publiez ni détail d’exploitation d’une faille, ni secret, ni donnée personnelle dans un lieu public.
+### Ce que couvre la promesse
 
-## Politique 1.x proposée, non adoptée
+Certains éléments provisoires passent aussi par un nom stable. Quand les deux lignes s’appliquent, la ligne provisoire a la priorité : les méthodes qu’un adaptateur `p.ChatStore` doit fournir, le côté navigateur de `p.component`, les champs servis par `/metrics` et le comportement propre à BigQuery sont tous provisoires.
 
-### Ce que couvrirait la promesse
-
-Certains éléments provisoires passent aussi par un nom stable. Quand les deux lignes s’appliqueraient, la ligne provisoire aurait la priorité : les méthodes qu’un adaptateur `p.ChatStore` doit fournir, le côté navigateur de `p.component`, les champs servis par `/metrics` et le comportement propre à BigQuery seraient tous provisoires.
-
-| Niveau | Contenu | Règle proposée |
+| Niveau | Contenu | Règle |
 |---|---|---|
 | Stable | `import palier as p` ; les noms de `palier.__all__` avec leurs paramètres, méthodes et attributs documentés ; les commandes `init`, `run`, `docs`, `theme` et `export html` avec leurs options documentées ; les clés `[ui]`, `[sources]` et `[warehouses]` de `palier.toml` ; les réglages d’exploitation du [guide d’exploitation](OPERATIONS.md#réglages) ; les routes `/health`, `/ready` et `/metrics` | Changement incompatible uniquement dans une version majeure |
 | Provisoire | `palier.chat_adapters`, qui suit des formats tiers ; le contrat navigateur de `p.component` ; le protocole `p.ChatStore` et le schéma SQLite, sans numéro de version ; la prise en charge de BigQuery ; `palier.design` ; les noms des champs de métriques et de télémétrie | Peut changer dans une version mineure, avec une note de version |
 | Interne | Tous les autres modules, dont `palier.reactive`, `palier.ui` et `palier.dataset` ; les noms commençant par `_` ; les autres routes HTTP et le protocole WebSocket ; les formats de reprise et d’échange ; la structure HTML et les classes CSS de la page ; les réglages internes | Aucune promesse de compatibilité |
 
-La correction d’un défaut ou d’un problème de sécurité peut changer un comportement qui contredit la documentation. Les notes de version le diraient.
+La correction d’un défaut ou d’un problème de sécurité peut changer un comportement qui contredit la documentation. Les notes de version le précisent.
 
 ### Versions et dépréciation
 
 - Les versions correctives réparent ; les mineures ajoutent sans rompre le niveau stable ; les majeures peuvent le rompre.
-- Un élément stable serait déprécié dans au moins une version mineure avant son retrait dans une majeure, avec une note de version nommant le remplacement et un `DeprecationWarning` quand le code peut l’émettre.
+- Un élément stable est déprécié dans au moins une version mineure avant son retrait dans une majeure, avec une note de version nommant le remplacement et un `DeprecationWarning` quand le code peut l’émettre.
 - Un correctif de sécurité peut se passer de cette étape, avec une explication.
-- Une version qui demande une action aux utilisateurs ajouterait une section à [Migration](MIGRATION.md).
-- L’abandon d’une version de Python ou d’une plateforme serait annoncé une version mineure à l’avance.
+- Une version qui demande une action aux utilisateurs ajoute une section à [Migration](MIGRATION.md).
+- L’abandon d’une version de Python ou d’une plateforme est annoncé une version mineure à l’avance.
 
 ### Versions prises en charge
 
-Les correctifs iraient uniquement à la dernière version 1.x, sans rétroportage. Aucun délai de réponse ou de correction n’est promis.
+Les correctifs vont uniquement à la dernière version 1.x, sans rétroportage. Aucun délai de réponse ou de correction n’est promis.
 
 ### Signalement
 
@@ -89,9 +82,9 @@ Un sujet par changement, avec un test qui échoue sans lui. Code et tests en ang
 
 ### Maintenance et transmission
 
-Pour ne pas dépendre d’une seule personne :
+Pour ne pas dépendre d’une seule personne (actuellement un seul mainteneur) :
 
-1. Nommer les mainteneurs dans le dépôt.
+1. Nommer les mainteneurs dans le dépôt dès qu’un co-mainteneur rejoint le projet.
 2. Garder un second propriétaire sur le dépôt source et sur le projet PyPI.
 3. Lorsque la propriété ou le dépôt change, mettre à jour l’éditeur de confiance sur PyPI (propriétaire, dépôt, fichier de workflow) avant le tag suivant.
 4. Protéger les tags de publication.
@@ -99,7 +92,7 @@ Pour ne pas dépendre d’une seule personne :
 
 ## Décider d’une montée de version
 
-Cette procédure vaut sans aucune des politiques ci-dessus.
+Suivez cette procédure avant chaque montée de version :
 
 1. Lisez les [notes de version](CHANGELOG.md) et [Migration](MIGRATION.md).
 2. Vérifiez qu’un wheel existe pour votre plateforme et installez-le dans un environnement neuf, comme dans le [guide d’exploitation](OPERATIONS.md#installer-depuis-un-fichier-wheel), **sans encore y faire pointer `current`**.

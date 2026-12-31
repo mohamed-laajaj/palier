@@ -42,7 +42,7 @@ impl Replies {
     }
 
     fn session_permit(&self, sid: &str) -> io::Result<OwnedSemaphorePermit> {
-        let mut pools = self.per_session.lock().unwrap();
+        let mut pools = self.per_session.lock().unwrap_or_else(|p| p.into_inner());
         pools.retain(|_, pool| pool.strong_count() > 0);
         let entry = pools.entry(sid.to_owned()).or_default();
         let pool = entry.upgrade().unwrap_or_else(|| {
@@ -56,12 +56,12 @@ impl Replies {
     pub fn close_session(&self, sid: &str) {
         self.waiting
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .retain(|_, (owner, _)| owner != sid);
     }
 
     pub fn complete(&self, sid: &str, id: &str, meta: Box<RawValue>, bytes: Vec<u8>) {
-        let mut waiting = self.waiting.lock().unwrap();
+        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
         if waiting.get(id).is_some_and(|(owner, _)| owner == sid)
             && let Some((_, tx)) = waiting.remove(id)
             && bytes.len() <= MAX_BYTES
@@ -178,7 +178,7 @@ impl Read {
             .remote
             .waiting
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .insert(id, (self.sid.clone(), tx));
         // A dropped request must never leave half a length-prefixed pipe frame.
         let (app, sid, credit) = (self.app.clone(), self.sid.clone(), self.credit.clone());
@@ -325,7 +325,12 @@ impl Read {
 impl Drop for Read {
     fn drop(&mut self) {
         if let Some(id) = self.waiting.take() {
-            self.app.remote.waiting.lock().unwrap().remove(&id);
+            self.app
+                .remote
+                .waiting
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
         }
         if !self.done {
             let (app, sid, mut cancel) = (self.app.clone(), self.sid.clone(), self.credit.clone());

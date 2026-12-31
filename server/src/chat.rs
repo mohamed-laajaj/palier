@@ -592,7 +592,7 @@ impl ChatBus {
         let Some(id) = field(&event, "conversation", 64) else {
             return;
         };
-        let mut chats = self.chats.lock().unwrap();
+        let mut chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         if event["op"] == "chat_clear" {
             if chats.remove(id).is_none() {
                 return;
@@ -621,7 +621,7 @@ impl ChatBus {
     }
 
     pub fn request_stop(&self, id: &str, run: &str) -> bool {
-        let mut chats = self.chats.lock().unwrap();
+        let mut chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         let Some(turn) = chats.get_mut(id).and_then(|t| t.turns.back_mut()) else {
             return false;
         };
@@ -633,7 +633,7 @@ impl ChatBus {
     }
 
     pub fn reset(&self) {
-        let mut chats = self.chats.lock().unwrap();
+        let mut chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         if !chats.is_empty() {
             chats.clear();
             let _ = self
@@ -644,13 +644,10 @@ impl ChatBus {
 
     // Snapshot and tail are cut under the same lock, including after lag.
     pub fn subscribe(&self, initial: bool) -> (Option<Arc<str>>, broadcast::Receiver<Arc<str>>) {
-        let chats = self.chats.lock().unwrap();
+        let chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = (!initial || !chats.is_empty()).then(|| {
-            format!(
-                r#"{{"op":"chat_snapshot","chats":{}}}"#,
-                serde_json::to_string(&*chats).unwrap()
-            )
-            .into()
+            let encoded = serde_json::to_string(&*chats).unwrap_or_else(|_| "{}".to_owned());
+            format!(r#"{{"op":"chat_snapshot","chats":{encoded}}}"#).into()
         });
         (snapshot, self.updates.subscribe())
     }
@@ -1180,6 +1177,23 @@ mod tests {
         assert_eq!(turns[0]["status"], "interrupted");
         assert_eq!(turns[0]["parts"], json!([]));
         bus.publish(json!({"op":"chat_clear","conversation":"c"}));
+        assert_eq!(snapshot(&bus)["chats"], json!({}));
+    }
+
+    #[test]
+    fn chat_bus_recovers_from_poisoned_mutex_without_panicking() {
+        let bus = std::sync::Arc::new(ChatBus::default());
+        let poison = bus.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.chats.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(bus.chats.is_poisoned());
+        start(&bus, 1, "t", "r");
+        assert!(bus.request_stop("c", "r"));
+        assert!(bus.subscribe(false).0.is_some());
+        bus.reset();
         assert_eq!(snapshot(&bus)["chats"], json!({}));
     }
 }

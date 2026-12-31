@@ -1,4 +1,4 @@
-Palier 1.0 — reactive applications
+Palier 1.x — reactive applications
 =================================
 
 French: fr/REACTIVITY.txt. See also MIGRATION.md, REMOTE_TABLES.md,

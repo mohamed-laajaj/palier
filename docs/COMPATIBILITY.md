@@ -2,14 +2,11 @@
 
 [Français](fr/COMPATIBILITY.md) · [Migration](MIGRATION.md) · [Operations](OPERATIONS.md) · [Trust boundaries](THREAT_MODEL.md)
 
-This page keeps two things apart:
-
-- **Stated today**: what the repository and its packages already declare.
-- **Proposed**: a policy for the 1.x line that the maintainer has **not adopted**. Do not rely on it as a commitment.
+This page declares the runtime requirements, platform matrix and **1.x compatibility policy** adopted for Palier starting with 1.1.0.
 
 Nothing here is a warranty or a service level. The [Apache 2.0 license](../LICENSE) applies, including its disclaimer of warranty and liability.
 
-## Stated today
+## Requirements and platforms
 
 ### Python and dependencies
 
@@ -48,35 +45,31 @@ An untyped input such as a PyArrow table inferred as `Any` or `Unknown` can make
 - Private vulnerability reporting is enabled on the repository; see [SECURITY.md](../SECURITY.md).
 - The release workflow is designed for a `v*` tag matching the version in `pyproject.toml`. The same commit must qualify and the distributions must pass verification before trusted publishing. Account permissions and configuration are external.
 
-### Not stated
+## 1.x compatibility policy
 
-The project declares no stable or experimental API list, no deprecation rule, no supported-version window and no list of maintainers. Do not publish exploit details, secrets or personal data in a public place.
+### What the promise covers
 
-## Proposed 1.x policy, not adopted
+Some provisional items are also reached through a stable name. Where both rows apply, provisional rules take precedence: the methods a `p.ChatStore` adapter must provide, the browser side of `p.component`, the fields served by `/metrics` and behaviour specific to BigQuery are all provisional.
 
-### What the promise would cover
-
-Some provisional items are also reached through a stable name. Where both rows would apply, the provisional one would take precedence: the methods a `p.ChatStore` adapter must provide, the browser side of `p.component`, the fields served by `/metrics` and behaviour specific to BigQuery would all be provisional.
-
-| Level | Contents | Proposed rule |
+| Level | Contents | Rule |
 |---|---|---|
 | Stable | `import palier as p`; the names in `palier.__all__` with their documented parameters, methods and attributes; the commands `init`, `run`, `docs`, `theme` and `export html` with their documented options; the `[ui]`, `[sources]` and `[warehouses]` keys of `palier.toml`; the operator settings in [operations](OPERATIONS.md#settings); the `/health`, `/ready` and `/metrics` routes | Incompatible changes only in a major version |
 | Provisional | `palier.chat_adapters`, which follows third-party formats; the browser contract of `p.component`; the `p.ChatStore` protocol and the SQLite layout, which has no schema version; BigQuery support; `palier.design`; metric and telemetry field names | May change in a minor version, with a release note |
 | Internal | Every other module, including `palier.reactive`, `palier.ui` and `palier.dataset`; names starting with `_`; the other HTTP routes and the WebSocket protocol; checkpoint and wire formats; the page's HTML structure and CSS classes; internal settings | No compatibility promise |
 
-A fix for a defect or a security problem may change behaviour that contradicts the documentation. The release notes would say so.
+A fix for a defect or a security problem may change behaviour that contradicts the documentation. The release notes state when this happens.
 
 ### Versions and deprecation
 
 - Patch versions fix; minor versions add without breaking the stable level; major versions may break it.
-- A stable item would be deprecated in at least one minor release before removal in a major one, with a release note naming the replacement, and a `DeprecationWarning` where code can raise one.
+- A stable item is deprecated in at least one minor release before removal in a major one, with a release note naming the replacement, and a `DeprecationWarning` where code can raise one.
 - A security fix may skip that step, with an explanation.
-- A release that requires action from users would add a section to [Migration](MIGRATION.md).
-- Dropping a Python version or a platform would be announced one minor release ahead.
+- A release that requires action from users adds a section to [Migration](MIGRATION.md).
+- Dropping a Python version or a platform is announced one minor release ahead.
 
 ### Supported versions
 
-Fixes would go to the latest 1.x release only, without backports. No response or correction time is promised.
+Fixes go to the latest 1.x release only, without backports. No response or correction time is promised.
 
 ### Reporting
 
@@ -89,9 +82,9 @@ One topic per change, with a test that fails without it. Code and tests in Engli
 
 ### Maintenance and handover
 
-To avoid depending on one person:
+To avoid depending on one person (currently single-maintainer):
 
-1. Name the maintainers in the repository.
+1. Name maintainers in the repository when adding co-maintainers.
 2. Keep a second owner on both the source repository and the PyPI project.
 3. When ownership or the repository moves, update the trusted publisher on PyPI (owner, repository, workflow file) before the next tag.
 4. Protect release tags.
@@ -99,7 +92,7 @@ To avoid depending on one person:
 
 ## Deciding whether to upgrade
 
-This works without any policy above.
+Use this procedure before every upgrade:
 
 1. Read the [release notes](../CHANGELOG.md) and [Migration](MIGRATION.md).
 2. Check that a wheel exists for your platform and install it in a new environment, as in [operations](OPERATIONS.md#install-from-a-wheel-file), **without pointing `current` at it yet**.

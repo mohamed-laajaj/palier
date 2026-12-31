@@ -750,7 +750,7 @@ def date(label: str, value: Date | tuple[Date, Date] | None = None, *, min: Date
             elif min:
                 bounds = f">= {min.isoformat()}"
             else:
-                bounds = f"<= {max.isoformat()}"
+                bounds = f"<= {max}"
             raise ValueError(f"date({label!r}): Date outside its domain: {v.isoformat()} (expected {bounds}).")
         return v
 

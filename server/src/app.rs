@@ -46,18 +46,20 @@ fn random_context_key() -> hmac::Key {
 }
 
 fn build_replay_context_key(config: &ServerConfig) -> hmac::Key {
+    // A short legacy secret can still authenticate. Never use it to create
+    // a persistent, browser-visible replay identifier.
     match config.auth_mode {
         AuthMode::None if config.local_only => {
             hmac::Key::new(hmac::HMAC_SHA256, LOCAL_ANON_CONTEXT_KEY)
         }
         AuthMode::Jwt if config.jwks.is_none() => match config.jwt_secret.as_deref() {
-            Some(secret) if !secret.is_empty() => {
+            Some(secret) if secret.len() >= 32 => {
                 derive_context_key(JWT_HS256_CONTEXT_DOMAIN, secret.as_bytes())
             }
             _ => random_context_key(),
         },
         AuthMode::Headers => match config.proxy_secret.as_deref() {
-            Some(secret) if !secret.is_empty() => {
+            Some(secret) if secret.len() >= 32 => {
                 derive_context_key(HEADERS_SECRET_CONTEXT_DOMAIN, secret.as_bytes())
             }
             _ => random_context_key(),
@@ -1696,7 +1698,7 @@ mod tests {
             1,
             ServerConfig {
                 auth_mode: AuthMode::Jwt,
-                jwt_secret: Some("synthetic-key-1".into()),
+                jwt_secret: Some("synthetic-key-1".repeat(3)),
                 jwt_issuer: Some("issuer-a".into()),
                 jwt_audience: Some("aud-a".into()),
                 base_path: "/app".into(),
@@ -1748,7 +1750,7 @@ mod tests {
             1,
             ServerConfig {
                 auth_mode: AuthMode::Jwt,
-                jwt_secret: Some("synthetic-key-1".into()),
+                jwt_secret: Some("synthetic-key-1".repeat(3)),
                 jwt_issuer: Some(String::new()),
                 jwt_audience: Some("aud-a".into()),
                 base_path: "/app".into(),
@@ -1759,7 +1761,7 @@ mod tests {
             1,
             ServerConfig {
                 auth_mode: AuthMode::Jwt,
-                jwt_secret: Some("synthetic-key-1".into()),
+                jwt_secret: Some("synthetic-key-1".repeat(3)),
                 jwt_issuer: None,
                 jwt_audience: Some("aud-a".into()),
                 base_path: "/app".into(),
@@ -1785,17 +1787,17 @@ mod tests {
         // HS256 with same configured secret stays stable across restarts; rotation invalidates.
         let hs_a = make_app(ServerConfig {
             auth_mode: AuthMode::Jwt,
-            jwt_secret: Some("s1".into()),
+            jwt_secret: Some("s1".repeat(16)),
             ..Default::default()
         });
         let hs_b = make_app(ServerConfig {
             auth_mode: AuthMode::Jwt,
-            jwt_secret: Some("s1".into()),
+            jwt_secret: Some("s1".repeat(16)),
             ..Default::default()
         });
         let hs_rot = make_app(ServerConfig {
             auth_mode: AuthMode::Jwt,
-            jwt_secret: Some("s2".into()),
+            jwt_secret: Some("s2".repeat(16)),
             ..Default::default()
         });
         assert_eq!(hs_a.replay_context(Some(&alice)), hs_b.replay_context(Some(&alice)));
@@ -1804,12 +1806,12 @@ mod tests {
         // Headers with proxy_secret stays stable across restarts; without secret it rotates.
         let hd_s1 = make_app(ServerConfig {
             auth_mode: AuthMode::Headers,
-            proxy_secret: Some("p1".into()),
+            proxy_secret: Some("p1".repeat(16)),
             ..Default::default()
         });
         let hd_s2 = make_app(ServerConfig {
             auth_mode: AuthMode::Headers,
-            proxy_secret: Some("p1".into()),
+            proxy_secret: Some("p1".repeat(16)),
             ..Default::default()
         });
         let hd_e1 = make_app(ServerConfig {
@@ -1823,6 +1825,19 @@ mod tests {
         assert_eq!(hd_s1.replay_context(Some(&alice)), hd_s2.replay_context(Some(&alice)));
         assert_ne!(hd_s1.replay_context(Some(&alice)), hs_a.replay_context(Some(&alice)));
         assert_ne!(hd_e1.replay_context(Some(&alice)), hd_e2.replay_context(Some(&alice)));
+
+        for mode in [AuthMode::Headers, AuthMode::Jwt] {
+            let start = || make_app(ServerConfig {
+                auth_mode: mode,
+                jwt_secret: Some("j".repeat(31)),
+                proxy_secret: Some("p".repeat(31)),
+                ..Default::default()
+            });
+            let app = start();
+            let marker = app.replay_context(Some(&alice));
+            assert_eq!(marker, app.replay_context(Some(&alice)));
+            assert_ne!(marker, start().replay_context(Some(&alice)));
+        }
 
         // RS256 never derives from public JWKS: each process gets a fresh ephemeral key.
         let jwks = Some(json!({"keys": [{"kty": "RSA", "kid": "k1"}]}));

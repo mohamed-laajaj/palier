@@ -82,6 +82,7 @@ def _worker(tmp_path, source, isolate=True, grace=150, checkpoints=True):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+    assert process.returncode == 0, "worker did not exit cleanly on control EOF"
 
 
 def test_cancel_before_first_busy_frame(tmp_path):

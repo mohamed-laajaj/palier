@@ -605,9 +605,19 @@ def _isolate_sessions() -> bool:
 def main() -> None:
     os.environ.setdefault("MPLBACKEND", "Agg")
     path = Path(sys.argv[1]).resolve()
-    # Frames own the real stdout. Whatever the app prints goes to the console.
-    pipe = Pipe(os.fdopen(os.dup(1), "wb"))
-    os.dup2(2, 1)
+    # Keep both frame streams private before loading any application code.
+    # Redirect fd 0 itself so input() gets EOF and subprocesses do too.
+    with os.fdopen(os.dup(0), "rb") as source, os.fdopen(os.dup(1), "wb") as target:
+        # Duplicates of standard handles can be inheritable on Windows.
+        os.set_inheritable(source.fileno(), False)
+        os.set_inheritable(target.fileno(), False)
+        with open(os.devnull, "rb") as empty:
+            os.dup2(empty.fileno(), 0)
+        os.dup2(2, 1)  # Whatever the app prints goes to the console.
+        _serve(path, source, Pipe(target))
+
+
+def _serve(path: Path, source: BinaryIO, pipe: Pipe) -> None:
     sys.path.insert(0, str(path.parent))
     if _isolate_sessions():
         from .isolation import Supervisor
@@ -623,7 +633,7 @@ def main() -> None:
     if env_bool("PALIER_WORKER_HELLO"):
         pipe.send({"op": "ready", "sid": "*"})
     try:
-        while (frame := read_frame(sys.stdin.buffer)) is not None:
+        while (frame := read_frame(source)) is not None:
             handle(*frame)
     finally:
         if supervisor is not None:

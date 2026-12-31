@@ -452,3 +452,53 @@ p.text(first)""")
     first, second = [line.split()[0] for line in journal()]
     assert first != second and len(incidents(frames)) == 2
     assert [REFERENCE.search(repr(op))[0] for op in frames if op.get("kind") == "error"] == [first, second, first]
+
+
+def test_background_reconciliation_retires_an_aborted_view(visit, journal, tmp_path, vault):  # noqa: F811
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    data = tmp_path / "sales.parquet"
+    (tmp_path / "palier.toml").write_text('[sources]\nsales="sales.parquet"\n')
+    pq.write_table(pa.table({"price": [4, 6]}), data)
+    app, frames = visit("""
+count = p.data("sales").count()
+@p.derived
+def total():
+    if not count(): vault.fail(SystemExit)
+    return count()
+p.text(total)
+@p.query
+async def rows():
+    await asyncio.to_thread(vault.release.wait, 5)
+    return 17
+p.text(rows)
+p.slider("Level", 0, 9, 0, key="level")""", settle=False)
+    assert "k:level" in app.screen.controls
+    pq.write_table(pa.table({"price": pa.array([], type=pa.int64())}), data)
+    vault.release.set()
+    app.settle()
+    [line], [incident] = journal(), incidents(frames)
+    assert not app.screen.controls and told(frames) == {incident["reference"]}
+    assert "SystemExit" in line and PRIVATE not in repr(frames)
+
+
+@pytest.mark.parametrize("route", ["chat", "resume", "paused"])
+def test_wakeups_contain_application_exit(visit, journal, monkeypatch, route):
+    app, frames = visit('bot = p.chat(key="assistant")\np.text("Before")')
+
+    def abort():
+        raise SystemExit(PRIVATE)
+
+    if route == "chat":
+        monkeypatch.setattr(app.screen.chat, "commit", abort)
+        app.mount_blocks()
+    else:
+        app.screen.jobs.paused.append(abort)
+        if route == "paused":
+            app.run()
+        else:
+            app.resume({})
+    [line], [incident] = journal(), incidents(frames)
+    assert "SystemExit" in line and told(frames) == {incident["reference"]}
+    assert PRIVATE not in repr(frames)

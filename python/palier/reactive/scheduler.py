@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Container, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import count
 from threading import get_ident
 from typing import Any
 
+from .._cleanup import finish_all
+from ..diagnostics import report
 from .owner import Owner, ReactiveError, current_owner, evaluating, mounting
 from .signal import Derived, Signal, State, StructuralUpdate, structural_reads
 from .trace import Tick, Work, snapshot
@@ -115,7 +117,10 @@ class Runtime:
         try:
             yield owner
         except BaseException:
-            owner._dispose()
+            try:
+                owner._dispose()
+            except Exception as cleanup_exc:  # noqa: BLE001 - preserve initial mount failure; report cleanup error
+                report(cleanup_exc)
             raise
         finally:
             owner._mounting = False
@@ -158,10 +163,10 @@ class Runtime:
             return
         self._check_idle()
         self._closed = True
-        with ExitStack() as cleanup:
-            for owner in self._owners.values():
+        with finish_all() as step:
+            for owner in reversed(tuple(self._owners.values())):
                 if owner.parent is None:
-                    cleanup.callback(owner._dispose)
+                    step(owner._dispose)
 
     @contextmanager
     def batch(self) -> Iterator[None]:

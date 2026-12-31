@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from weakref import WeakValueDictionary
 
+from .._cleanup import finish_all
 from ..cache import estimate_weight_bytes
 from ..dataset.parquet import ParquetPool
 from ..diagnostics import Cancelled, contain, original
@@ -264,13 +265,19 @@ class WorkerLoop:
 
     def release(self) -> None:
         with self._lock:
+            if self._leases <= 0:
+                return
             self._leases -= 1
             if not self._leases and self._loop is not None:
-                for lane in self._users:
-                    lane.close()
+                lanes = list(self._users)
                 self._users.clear()
-                self._loop.close()
-                self._loop = None
+                loop, self._loop = self._loop, None
+            else:
+                return
+        with finish_all() as step:
+            for lane in lanes:
+                step(lane.close)
+            step(loop.close)
 
 
 @dataclass
@@ -370,8 +377,9 @@ class _Flight:
     def _discard(self) -> None:
         # Outside the broker lock. Called by the last ticket, or by finish()
         # if everyone left while the driver was still returning its handle.
-        while self.ctx._unclaimed:
-            self.ctx._unclaimed.pop()()
+        with finish_all() as step:
+            while self.ctx._unclaimed:
+                step(self.ctx._unclaimed.pop())
 
     def publish(self, result: Result) -> None:
         # Only streams publish partial results. The mailbox keeps the latest
@@ -428,12 +436,14 @@ class Ticket:
             flight.detach(self, delivered=False)
 
     def cancel(self, *, delivered: bool = False) -> None:
-        if self.flight is not None:
-            self.flight.detach(self, delivered=delivered)
-            self.flight = None
-        with self.jobs.lock:
-            self.jobs.active.discard(self)
-            self.jobs.ready.pop(self, None)
+        flight, self.flight = self.flight, None
+        try:
+            if flight is not None:
+                flight.detach(self, delivered=delivered)
+        finally:
+            with self.jobs.lock:
+                self.jobs.active.discard(self)
+                self.jobs.ready.pop(self, None)
 
 
 class Jobs:
@@ -442,6 +452,8 @@ class Jobs:
         self.bigquery = BigQueryUsage(runtime.work)
         self.wake, self.scope = wake, object()
         self.broker.worker.attach()
+        self._leased = True
+        self._closed = False
         self.lock = threading.Condition()
         self.active: set[Ticket] = set()
         self.ready: dict[Ticket, Result] = {}
@@ -519,35 +531,47 @@ class Jobs:
                 raise TimeoutError("Asynchronous work is still pending.")
             return bool(self.ready)
 
+    def _release_lease(self) -> None:
+        if self._leased:
+            self._leased = False
+            self.broker.worker.release()
+
     def drain(self, *, reactive: bool = True) -> None:
         with self.lock:
             ready, self.ready = self.ready, {}
-        # A mailbox with only non-reactive completion callbacks must not
-        # replace the inspector's last tick with an empty batch.
-        with self.runtime.batch() if reactive else nullcontext():
+        # Re-raise only after the reactive batch commits the other completions.
+        with finish_all() as deliver, self.runtime.batch() if reactive else nullcontext():
             for ticket, outcome in ready.items():
-                if outcome.done:
-                    self.readers.pop(ticket, None)
-                    if ticket.flight:
-                        cost = ticket.flight.take_cost(self.bigquery)
-                        work = self.runtime.work
-                        work.bytes_processed += cost.get("bytes_processed", 0)
-                        work.bytes_billed += cost.get("bytes_billed", 0)
-                        work.sql_queries += cost.get("sql_queries", 0)
-                        work.plans += cost.get("sql_queries", 0)
-                        work.aggregate_plans += cost.get("aggregate_plans", 0)
-                        work.aggregates += cost.get("aggregates", 0)
-                    ticket.cancel(delivered=True)
-                ticket.outcome = outcome
-                ticket.receive(outcome)
+                deliver(self._deliver, ticket, outcome)
+
+    def _deliver(self, ticket: Ticket, outcome: Result) -> None:
+        if outcome.done:
+            self.readers.pop(ticket, None)
+            try:
+                if ticket.flight:
+                    cost = ticket.flight.take_cost(self.bigquery)
+                    work = self.runtime.work
+                    work.bytes_processed += cost.get("bytes_processed", 0)
+                    work.bytes_billed += cost.get("bytes_billed", 0)
+                    work.sql_queries += cost.get("sql_queries", 0)
+                    work.plans += cost.get("sql_queries", 0)
+                    work.aggregate_plans += cost.get("aggregate_plans", 0)
+                    work.aggregates += cost.get("aggregates", 0)
+            finally:
+                ticket.cancel(delivered=True)
+        ticket.outcome = outcome
+        ticket.receive(outcome)
 
     def pause(self) -> None:
         # Mutations already accepted must never be resubmitted on reconnect.
-        for ticket, restart in self.readers.items():
-            ticket.cancel()
+        readers = list(self.readers.items())
+        self.readers.clear()
+        for _, restart in readers:
             self.runtime.work.query_cancels += 1
             self.paused.append(restart)
-        self.readers.clear()
+        with finish_all() as step:
+            for ticket, _ in readers:
+                step(ticket.cancel)
 
     def resume(self) -> None:
         with self.runtime.batch():
@@ -556,11 +580,17 @@ class Jobs:
         self.paused.clear()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         with self.lock:
             active = list(self.active)
-        for ticket in active:
-            ticket.cancel()
+            self.active.clear()
+            self.ready.clear()
         self.readers.clear()
         self.paused.clear()
-        self.broker.forget((self.scope,))
-        self.broker.worker.release()
+        with finish_all() as step:
+            for ticket in active:
+                step(ticket.cancel)
+            step(self.broker.forget, (self.scope,))
+            step(self._release_lease)

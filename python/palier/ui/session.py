@@ -11,6 +11,7 @@ from time import monotonic
 from types import CodeType
 from typing import Any
 
+from .._cleanup import finish_all
 from ..config import Project, load_project
 from ..diagnostics import report, with_reference, without_frames
 from ..reactive import State
@@ -130,7 +131,10 @@ class ReactiveSession:
         except BaseException as exc:  # noqa: BLE001 - report user errors to this session
             # Drop partial output, controls and subscriptions together. A bad
             # script must not kill the worker or prevent a later source reload.
-            screen.close()
+            try:
+                screen.close()
+            except Exception as close_exc:  # noqa: BLE001 - preserve initial mount failure; report cleanup error
+                report(close_exc)
             screen = self._new_screen()
             screen.failure(exc)
         return screen
@@ -150,7 +154,8 @@ class ReactiveSession:
             if self.pump_chat():
                 self.mount_blocks()
             if self.screen.jobs.ready:
-                self._drain_jobs(self.screen)
+                self.drain()
+                return
         self._flush()
 
     @property
@@ -189,8 +194,9 @@ class ReactiveSession:
 
     def drain(self) -> None:
         if self.screen:
-            self._drain_jobs(self.screen)
-            self._flush()
+            with finish_all() as step:
+                step(self._drain_jobs, self.screen)
+                self._flush()
 
     @staticmethod
     def _drain_jobs(screen: Screen) -> None:
@@ -399,7 +405,10 @@ class ReactiveSession:
             if fatal is not None:
                 report(fatal)
                 reason = with_reference(reason, fatal, french=screen.french)
-            screen.close()
+            try:
+                screen.close()
+            except Exception as close_exc:  # noqa: BLE001 - keep fatal incident and replace screen; report cleanup error
+                report(close_exc)
             screen = self.screen = self._new_screen()
             screen.locale = locale
             screen.page = {"title": "Palier", "layout": "centered", "locale": locale}
@@ -441,7 +450,10 @@ class ReactiveSession:
             self._restore = self.checkpoint()
             self._retired.update(self.screen.ids)
             self._retired.update(self.screen._removed)
-            self.close()
+            try:
+                self.close()
+            except Exception as close_exc:  # noqa: BLE001 - still load repaired program; report old cleanup error
+                report(close_exc)
         self.program = program
         self.run()
 
@@ -451,12 +463,13 @@ class ReactiveSession:
             self.pause()
 
     def close(self) -> None:
-        if self.screen is not None:
-            self.screen.close()
-            self.screen = None
-        for ident in self._archives:
-            self._emit({"op": "chat", "params": {"op": "chat_clear", "conversation": ident}})
-        self._archives.clear()
+        screen, self.screen = self.screen, None
+        archives, self._archives = self._archives, []
+        with finish_all() as step:
+            if screen is not None:
+                step(screen.close)
+            for ident in archives:
+                step(self._emit, {"op": "chat", "params": {"op": "chat_clear", "conversation": ident}})
 
     @property
     def graph_size(self) -> int:

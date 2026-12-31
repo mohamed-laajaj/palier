@@ -11,6 +11,7 @@ from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .._cleanup import finish_all
 from ..config import Project
 from ..dataset.parquet import source_revision
 from ..design import Theme, load_theme, theme_to_payload
@@ -107,6 +108,7 @@ class Screen:
         self.notices: list[Props] = []
         self.table_roots: dict[str, TableRoot] = {}
         self.fatal: BaseException | None = None  # why this screen can no longer be served
+        self._closed = False
 
     @property
     def french(self) -> bool:
@@ -196,7 +198,7 @@ class Screen:
     def _remove(self, ident: str) -> None:
         self.ids.discard(ident)
         self._dirty.pop(ident, None)
-        self._retire(self._tables.pop(ident, ""))
+        table_ref = self._tables.pop(ident, "")
         self.renew.pop(ident, None)
         self.table_roots.pop(ident, None)
         self._element_assets.pop(ident, None)
@@ -210,13 +212,18 @@ class Screen:
         owner = self.owners.pop(ident, None)
         control = self.controls.pop(ident, None)
         if control is not None and owner is not None:
-            bindings = self.bindings[control.state]
-            bindings.remove((owner, control.encode))
-            if not bindings:
-                del self.bindings[control.state]
+            bindings = self.bindings.get(control.state)
+            if bindings is not None:
+                try:
+                    bindings.remove((owner, control.encode))
+                except ValueError:
+                    pass
+                if not bindings:
+                    self.bindings.pop(control.state, None)
         if ident in self._published:
             self._published.remove(ident)
             self._removed[ident] = None
+        self._retire(table_ref)
 
     def element(
         self,
@@ -417,23 +424,33 @@ class Screen:
         self._dirty.clear()
 
     def close(self) -> None:
-        if self.chat is not None:
-            self.chat.close()
-        self.runtime.close()
-        for result in self.results.values():
-            result.retire()
-        self.jobs.close()
-        self.controls.clear()
-        self.owners.clear()
-        self.commands.clear()
-        self.bindings.clear()
-        self._filter_views.clear()
-        self._dirty.clear()
-        self._tables.clear()
-        self.results.clear()
-        self.renew.clear()
-        self._published.clear()
-        self._removed.clear()
-        self.table_roots.clear()
-        self._element_assets.clear()
-        self.assets.clear()
+        if self._closed:
+            return
+        self._closed = True
+        with finish_all() as step:
+            if self.chat is not None:
+                step(self.chat.close)
+            step(self.runtime.close)
+            results = list(self.results.values())
+            self.results.clear()
+            for result in results:
+                step(result.retire)
+            step(self.jobs.close)
+            step(self.jobs._release_lease)
+            if self.chat is not None:
+                step(self.chat.jobs.close)
+                step(self.chat.jobs._release_lease)
+            self.controls.clear()
+            self.owners.clear()
+            self.commands.clear()
+            self.bindings.clear()
+            self._filter_views.clear()
+            self._dirty.clear()
+            self._tables.clear()
+            self.results.clear()
+            self.renew.clear()
+            self._published.clear()
+            self._removed.clear()
+            self.table_roots.clear()
+            self._element_assets.clear()
+            self.assets.clear()

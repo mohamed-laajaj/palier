@@ -30,6 +30,7 @@ def _control(
     disabled: bool,
     encode: Callable[[T], Any] | None = None,
     url: str | None = None,
+    secret: bool = False,
 ) -> State[T]:
     screen = current()
     if bind is not None and not isinstance(bind, State):
@@ -45,8 +46,9 @@ def _control(
 
     state._guard(checked)
     # A named control can be replaced by a different branch using the same
-    # key. Do not replay an old event on its replacement.
-    replayable = not (screen.prefix and key is not None)
+    # key. Do not replay an old event on its replacement. Secret fields never
+    # persist to browser storage or server recovery checkpoints.
+    replayable = not secret and not (screen.prefix and key is not None)
     control = Control(state, decode, wire, disabled, replayable=replayable)
     if not replayable:
         props["replayable"] = False
@@ -65,7 +67,7 @@ def _control(
         key=key,
         span=span,
     )
-    if screen.form is None:
+    if screen.form is None and not secret:
         screen.recovery.field(screen.recovery.identity(kind, label, key), kind, control)
     if url is not None:
         screen.urls.add(url, control)
@@ -228,6 +230,7 @@ def input(
     *,
     placeholder: str | None = None,
     max_chars: int | None = None,
+    secret: bool = False,
     bind: State[str] | None = None,
     key: str | None = None,
     span: int | None = None,
@@ -236,20 +239,30 @@ def input(
 ) -> State[str]:
     """Single-line text field. Returns a string state.
 
-    Text longer than max_chars is refused. url= copies the value into the page address,
-    so never use it for private data.
+    Text longer than max_chars is refused. secret=True masks input as a password field
+    and never stores its value in the URL, session storage or recovery checkpoints.
+    url= copies the value into the page address, so never use it for private data.
     """
+    if type(secret) is not bool:
+        raise TypeError("secret must be a boolean.")
+    if secret and url is not None:
+        raise ValueError("secret=True cannot be combined with url=.")
+    props: Props = {"placeholder": placeholder, "max_chars": max_chars}
+    if secret:
+        props["type"] = "password"
+        props["autocomplete"] = "off"
     return _control(
         "text_input",
         label,
         value,
         lambda raw: _string(raw, max_chars),
-        {"placeholder": placeholder, "max_chars": max_chars},
+        props,
         bind=bind,
         key=key,
         span=span,
         disabled=disabled,
         url=url,
+        secret=secret,
     )
 
 
@@ -317,14 +330,18 @@ class _Choices:
         self.empty: Literal["all", "none"] = empty
 
     def _decode(self, raw: Any) -> Any:
-        if not isinstance(raw, str) or raw not in self.values:
-            prefix = f"{self.name}: " if self.name else ""
-            shown = ", ".join(repr(lbl) for lbl in self.labels[:8])
-            if len(self.labels) > 8:
-                shown += f", ... ({len(self.labels)} total)"
-            expected = f" Expected one of: {shown}." if shown else ""
-            raise ValueError(f"{prefix}Unknown selection {raw!r}.{expected}")
-        return self.values[raw]
+        if isinstance(raw, str):
+            if raw in self.values:
+                return self.values[raw]
+            # Accept the alternate locale label ("All" <-> "Tous") for p.ALL links when unambiguous.
+            if ALL in self.items and raw in ("All", "Tous") and self.all_label in self.values:
+                return ALL
+        prefix = f"{self.name}: " if self.name else ""
+        shown = ", ".join(repr(lbl) for lbl in self.labels[:8])
+        if len(self.labels) > 8:
+            shown += f", ... ({len(self.labels)} total)"
+        expected = f" Expected one of: {shown}." if shown else ""
+        raise ValueError(f"{prefix}Unknown selection {raw!r}.{expected}")
 
     def _encode(self, chosen: Any) -> str:
         if chosen is None:

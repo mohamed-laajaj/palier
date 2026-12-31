@@ -87,6 +87,7 @@ function multiselect(props, ctx) {
   const box = h("details", { class: "multi", "aria-label": props.label }, summary, list);
   let chosen = [];
   let scope = null;
+  let renderedOptions = null;
   const syncLimit = () => {
     const full = props.max_selections != null && chosen.length >= props.max_selections;
     for (const label of list.children) {
@@ -121,6 +122,19 @@ function multiselect(props, ctx) {
     summary.setAttribute("aria-busy", String(Boolean(next.loading)));
     if (next.disabled) box.open = false;
     summarize();
+    const sig = JSON.stringify(next.options);
+    if (sig === renderedOptions) {
+      const inputs = list.querySelectorAll("input");
+      next.options.forEach((o, i) => {
+        if (inputs[i]) {
+          inputs[i].checked = chosen.includes(o);
+          inputs[i].disabled = next.disabled;
+        }
+      });
+      syncLimit();
+      return;
+    }
+    renderedOptions = sig;
     const focused = [...list.querySelectorAll("input")].indexOf(document.activeElement);
     list.replaceChildren(...next.options.map((o) =>
       h("label", {}, h("input", {
@@ -357,10 +371,41 @@ function downloadButton(props, ctx) {
     onclick: () => {
       const a = document.createElement("a");
       // Resolve at click time, not when the Python element was mounted.
-      const href = ctx.tableHref(current.table_id, current.format);
+      const href = ctx.tableHref(current.table_id, current.format, {
+        filename: current.filename,
+        safe_formulas: current.safe_formulas,
+        excel_types: current.excel_types,
+      });
       if (!href) return;
       a.href = href;
-      a.download = "";
+      a.download = current.filename || "";
+      document.body.append(a);
+      a.click();
+      a.remove();
+    },
+  }, ...buttonParts(props));
+  const update = (next) => {
+    current = next;
+    node.className = buttonClass(next);
+    node.disabled = next.disabled;
+    node.replaceChildren(...buttonParts(next));
+  };
+  update(props);
+  return { node, update };
+}
+
+function assetDownloadButton(props, ctx) {
+  let current = props;
+  const node = h("button", {
+    type: "button",
+    class: buttonClass(props),
+    title: props.help,
+    onclick: () => {
+      const targetSid = ctx.sid();
+      if (!targetSid || !current.ref) return;
+      const a = document.createElement("a");
+      a.href = `./asset/${targetSid}/${current.ref}`;
+      a.download = current.filename || "";
       document.body.append(a);
       a.click();
       a.remove();
@@ -444,4 +489,5 @@ export const widgets = {
   text_input: textual("input", "text"),
   number_input: textual("input", "number"),
   table_download: downloadButton,
+  download_button: assetDownloadButton,
 };

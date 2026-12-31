@@ -240,7 +240,7 @@ export function table(props, ctx) {
     if (node.isConnected) scroller.focus({ preventScroll: true });
   });
 
-  function buildExportHref(format) {
+  function buildExportHref(format, opts = {}) {
     if (!state) return "#";
     const { props: current, sort } = state;
     // Include a search typed immediately before the click, even during debounce.
@@ -251,6 +251,9 @@ export function table(props, ctx) {
       params.set("desc", sort.desc);
     }
     if (query) params.set("q", query);
+    if (opts.filename) params.set("filename", opts.filename);
+    if (opts.safe_formulas) params.set("safe_formulas", "1");
+    if (opts.excel_types === "native") params.set("excel_types", "native");
     return `./table/${ctx.sid()}/${current.ref}/export?${params}`;
   }
 
@@ -664,7 +667,7 @@ export function table(props, ctx) {
       draw();
       if (dialog.open) showDetail(detailIndex);
     },
-    exportHref(format) {
+    exportHref(format, opts = {}) {
       if (state.expired) return null;
       if (format === "xlsx" && state.countKnown &&
           state.total >= 1048576 && searchInput.value.trim() === state.query) {
@@ -672,9 +675,9 @@ export function table(props, ctx) {
           ? "Plus de 1 048 575 lignes. Télécharger toute la vue en CSV à la place du fichier Excel ?"
           : "More than 1,048,575 rows. Download the entire view as CSV instead of Excel?";
         if (!window.confirm(offer)) return null;
-        return buildExportHref("csv");
+        return buildExportHref("csv", opts);
       }
-      return buildExportHref(format);
+      return buildExportHref(format, opts);
     },
     update(next) {
       node.classList.toggle("borderless", next.border === false);

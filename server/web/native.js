@@ -2,8 +2,9 @@ import { french, h } from "./dom.js";
 
 // Committed application views. A reconnect always starts with a snapshot.
 export class Views {
-  constructor(canReplay = () => false) {
+  constructor(canReplay = () => false, canQueue = canReplay) {
     this.canReplay = canReplay;
+    this.canQueue = canQueue;
     this.reset(null);
   }
 
@@ -11,6 +12,7 @@ export class Views {
     this.current = stamp || null;
     this.pending = null;
     this.outgoing = [];
+    this.queuedActions = [];
     this.sent = null;
     this.sentValues = null;
   }
@@ -82,19 +84,29 @@ export class Views {
   send(values, write) {
     if (!this.current) return false;
     // An action belongs to the displayed revision. Never queue a command,
-    // submit or selection while that revision is being replaced. Only
-    // explicitly replayable filter state may cross a commit.
+    // submit or selection while that revision is being replaced unless it
+    // explicitly opted into click queueing. Only replayable filter state may
+    // cross a disconnect or missing receipt.
     if (this.sent || this.pending) {
       if (!values) return;
-      if (!Object.keys(values).every(this.canReplay)) return false;
-      // Only replayable state can reach this queue. Publish one final
-      // snapshot rather than replaying obsolete intermediate slider ticks.
-      this.outgoing[0] = {...this.outgoing[0], ...values};
-      return;
+      const keys = Object.keys(values);
+      if (keys.every(this.canReplay)) {
+        this.outgoing[0] = {...this.outgoing[0], ...values};
+        return;
+      }
+      if (keys.length === 1 && this.canQueue(keys[0]) && this.queuedActions.length < 4) {
+        this.queuedActions.push({ ...values });
+        return;
+      }
+      return false;
     }
     while (!values && this.outgoing.length) {
       const state = this.outgoing.shift();
       if (Object.keys(state).every(this.canReplay)) values = state;
+    }
+    while (!values && this.queuedActions.length) {
+      const action = this.queuedActions.shift();
+      if (Object.keys(action).every(this.canQueue)) values = action;
     }
     if (!values) return;
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");

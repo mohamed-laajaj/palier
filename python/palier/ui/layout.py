@@ -165,6 +165,19 @@ def card(
     return _container("card", {"title": title, "subtitle": subtitle}, span)
 
 
+def expander(
+    label: str | Signal[str], *, expanded: bool = False, span: int | None = None
+) -> AbstractContextManager[None]:
+    """Collapsible section using a native disclosure. expanded sets its initial open state."""
+    if type(expanded) is not bool:
+        raise TypeError("expanded must be a boolean.")
+    if isinstance(label, str) and not label.strip():
+        raise ValueError("Give the expander a non-empty label.")
+    if not isinstance(label, (str, Signal)):
+        raise TypeError("expander label must be a string or a signal.")
+    return _container("expander", {"label": label, "expanded": expanded}, span)
+
+
 class Tab:
     """Eager panels are context managers. Decorated panels can also mount lazily."""
 

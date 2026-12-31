@@ -47,6 +47,7 @@ function readStoredReplayContext() {
 function canReplay(entry) {
   const data = entry?.data;
   return data?.widget && REPLAYABLE.has(data.kind) && data.props.replayable !== false &&
+    data.props.type !== "password" &&
     !data.props.disabled && !data.props.form && !data.props.submit;
 }
 
@@ -342,10 +343,104 @@ function cardBox(props) {
   return box(node, body, { update });
 }
 
+function expanderBox(props) {
+  const label = h("span");
+  const body = h("div", { class: "stack" });
+  const node = h("details", { class: "expander pal-expander", open: Boolean(props.expanded) }, h("summary", {}, label), body);
+  const update = (next) => {
+    label.replaceChildren(...inline(next.label ?? ""));
+  };
+  update(props);
+  return box(node, body, { update });
+}
+
+function codeBlock(props) {
+  let bodyText = props.body ?? "";
+  let timer = null;
+  const lang = h("span", { class: "pal-code-lang" });
+  const copy = h("button", {
+    type: "button",
+    class: "quiet pal-code-copy",
+    onclick: async () => {
+      try {
+        await navigator.clipboard?.writeText(bodyText);
+        copy.textContent = french() ? "Copié" : "Copied";
+        clearTimeout(timer);
+        timer = setTimeout(() => { copy.textContent = french() ? "Copier" : "Copy"; }, 1600);
+      } catch { /* clipboard unavailable */ }
+    },
+  });
+  const head = h("div", { class: "pal-code-head" }, lang, copy);
+  const code = h("code");
+  const node = h("div", { class: "pal-code" }, head, h("pre", {}, code));
+  const update = (next) => {
+    bodyText = next.body ?? "";
+    lang.textContent = next.language || "";
+    lang.hidden = !next.language;
+    copy.textContent = french() ? "Copier" : "Copy";
+    code.textContent = bodyText;
+  };
+  update(props);
+  return { node, update, destroy() { clearTimeout(timer); } };
+}
+
+function progressView(props) {
+  const label = h("span");
+  const pct = h("span", { class: "pal-progress-pct" });
+  const head = h("div", { class: "pal-progress-head" }, label, pct);
+  const bar = h("progress", { max: "1" });
+  const node = h("div", { class: "pal-progress" }, head, bar);
+  const update = (next) => {
+    const lbl = next.label || "";
+    label.textContent = lbl;
+    if (typeof next.value === "number" && Number.isFinite(next.value)) {
+      bar.value = next.value;
+      pct.textContent = `${Math.round(next.value * 100)}%`;
+    } else {
+      bar.removeAttribute("value");
+      pct.textContent = "";
+    }
+    head.hidden = !lbl && !pct.textContent;
+    if (lbl) bar.setAttribute("aria-label", lbl);
+    else bar.removeAttribute("aria-label");
+  };
+  update(props);
+  return { node, update };
+}
+
+function imageView(props, ctx) {
+  const img = h("img", { loading: "lazy", decoding: "async" });
+  const caption = h("figcaption", { hidden: true });
+  const node = h("figure", { class: "pal-image" }, img, caption);
+  const update = (next) => {
+    const src = next.ref ? `./asset/${ctx.sid()}/${next.ref}` : (next.src || "");
+    if (img.getAttribute("src") !== src) img.src = src;
+    img.alt = next.alt || "";
+    img.style.maxWidth = next.width ? `${next.width}px` : "";
+    if (next.caption) {
+      caption.hidden = false;
+      caption.replaceChildren(...inline(next.caption));
+    } else {
+      caption.hidden = true;
+      caption.replaceChildren();
+    }
+  };
+  update(props);
+  return { node, update };
+}
+
 const conversations = new Conversations(frame => {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
 });
-const views = new Views(id => id === "__palier_popstate__" || canReplay(elements.get(id)));
+function canQueueAction(entry) {
+  const data = entry?.data;
+  return data?.kind === "button" && data.props.queue === true && !data.props.disabled && !data.props.pending;
+}
+
+const views = new Views(
+  id => id === "__palier_popstate__" || canReplay(elements.get(id)),
+  id => id === "__palier_popstate__" || canReplay(elements.get(id)) || canQueueAction(elements.get(id)),
+);
 const feedback = filterFeedback(elements, send);
 
 function errorBox(props) {
@@ -603,12 +698,15 @@ const kinds = {
   form: () => box(h("form", { class: "stack pal-form", onsubmit: event => event.preventDefault() })),
   chat: (p, ctx) => conversations.mount(p, ctx), chat_slot: stack,
   component: extension, plotly: (p, ctx) => extension(p, ctx, true),
-  ...widgets, chart, dataframe: table, tabs, grid: gridBox, card: cardBox, tab: stack,
+  ...widgets, chart, dataframe: table, tabs, grid: gridBox, card: cardBox, expander: expanderBox, tab: stack,
   title: plain(heading),
   page_link: plain(p => h("a", { class: "page-link", href: pageUrl(p.target) },
     p.label, h("span", { "aria-hidden": "true" }, "→"))),
   markdown: plain((p) => h("div", { class: "markdown" }, ...markdown(p.body))),
   text: plain((p) => h("div", { class: "text" }, p.body)),
+  code: codeBlock,
+  progress: progressView,
+  image: imageView,
   spinner: plain(placeholder),
   metric,
   error: plain(errorBox),
@@ -727,9 +825,9 @@ function set(data) {
   const epoch = contextEpoch;
   const stale = () => epoch !== contextEpoch;
   const ctx = {
-    tableHref(id, format) {
+    tableHref(id, format, opts) {
       if (stale() || views.sent || views.pending || nativeUnavailable()) return null;
-      return elements.get(id)?.view.exportHref?.(format);
+      return elements.get(id)?.view.exportHref?.(format, opts);
     },
     id: data.id,
     // Uploading can outlive a view. An accepted chat intent must still
@@ -971,6 +1069,8 @@ function labelTools() {
     button.setAttribute("aria-label", label);
   }
   roots.sidebar.setAttribute("aria-label", fr ? "Commandes" : "Controls");
+  const skip = document.getElementById("skip-link");
+  if (skip) skip.textContent = fr ? "Aller au contenu" : "Skip to content";
 }
 labelTools();
 
@@ -1032,9 +1132,19 @@ function run(info) {
 function showToast(body, icon) {
   const host = document.getElementById("toasts");
   if (!host) return;
-  const el = h("div", { class: "toast", role: "status" }, icon ? `${icon} ${body}` : body);
+  const key = `${icon || ""}|${body}`;
+  const existing = [...host.children].find(el => el.dataset.toastKey === key);
+  if (existing) {
+    const count = Number(existing.dataset.toastCount || "1") + 1;
+    existing.dataset.toastCount = String(count);
+    existing.textContent = (icon ? `${icon} ${body}` : body) + ` (×${count})`;
+    clearTimeout(Number(existing.dataset.toastTimer || "0"));
+    existing.dataset.toastTimer = String(setTimeout(() => existing.remove(), 4000));
+    return;
+  }
+  const el = h("div", { class: "toast", role: "status", "data-toast-key": key, "data-toast-count": "1" }, icon ? `${icon} ${body}` : body);
   host.append(el);
-  setTimeout(() => el.remove(), 4000);
+  el.dataset.toastTimer = String(setTimeout(() => el.remove(), 4000));
 }
 
 function replayWhenReady(info) {

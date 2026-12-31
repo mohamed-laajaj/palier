@@ -6,15 +6,18 @@ import { dateGrain } from "./layout.js";
 
 const PAD = { top: 20, right: 16, bottom: 30, left: 44 };
 const PALETTE_SIZE = 8;
-const LETTER = 7; // width of an average letter, in pixels, at the chart's text size
+const LETTER = 7.6; // width of an average letter, in pixels, at the chart's text size
 
 function charUnits(ch) {
   const cp = ch.codePointAt(0);
   if (cp >= 0x1100 && (cp <= 0x115f || cp >= 0x2e80)) return 1.9;
-  if (ch === "W" || ch === "M" || ch === "m" || ch === "—") return 1.8;
-  if (ch >= "A" && ch <= "Z") return 1.25;
-  if ("iljtfr ".includes(ch)) return 0.6;
-  return 1;
+  if (ch === "W" || ch === "M" || ch === "—") return 1.65;
+  if (ch === "w" || ch === "m") return 1.45;
+  if (ch >= "A" && ch <= "Z") return 1.3;
+  if ("iljtfrI1.,:;!".includes(ch)) return 0.55;
+  if (ch === " " || ch === "-") return 0.7;
+  if (cp >= 0xc0) return 1.05;
+  return 1.0;
 }
 function textWidth(text) {
   let u = 0;
@@ -105,7 +108,7 @@ export function chart(props, ctx) {
   const plot = h("div", { class: "plot" });
   const data = h("div", { class: "chart-data", hidden: true, tabindex: "0" });
   const labels = french() ? ["Données", "Graphique"] : ["Data", "Chart"];
-  const toggle = h("button", { type: "button", class: "quiet", onclick: () => flip() }, labels[0]);
+  const toggle = h("button", { type: "button", class: "quiet", "aria-expanded": "false", onclick: () => flip() }, labels[0]);
   // Only offer the alternative scale when the automatic line domain omits
   // zero. It changes neither the data window nor the selected observation.
   const zero = h("input", { type: "checkbox", onchange: () => draw() });
@@ -136,7 +139,7 @@ export function chart(props, ctx) {
   }, note);
   actions.append(download);
   let geom = null;
-  let choice, missingFilter;
+  let choice, choiceDomainSig = null, missingFilter;
   const multi = () => !analytical(frame.mark) && frame.series.length > 1;
   const reading = () => frame.mark === "line" && frame.series.length > 0 && frame.series.length <= PALETTE_SIZE;
   function showSeries() {
@@ -211,17 +214,27 @@ export function chart(props, ctx) {
     if (!current.selection_mode || reading()) {
       choice?.closest(".chart-filter").remove();
       choice = null;
+      choiceDomainSig = null;
       return;
     }
     if (!choice) {
       choice = h("select", { class: "chart-selection", "aria-label": current.point_label || current.x_label || current.label || (french() ? "Sélection" : "Selection") });
       choice.addEventListener("change", () => select(Number(choice.value)));
       node.append(h("div", { class: "chart-filter" }, h("div", { class: "select" }, choice), reach));
+      choiceDomainSig = null;
     }
-    choice.replaceChildren(h("option", { value: -1 }, french() ? "Tout afficher" : "Show all"),
-      ...current.x.map((_, i) => h("option", { value: i }, itemName(current, i))));
     const selected = (current.value?.selection?.rows?.[0] ?? -1) - offset;
     const missing = current.missing_selection;
+    const outside = missing != null || ((selected < 0 || selected >= current.x.length) && current.value?.selection?.rows?.length);
+    const domainSig = JSON.stringify([current.data_version, offset, current.x.length, outside ? (missing ?? "__out__") : null]);
+    if (domainSig !== choiceDomainSig) {
+      choiceDomainSig = domainSig;
+      choice.replaceChildren(h("option", { value: -1 }, french() ? "Tout afficher" : "Show all"),
+        ...current.x.map((_, i) => h("option", { value: i }, itemName(current, i))));
+      if (outside) choice.append(h("option", { value:-2, disabled:true },
+        missing != null ? missing + (french() ? " · aucune donnée" : " · no data")
+                        : french() ? "Sélection hors champ" : "Selection outside view"));
+    }
     if (missing != null) {
       missingFilter = h("button", {
         type: "button", class: "chart-missing-filter",
@@ -230,10 +243,6 @@ export function chart(props, ctx) {
       }, (french() ? "Filtre : " : "Filter: ") + missing + " ×");
       plot.before(missingFilter);
     }
-    const outside = missing != null || ((selected < 0 || selected >= current.x.length) && current.value?.selection?.rows?.length);
-    if (outside) choice.append(h("option", { value:-2, disabled:true },
-      missing != null ? missing + (french() ? " · aucune donnée" : " · no data")
-                      : french() ? "Sélection hors champ" : "Selection outside view"));
     choice.value = String(outside ? -2 : selected >= 0 ? selected : -1);
   }
 
@@ -352,6 +361,7 @@ export function chart(props, ctx) {
     empty.hidden = hasData;
     toggle.hidden = !hasData;
     toggle.textContent = data.hidden ? labels[0] : labels[1];
+    toggle.setAttribute("aria-expanded", String(!data.hidden));
     toggle.setAttribute("aria-label", toggle.textContent + " · " + (current.title || describe(current)));
     if (!hasData) data.hidden = true;
     plot.hidden = !data.hidden || !hasData;
@@ -708,8 +718,10 @@ function patchLayer(layer, nextNodes) {
         for (const attr of (fresh.attributes || [])) {
           if (cur.getAttribute?.(attr.name) !== attr.value) cur.setAttribute?.(attr.name, attr.value);
         }
-        if (cur.childElementCount === 0 && cur.textContent !== fresh.textContent) {
-          cur.textContent = fresh.textContent;
+        if (cur.childElementCount === 0 && fresh.childElementCount === 0) {
+          if (cur.textContent !== fresh.textContent) cur.textContent = fresh.textContent;
+        } else {
+          cur.replaceChildren(...fresh.childNodes);
         }
       }
       return;
@@ -800,7 +812,7 @@ function patchHorizontalBarPlot(svg, gridLayer, axisLayer, marksLayer, cursor, t
   const xTexts = xTicks.out.map((v) => formatAxisY(v, largest, props, xTicks.step));
   const fullLabels = axisLabels(props);
   const maxCatPx = fullLabels.reduce((m, t) => Math.max(m, textWidth(t)), LETTER);
-  const padLeft = Math.min(Math.floor(width * 0.4), Math.max(PAD.left, Math.ceil(maxCatPx) + 16));
+  const padLeft = Math.min(Math.floor(width * 0.44), Math.max(PAD.left, Math.ceil(maxCatPx) + 22));
   const direct = props.series.length === 1 && !props.series[0].lows && height >= props.x.length * 22;
   const values = direct ? props.x.map((_, i) => {
     const v = formatValue(props.series[0], i, props);
@@ -808,7 +820,7 @@ function patchHorizontalBarPlot(svg, gridLayer, axisLayer, marksLayer, cursor, t
   }) : [];
   const labelWidth = values.reduce((n, v) => Math.max(n, Math.ceil(textWidth(v)) + 16), 0);
   const showValues = direct && width - labelWidth - padLeft > 68;
-  const maxLabelPx = Math.max(LETTER, showValues ? padLeft - 10 : padLeft - 14);
+  const maxLabelPx = Math.max(LETTER, showValues ? padLeft - 16 : padLeft - 14);
   const yLabels = fullLabels.map((t) => clipToWidth(t, maxLabelPx));
   const right = showValues ? labelWidth : PAD.right;
   const inner = { w: Math.max(40, width - padLeft - right), h: Math.max(40, height - PAD.top - PAD.bottom) };
@@ -960,19 +972,28 @@ function xLabels(props, position, width, height, padLeft = PAD.left) {
     // subset such as Jan / Mar / Apr / Jun. Keep the last reading on mobile.
     if (grain(props) === "month") {
       const last = texts.length - 1;
-      const half = i => texts[i].length * LETTER / 2;
+      const half = i => textWidth(texts[i]) / 2;
       const loc = i => Math.min(padLeft + width + PAD.right - half(i), Math.max(padLeft, position(i)));
-      const marks = [label(texts[0], loc(0))];
-      let edge = loc(0) + half(0);
-      const stop = loc(last) - half(last);
-      for (let i = 1; i < last; i++) {
-        const x = loc(i);
-        if (!Number.isFinite(x) || x - half(i) < edge + 5 || x + half(i) > stop - 5) continue;
-        marks.push(label(texts[i], x));
-        edge = x + half(i);
+      const candidates = [1, 2, 3, 4, 6, Math.max(1, Math.ceil(last / 2)), last];
+      for (const stride of candidates) {
+        const picked = [];
+        for (let i = 0; i <= last; i += stride) picked.push(i);
+        let ok = true;
+        let edge = -Infinity;
+        for (const i of picked) {
+          const x = loc(i);
+          if (!Number.isFinite(x) || x - half(i) < edge + 5) { ok = false; break; }
+          edge = x + half(i);
+        }
+        if (ok) {
+          if (picked.at(-1) !== last) {
+            const xLast = loc(last);
+            if (Number.isFinite(xLast) && xLast - half(last) >= edge + 5) picked.push(last);
+          }
+          return picked.map(i => label(texts[i], loc(i)));
+        }
       }
-      if (stop >= edge + 5) marks.push(label(texts[last], loc(last)));
-      return marks;
+      return [label(texts[0], loc(0)), label(texts[last], loc(last))];
     }
     const spacing = 100;
     const count = Math.min(texts.length, Math.max(2, Math.floor(width / spacing) + 1));

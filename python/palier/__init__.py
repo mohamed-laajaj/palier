@@ -31,6 +31,7 @@ from .ui.jobs import CancelToken, Context
 from .ui.layout import (
     analysis,
     card,
+    expander,
     filters,
     grid,
     locale,
@@ -41,7 +42,7 @@ from .ui.layout import (
     sidebar,
     tabs,
 )
-from .ui.outputs import badge, callout, markdown, metric, text, title
+from .ui.outputs import badge, callout, code, image, markdown, metric, progress, text, title
 from .ui.plots import bullet, heatmap, histogram, scatter, waterfall
 from .ui.query import Query, query, stream
 from .ui.view import view
@@ -78,6 +79,7 @@ __all__ = [
     "card",
     "chat",
     "chat_store",
+    "code",
     "col",
     "command",
     "component",
@@ -87,6 +89,7 @@ __all__ = [
     "date",
     "derived",
     "download",
+    "expander",
     "filters",
     "form",
     "grid",
@@ -94,6 +97,7 @@ __all__ = [
     "gte",
     "heatmap",
     "histogram",
+    "image",
     "input",
     "line",
     "locale",
@@ -112,6 +116,7 @@ __all__ = [
     "page",
     "page_link",
     "plotly",
+    "progress",
     "quantile",
     "query",
     "scatter",

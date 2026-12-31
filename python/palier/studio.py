@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import tempfile
 import threading
 import tomllib
@@ -261,6 +262,15 @@ def _handler(project: ProjectTheme, app: str) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # Skip HTTPServer's socket.getfqdn("127.0.0.1"), which can stall startup
+        # for 30s+ on offline hosts or macOS runners with slow reverse DNS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = HOST
+        self.server_port = int(self.server_address[1])
+
+
 @contextmanager
 def studio(script: Path, *, port: int = 0, launch: bool = True) -> Iterator[argparse.Namespace]:
     if not 0 <= port <= 65535:
@@ -269,7 +279,7 @@ def studio(script: Path, *, port: int = 0, launch: bool = True) -> Iterator[argp
     with socket.socket() as vacant:
         vacant.bind((HOST, 0))
         native = vacant.getsockname()[1]
-        server = ThreadingHTTPServer((HOST, port), _handler(project, f"http://{HOST}:{native}"))
+        server = _LoopbackHTTPServer((HOST, port), _handler(project, f"http://{HOST}:{native}"))
     origin = f"http://{HOST}:{server.server_port}"
     stop = threading.Event()
 

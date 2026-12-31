@@ -459,7 +459,7 @@ def test_auth_mode_none_warns_on_non_loopback_and_stays_quiet_on_loopback(tmp_pa
         env = {k: v for k, v in os.environ.items() if not k.startswith("PALIER_")}
         result = subprocess.run(
             [str(_server_bin()), "0.0.0.0", "not-a-port", sys.executable, str(script)],
-            env={**env, **options}, text=True, capture_output=True, timeout=5,
+            env={**env, **options}, text=True, capture_output=True, timeout=5, check=False,
         )
         assert result.returncode != 0
         return result.stderr

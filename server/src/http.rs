@@ -3120,7 +3120,7 @@ mod tests {
         while let Some(msg) = out1_rx.recv().await {
             if let Message::Close(Some(frame)) = msg {
                 c1_closed_code = Some(frame.code);
-                c1_closed_reason = (&*frame.reason).to_owned();
+                c1_closed_reason = frame.reason.to_string();
             }
         }
         assert_eq!(c1_closed_code, Some(WS_CLOSE_TOKEN_EXPIRED));

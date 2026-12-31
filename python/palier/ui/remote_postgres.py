@@ -198,6 +198,8 @@ class PostgresResult(DirectResult):
             yield con
 
     async def resolve(self, reader: Reader) -> View:
+        if self.root is None or self.root.is_closed():
+            raise Expired
         token = view_key(reader.request)
         if token in self.cache:
             self.cache.move_to_end(token)

@@ -466,3 +466,164 @@ def test_postgres_snapshot_bounds_expiration_server_termination_and_idle_pool(mo
 
     _drive(res2, check_server_termination_and_cancel)
     app2.close()
+
+
+def test_postgres_empty_reads_expire_after_root_loss_while_admitted_reader_finishes(
+    mount, dsn, tmp_path
+):
+    """Empty reads fail closed once the root snapshot closes, without interrupting admitted readers."""
+    import json
+    from urllib.error import HTTPError
+
+    import asyncpg
+    from test_server_boundaries import SERVER, _app, _get
+    from test_server_protocol import _settled
+    from websockets.sync.client import connect
+
+    async def execute(sql):
+        con = await asyncpg.connect(dsn)
+        try:
+            await con.execute(sql)
+        finally:
+            await con.close()
+
+    async def wait_idle_tx(expected: int, timeout: float = 4.0):
+        con = await asyncpg.connect(dsn)
+        try:
+            deadline = asyncio.get_running_loop().time() + timeout
+            while True:
+                rows = await con.fetch(
+                    "SELECT pid FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND pid <> pg_backend_pid() AND state LIKE $1",
+                    "%in transaction%",
+                )
+                if len(rows) == expected or asyncio.get_running_loop().time() >= deadline:
+                    return rows
+                await asyncio.sleep(0.02)
+        finally:
+            await con.close()
+
+    asyncio.run(
+        execute(
+            "DROP TABLE IF EXISTS l4_empty_guard; "
+            "CREATE TABLE l4_empty_guard AS SELECT i AS id, i * 10 AS amount FROM generate_series(1, 60) AS t(i);"
+        )
+    )
+    short_dsn = dsn + "&idle_in_transaction_session_timeout=800"
+    app, ops = mount(f"""
+        import palier as p
+        s = p.sql.postgres(dsn={short_dsn!r}, result_ttl=30, target_batch_bytes=512)
+        p.table(p.sql.query(s, "SELECT id, amount FROM l4_empty_guard WHERE id < 0"), remote=True, row_key="id", key="empty")
+        p.table(p.sql.query(s, "SELECT id, amount FROM l4_empty_guard").sort("id"), remote=True, row_key="id", key="live")
+    """)
+    app.settle()
+    assert not [op for op in ops if op.get("kind") == "error"], ops
+    by_rows = {r.base.rows: r for r in app.screen.results.values()}
+    empty_res, live_res = by_rows[0], by_rows[60]
+
+    async def check_in_process():
+        replies = []
+        service = RemoteReads(replies.append)
+        export_replies = []
+        export_service = RemoteReads(export_replies.append)
+        empty_filter = {"filters": [[0, ">", "999"]]}
+        try:
+            # Warm the cached empty filtered view and verify a live cache hit runs zero extra SQL.
+            await service.serve(_credit(**empty_filter), live_res)
+            assert replies[-1]["params"]["total"] == 0 and len(live_res.cache) == 1
+            orig_tx = live_res.transaction
+            tx_calls = 0
+
+            def counted_tx():
+                nonlocal tx_calls
+                tx_calls += 1
+                return orig_tx()
+
+            live_res.transaction = counted_tx
+            await service.serve(_credit(**empty_filter), live_res)
+            await service.serve(_credit(offset=60, limit=10), live_res)
+            assert tx_calls == 0
+            live_res.transaction = orig_tx
+
+            # Admit a multi-batch export reader before root loss, then mutate the table concurrently.
+            await export_service.serve(_credit("export_next", stream="inflight"), live_res)
+            assert not export_replies[-1]["params"]["done"] and live_res._leases == 1
+            await execute(
+                "UPDATE l4_empty_guard SET amount = -1 WHERE id = 50; "
+                "DELETE FROM l4_empty_guard WHERE id = 45; "
+                "INSERT INTO l4_empty_guard VALUES (999, 9990)"
+            )
+
+            # Wait for the DBA idle_in_transaction_session_timeout to close both roots before result_ttl.
+            async with asyncio.timeout(4):
+                while not (empty_res.root.is_closed() and live_res.root.is_closed()):
+                    await asyncio.sleep(0.02)
+            assert not empty_res.expired and not live_res.expired
+
+            # Empty table: page, CSV export and XLSX export all fail closed as expired.
+            for req in (
+                _credit(offset=0, limit=10),
+                _credit("export_next", stream="e_csv"),
+                _credit("export_next", stream="e_xlsx", xlsx=True),
+            ):
+                await service.serve(req, empty_res)
+                assert replies[-1]["params"] == {"error": "expired", "done": True}
+            assert empty_res.expired and empty_res.root is None and empty_res._leases == 0
+
+            # Non-empty table with cached empty filter, past-end page and limit=0: all fail closed
+            # while keeping the already-admitted export reader alive until it completes.
+            for req in (
+                _credit(**empty_filter),
+                _credit("export_next", stream="f_csv", **empty_filter),
+                _credit("export_next", stream="f_xlsx", xlsx=True, **empty_filter),
+                _credit(offset=60, limit=10),
+                _credit(offset=0, limit=0),
+            ):
+                await service.serve(req, live_res)
+                assert replies[-1]["params"] == {"error": "expired", "done": True}
+            assert live_res.expired and live_res._leases == 1
+
+            while not export_replies[-1]["params"]["done"]:
+                await export_service.serve(
+                    _credit("export_next", stream="inflight", seq=len(export_replies)), None
+                )
+            exported = pa.concat_tables([_decode(r) for r in export_replies])
+            assert exported["id"].to_pylist() == list(range(1, 61))
+            assert exported["amount"][49].as_py() == 500
+            assert live_res.root is None and live_res._leases == 0
+            assert live_res.pool.get_idle_size() == live_res.pool.get_size()
+            assert await wait_idle_tx(0) == []
+        finally:
+            await export_service.close()
+            await service.close()
+
+    _drive(live_res, check_in_process)
+    app.close()
+
+    if not SERVER.is_file():
+        return
+
+    http_script = f"""
+        import palier as p
+        s = p.sql.postgres(dsn={short_dsn!r}, result_ttl=30)
+        p.table(p.sql.query(s, "SELECT i AS id FROM generate_series(1, 0) AS t(i)"), remote=True, row_key="id", key="g0")
+        p.table(p.sql.query(s, "SELECT i AS id FROM generate_series(1, 2) AS t(i)"), remote=True, row_key="id", key="g2")
+    """
+    with _app(tmp_path, http_script, PALIER_WATCH="0") as url, connect(url.replace("http:", "ws:") + "/ws") as ws:
+        sid = json.loads(ws.recv(timeout=5))["sid"]
+        elems = _settled(ws)
+        base0 = f"{url}/table/{sid}/{elems['k:g0']['props']['ref']}"
+        base2 = f"{url}/table/{sid}/{elems['k:g2']['props']['ref']}"
+        assert json.loads(_get(base0 + "?limit=1"))["rows"] == []
+        assert json.loads(_get(base2 + "?limit=1"))["rows"] == [[1]]
+        assert asyncio.run(wait_idle_tx(0)) == []
+        for endpoint in (
+            base0 + "?limit=1",
+            base0 + "/export?format=csv",
+            base0 + "/export?format=xlsx",
+            base2 + "?offset=2&limit=1",
+            base2 + "?offset=0&limit=1",
+        ):
+            with pytest.raises(HTTPError) as err:
+                _get(endpoint)
+            assert err.value.code == 410, endpoint

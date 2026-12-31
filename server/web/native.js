@@ -266,8 +266,10 @@ export function inspectExecution(trace, elements) {
   shell.firstElementChild.textContent = fr ? "Pourquoi ce calcul ?" : "Why did this run?";
   const panel = shell.lastElementChild;
   const title = document.createElement("strong");
+  const count = (n, term) => n + " " + term + ((fr ? n > 1 : n !== 1) ? "s" : "");
+  const colon = fr ? " : " : ": ";
   const executed = trace.last.evaluated.length;
-  title.textContent = "Interaction " + trace.revision + " · " + executed + (fr ? " exécutions" : " executions");
+  title.textContent = "Interaction " + trace.revision + " · " + count(executed, fr ? "exécution" : "execution");
   const select = document.createElement("select");
   const names = new Map();
   const graph = document.createElement("section");
@@ -330,13 +332,12 @@ export function inspectExecution(trace, elements) {
     const bytes = n => new Intl.NumberFormat(fr ? "fr" : "en", {maximumFractionDigits: 1}).format(n / 1024);
     const detail = document.createElement("div");
     detail.className = "execution-cost";
-    const count = (n, term) => n + " " + term + ((fr ? n > 1 : n !== 1) ? "s" : "");
     const queries = fr
       ? `${count(work.aggregates,"mesure")} · ${count(work.aggregate_plans,"plan")} d’agrégation · ${count(work.scans,"scan")} de fichier`
       : `${count(work.aggregates,"measure")} · ${count(work.aggregate_plans,"aggregate plan")} · ${count(work.scans,"file scan")}`;
     const ipc = fr ? "Kio" : "KiB";
-    const transfer = `Python → Rust : ${bytes(work.worker_bytes)} ${ipc} · ` +
-      `Rust → ${fr ? "vue" : "view"} : ${bytes(work.browser_bytes)} ${ipc}`;
+    const transfer = `Python → Rust${colon}${bytes(work.worker_bytes)} ${ipc} · ` +
+      `Rust → ${fr ? "vue" : "view"}${colon}${bytes(work.browser_bytes)} ${ipc}`;
     detail.append(queries, document.createElement("br"), transfer);
     if (work.parquet_hits || work.parquet_joins) {
       const parquet = fr
@@ -351,7 +352,7 @@ export function inspectExecution(trace, elements) {
         : `${work.sql_queries} SQL · ${work.query_hits} cached · ${work.query_joins} joined · ${work.query_cancels} cancelled`;
       detail.append(document.createElement("br"), io);
       if (!trace.bigquery && (work.bytes_processed || work.bytes_billed)) {
-        detail.append(document.createElement("br"), "BigQuery : ", bytes(work.bytes_processed), ipc,
+        detail.append(document.createElement("br"), "BigQuery" + colon, bytes(work.bytes_processed), ipc,
           fr ? " traités · " : " processed · ", bytes(work.bytes_billed), ipc, fr ? " facturés" : " billed");
       }
     }

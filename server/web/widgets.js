@@ -197,8 +197,8 @@ function textual(tag, type) {
         const n = input.valueAsNumber;
         let error = "";
         if (!Number.isFinite(n)) error = french() ? "Saisissez un nombre." : "Enter a number.";
-        else if (props.min != null && n < props.min) error = `Minimum : ${props.min}.`;
-        else if (props.max != null && n > props.max) error = `Maximum : ${props.max}.`;
+        else if (props.min != null && n < props.min) error = `Minimum${french() ? " " : ""}: ${props.min}.`;
+        else if (props.max != null && n > props.max) error = `Maximum${french() ? " " : ""}: ${props.max}.`;
         else if (props.integer && !Number.isSafeInteger(n)) error = french() ? "Saisissez un entier." : "Enter a whole number.";
         feedback.hidden = !error;
         feedback.textContent = error ? error + (french() ? " Résultats inchangés." : " Results unchanged.") : "";

@@ -183,11 +183,17 @@ def reactive(browser):
         slider.press("ArrowRight")
         page.locator(".metric-value", has_text="125.00 €").wait_for()
         price = page.locator('input[type="number"]')
+        price.fill("-1")
+        price.blur()
+        assert page.locator(".field-error").inner_text() == "Minimum: 0. Results unchanged."
+        assert page.locator(".metric-value").inner_text() == "125.00 €"
         price.fill("30")
         price.press("Enter")
         page.locator(".metric-value", has_text="150.00 €").wait_for()
         assert page.evaluate("window.originalTitle && window.originalTitle === document.querySelector('main h1')")
         page.locator("#execution-inspector summary").click()
+        cost = page.locator("#execution-inspector .execution-cost").inner_text()
+        assert "Python → Rust: " in cost and "Rust → view: " in cost
         graph = page.locator("#execution-inspector .execution-graph")
         graph.locator("button").first.wait_for()
         assert graph.locator("svg path").count() == 2
@@ -207,6 +213,26 @@ def reactive(browser):
         assert page.locator(".metric-value").nth(1).inner_text() == "4"
         page.locator(".chart svg").first.wait_for()
         sales_layout = layout(page)
+    # Verify a real keyboard submission, not only the worker's button payload.
+    with tempfile.TemporaryDirectory() as work:
+        form = Path(work) / "form.py"
+        form.write_text("""
+import palier as p
+@p.command
+def save(data):
+    return data["note"]
+with p.form(on_submit=save):
+    p.input("Note", key="note")
+p.text(p.derived(lambda: save.result() or "Waiting"))
+""", encoding="utf-8")
+        with serve(form, inspect=True) as url, client(browser, url) as page:
+            page.get_by_role("button", name="Submit", exact=True).wait_for()
+            field = page.get_by_role("textbox", name="Note")
+            field.fill("Confirmed")
+            field.press("Enter")
+            page.get_by_text("Confirmed", exact=True).wait_for()
+            page.locator("#execution-inspector summary").click()
+            assert page.locator("#execution-inspector strong").first.inner_text().endswith(" · 1 execution")
     return {"quote_layout": quote, "sales_layout": sales_layout}
 
 

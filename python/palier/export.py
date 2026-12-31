@@ -455,9 +455,16 @@ def _render_theme_css(page_cfg: dict[str, Any]) -> str:
     return "\n".join(blocks)
 
 
-def _is_safe_link(href: str) -> bool:
-    lower = href.strip().lower()
-    return lower.startswith(_SAFE_LINK_PREFIXES) or (lower.startswith("/") and not lower.startswith("//"))
+def _relative_destination(href: str) -> bool:
+    # Live resolves these against the app. A file: report has no such base;
+    # never turn a relative target into a local file link.
+    return re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", href) is None
+
+
+def _warn_markdown(warnings: list[str], degraded: list[str], element_id: str) -> None:
+    suffix = f" ({element_id})" if element_id else ""
+    for kind in dict.fromkeys(degraded):
+        warnings.append(f"Markdown {kind} omitted from offline export{suffix}.")
 
 
 def _render_inline_md(
@@ -489,7 +496,9 @@ def _render_inline_md(
             img = _MD_IMG_RE.match(token)
             if img:
                 alt, href = img.group(1), img.group(2).strip()
-                if degraded is not None and _is_safe_link(href) and not href.startswith("#"):
+                if degraded is not None and (
+                    _relative_destination(href) or href.lower().startswith(("http:", "https:"))
+                ):
                     degraded.append("image")
                 out.append(_escape(alt))
             else:
@@ -498,12 +507,14 @@ def _render_inline_md(
             link = _MD_LINK_RE.match(token)
             if link:
                 label, href = link.group(1), link.group(2).strip()
-                if _is_safe_link(href):
+                if href.lower().startswith(_SAFE_LINK_PREFIXES):
                     if href.startswith("#"):
                         out.append(f'<a href="{_escape(href)}">{_escape(label)}</a>')
                     else:
                         out.append(f'<a href="{_escape(href)}" rel="noreferrer">{_escape(label)}</a>')
                 else:
+                    if degraded is not None and _relative_destination(href):
+                        degraded.append("relative link")
                     out.append(_escape(label))
             else:
                 out.append(_escape(token))
@@ -654,8 +665,7 @@ def _render_markdown(
             out.append(f"<{tag}>{render_inline(joined)}</{tag}>")
 
     if warnings is not None and degraded:
-        suffix = f" ({element_id})" if element_id else ""
-        warnings.append(f"Markdown image omitted from offline export{suffix}.")
+        _warn_markdown(warnings, degraded, element_id)
     return "".join(out) or "<p></p>"
 
 
@@ -1327,18 +1337,17 @@ def _sparkline_html(props: dict[str, Any]) -> str:
     )
 
 
-def _render_widget_snapshot(kind: str, props: dict[str, Any]) -> str:
-    label = str(props.get("label") or "")
+def _render_widget_snapshot(kind: str, props: dict[str, Any], label: str) -> str:
     value = props.get("value")
     if kind == "button":
         cls = "button pal-btn primary" if props.get("type") == "primary" else "button pal-btn"
-        return f'<button type="button" class="{cls}" disabled>{_escape(label)}</button>'
+        return f'<button type="button" class="{cls}" disabled>{label}</button>'
     if kind == "toggle":
         checked = " checked" if value else ""
         cls = ' class="toggle"' if kind == "toggle" else ""
         return (
             f'<label class="check"><input type="checkbox"{cls}{checked} disabled>'
-            f"<span>{_render_inline_md(label)}</span></label>"
+            f"<span>{label}</span></label>"
         )
     # Generic snapshot field (selectbox, multiselect, slider, number_input, text_input, radio, etc.)
     if isinstance(value, list):
@@ -1353,7 +1362,7 @@ def _render_widget_snapshot(kind: str, props: dict[str, Any]) -> str:
     else:
         body = f"<span>{_escape(value)}</span>"
 
-    head = f'<div class="field-head"><span>{_render_inline_md(label)}</span></div>' if label else ""
+    head = f'<div class="field-head"><span>{label}</span></div>' if label else ""
     return f'<div class="field">{head}<div class="pal-static-widget">{body}</div></div>'
 
 
@@ -1454,6 +1463,12 @@ def export_html(
         span = props.get("span")
         span_style = f"--pal-span:{int(span)};" if isinstance(span, int) and span > 0 else ""
 
+        def inline(text: str) -> str:
+            degraded: list[str] = []
+            result = _render_inline_md(text, degraded=degraded)
+            _warn_markdown(warnings, degraded, eid)
+            return result
+
         def wrap_span(inner: str) -> str:
             if not span_style:
                 return inner
@@ -1464,7 +1479,7 @@ def export_html(
         if kind == "title":
             level = props.get("level", 1)
             tag = f"h{level if level in (1, 2, 3, 4, 5, 6) else 1}"
-            return wrap_span(f"<{tag}>{_render_inline_md(str(props.get('body', '')))}</{tag}>")
+            return wrap_span(f"<{tag}>{inline(str(props.get('body', '')))}</{tag}>")
 
         if kind == "chat":
             # The CLI mounts a fresh session. Never replay a question or put
@@ -1483,7 +1498,7 @@ def export_html(
             )
 
         if kind == "callout":
-            return wrap_span(f'<div class="alert pal-alert {_escape(props["tone"])}"><p>{_render_inline_md(props["body"])}</p></div>')
+            return wrap_span(f'<div class="alert pal-alert {_escape(props["tone"])}"><p>{inline(props["body"])}</p></div>')
 
         if kind == "badge":
             return wrap_span(f'<span class="pal-badge {_escape(props["tone"])}">{_escape(props["body"])}</span>')
@@ -1504,7 +1519,7 @@ def export_html(
             delta = _delta_html(props.get("delta"), str(props.get("delta_color", "normal")), "delta")
             return wrap_span(
                 f'<div class="metric pal-kpi{bordered}{active_class}">'
-                f'<div class="metric-label">{_render_inline_md(str(props.get("label", "")))}</div>'
+                f'<div class="metric-label">{inline(str(props.get("label", "")))}</div>'
                 f'<div class="metric-value">{_escape(_metric_text(props, numbers))}</div>'
                 f"{delta}{_sparkline_html(props)}</div>"
             )
@@ -1556,7 +1571,7 @@ def export_html(
 
         if kind == "table_download":
             # There is no live Rust cursor or unlimited warehouse export in a snapshot.
-            return wrap_span(_render_widget_snapshot("button", props))
+            return wrap_span(_render_widget_snapshot("button", props, inline(str(props.get("label") or ""))))
 
         if kind == "card":
             title_txt = props.get("title")
@@ -1575,8 +1590,8 @@ def export_html(
             st_attr = f' style="{";".join(styles)}"' if styles else ""
             head_html = ""
             if title_txt or subtitle_txt or badge_txt:
-                t_html = f'<h3 class="pal-card-title">{_render_inline_md(str(title_txt))}</h3>' if title_txt else ""
-                s_html = f'<div class="pal-card-subtitle">{_render_inline_md(str(subtitle_txt))}</div>' if subtitle_txt else ""
+                t_html = f'<h3 class="pal-card-title">{inline(str(title_txt))}</h3>' if title_txt else ""
+                s_html = f'<div class="pal-card-subtitle">{inline(str(subtitle_txt))}</div>' if subtitle_txt else ""
                 b_html = f'<span class="pal-badge pal-card-badge">{_escape(badge_txt)}</span>' if badge_txt else ""
                 head_html = f'<div class="pal-card-head"><div class="pal-card-titles">{t_html}{s_html}</div>{b_html}</div>'
             inner = "".join(render_element(k) for k in kids)
@@ -1639,7 +1654,7 @@ def export_html(
                 f'aria-selected="{"true" if i == active else "false"}" '
                 f'aria-controls="{prefix}-panel-{i}" '
                 f'tabindex="{"0" if i == active else "-1"}" '
-                f'data-tab-idx="{i}">{_render_inline_md(str(lbl))}</button>'
+                f'data-tab-idx="{i}">{inline(str(lbl))}</button>'
                 for i, lbl in enumerate(labels)
             )
             panel_html = []
@@ -1649,7 +1664,8 @@ def export_html(
                 panel_html.append(
                     f'<div class="stack" id="{prefix}-panel-{i}" role="tabpanel" '
                     f'aria-labelledby="{prefix}-tab-{i}" '
-                    f'data-tab-panel="{i}"{hidden_attr}>{tab_inner}</div>'
+                    f'data-tab-panel="{i}"{hidden_attr}><noscript><h3>{_escape(labels[i])}</h3></noscript>'
+                    f'{tab_inner}</div>'
                 )
             return wrap_span(
                 f'<div class="tabs pal-tabs" data-pal-tabs>'
@@ -1675,7 +1691,7 @@ def export_html(
             return wrap_span(f'<div class="pal-static-widget"><span class="muted">{note}</span></div>')
 
         if elem.get("widget"):
-            return wrap_span(_render_widget_snapshot(kind, props))
+            return wrap_span(_render_widget_snapshot(kind, props, inline(str(props.get("label") or ""))))
 
         warnings.append(f"Unsupported export element: {kind}")
         return wrap_span(f'<div class="muted">{_escape(kind)}</div>')
@@ -1758,6 +1774,8 @@ def export_html(
         f'<meta http-equiv="Content-Security-Policy" content="{_escape(csp_policy)}">\n'
         f"<title>{_escape(resolved_title)}</title>\n"
         f"<style>\n{base_css}\n{extra_css}\n{theme_css}\n</style>\n"
+        '<noscript><style>.pal-tabs>.tablist{display:none}.pal-tab-panels>[role=tabpanel][hidden]'
+        '{display:flex!important;flex-direction:column}</style></noscript>\n'
         "</head>\n"
         f"<body{body_cls_attr}>\n"
         '<header id="top" class="pal-header">\n'

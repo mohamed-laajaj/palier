@@ -66,6 +66,7 @@ def test_installed_package_typing_contract_positive_and_negative(tmp_path: Path)
         "    assert_type(p.select('DynL', lambda: ['a', 'b'], multiple=many), Derived[Selection[str]] | Derived[str | None])\n"
         "d = p.derived(lambda: n() + 1)\n"
         "assert_type(d, Derived[int])\n"
+        "p.component('badge.js', fallback=p.derived(lambda: 'ok'))\n"
         "p.metric('X', d, format='EUR')\n"
         "rows = p.data([{'city': 'Lyon', 'month': 'm1', 'amount': 10, 'target': 12}])\n"
         "assert_type(rows, Dataset | Warehouse)\n"

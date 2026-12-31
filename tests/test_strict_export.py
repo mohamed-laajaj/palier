@@ -246,3 +246,24 @@ def test_exported_table_and_tabs_have_valid_aria_structure(tmp_path):
 
     # Static disabled toggle keeps native checkbox semantics without fake interactive switch role.
     assert 'role="switch"' not in doc
+
+
+@pytest.mark.parametrize("line", [
+    'p.markdown("![Trend](//example.org/chart.svg)")',
+    'p.title("![Trend](https://example.org/chart.svg)")',
+    'p.callout("![Trend](chart.svg)")',
+    'p.markdown("[Trend](./ready)")',
+    'p.input("![Trend](/chart.svg)")',
+])
+def test_markdown_losses_outside_body_and_relative_targets(tmp_path, line):
+    script = tmp_path / "report.py"
+    source = f"import palier as p\n{line}\n"
+    script.write_text(source, encoding="utf-8")
+    page, stats = exporter.export_html(source, str(script))
+    assert "Trend" in page and stats["warnings"]
+    assert 'href="./ready"' not in page and "chart.svg" not in page
+    report = tmp_path / "report.html"
+    report.write_bytes(b"previous")
+    with pytest.raises(exporter.ExportScriptError, match="Markdown"):
+        exporter.export_script_to_html(script, report, strict=True)
+    assert report.read_bytes() == b"previous"

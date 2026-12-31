@@ -869,7 +869,8 @@ s’exécutent hors ligne. Les figures Plotly incluent leur moteur JavaScript
 dans le document. Le mode --strict refuse aussi les avertissements de
 réduction des courbes au-delà de 4 000 positions, les composants personnalisés
 p.component sans argument fallback= (chaîne ou signal de texte de repli) et les
-images Markdown externes non embarquées hors ligne.
+images Markdown et les liens relatifs à l’application, dont la destination
+est perdue hors ligne.
 
 Diagnostic
 ----------

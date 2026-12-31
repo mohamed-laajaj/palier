@@ -161,7 +161,7 @@ def component(
     js: str | Path,
     *,
     props: Any = None,
-    fallback: str | Signal[str | None] | None = None,
+    fallback: str | Signal[str] | Signal[None] | Signal[str | None] | None = None,
     key: str | None = None,
     span: int | None = None,
 ) -> State[Any]:

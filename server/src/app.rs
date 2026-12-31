@@ -861,17 +861,21 @@ impl App {
             let bytes: usize = sessions.values().map(Session::checkpoint_bytes).sum();
             (active, total - active, total, recovering, bytes)
         };
-        let (table_cas_entries, table_cas_bytes) = {
+        let (table_cas_entries, table_cas_bytes, table_cas_logical_bytes) = {
             let cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
             let mut entries = 0usize;
-            let mut bytes = 0usize;
+            let mut allocs = HashMap::new();
+            let mut extra = 0usize;
+            let mut logical = 0usize;
             for weak in cas.values() {
                 if let Some(table) = weak.upgrade() {
                     entries += 1;
-                    bytes = bytes.saturating_add(table.approx_bytes());
+                    extra = extra.saturating_add(table.account_memory(&mut allocs));
+                    logical = logical.saturating_add(table.logical_bytes());
                 }
             }
-            (entries, bytes)
+            let bytes = allocs.values().copied().fold(extra, usize::saturating_add);
+            (entries, bytes, logical)
         };
         let asset_cas_entries = {
             let cas = self.asset_cas.lock().unwrap_or_else(|p| p.into_inner());
@@ -897,6 +901,7 @@ impl App {
             "worker_loads": worker_loads,
             "table_cas_entries": table_cas_entries,
             "table_cas_bytes": table_cas_bytes,
+            "table_cas_logical_bytes": table_cas_logical_bytes,
             "asset_cas_entries": asset_cas_entries,
             "upload_bytes": self.global_upload_bytes.load(Ordering::Relaxed),
             "total_runs": self.total_runs.load(Ordering::Relaxed),
@@ -930,9 +935,12 @@ impl App {
              # HELP palier_table_cas_entries Active content-addressed tables in RAM.\n\
              # TYPE palier_table_cas_entries gauge\n\
              palier_table_cas_entries {}\n\
-             # HELP palier_table_cas_bytes Approximate RAM used by cached Arrow tables.\n\
+             # HELP palier_table_cas_bytes Approximate bytes retained by cached Arrow tables (deduplicated buffer allocations, views, and inline pages; not process RSS).\n\
              # TYPE palier_table_cas_bytes gauge\n\
              palier_table_cas_bytes {}\n\
+             # HELP palier_table_cas_logical_bytes Logical Arrow data bytes of cached tables before buffer sharing or allocator overhead.\n\
+             # TYPE palier_table_cas_logical_bytes gauge\n\
+             palier_table_cas_logical_bytes {}\n\
              # HELP palier_upload_bytes Active upload bytes accounted across all sessions.\n\
              # TYPE palier_upload_bytes gauge\n\
              palier_upload_bytes {}\n\
@@ -975,6 +983,7 @@ impl App {
             get_u64("total_sessions"),
             get_u64("table_cas_entries"),
             get_u64("table_cas_bytes"),
+            get_u64("table_cas_logical_bytes"),
             get_u64("upload_bytes"),
             get_u64("ready_workers"),
             get_u64("worker_exits"),

@@ -330,3 +330,139 @@ def test_http_numeric_and_filter_parity_across_budgets(dsn, tmp_path):
                 with pytest.raises(HTTPError) as error:
                     _get(base + suffix + "?" + urlencode({"filter": "2:>123"}))
                 assert error.value.code == 400
+
+
+def test_postgres_snapshot_bounds_expiration_server_termination_and_idle_pool(mount, dsn):
+    """Direct PostgreSQL snapshot bounds idle tx duration, stays consistent across writes, and releases cleanly."""
+    import asyncpg
+    from palier.dataset.sql import Statement
+    from palier.ui.jobs import CancelToken, Context
+    from palier.ui.remote_postgres import PostgresResult
+    from palier.ui.results import Expired, ResultBuilder
+    from palier.user import UserContext
+
+    async def execute(sql):
+        con = await asyncpg.connect(dsn)
+        try:
+            await con.execute(sql)
+        finally:
+            await con.close()
+
+    async def query(sql, *args):
+        con = await asyncpg.connect(dsn)
+        try:
+            return await con.fetch(sql, *args)
+        finally:
+            await con.close()
+
+    async def wait_idle_tx(expected: int, timeout: float = 2.0):
+        deadline = asyncio.get_running_loop().time() + timeout
+        rows = []
+        while True:
+            rows = await query(
+                "SELECT pid, state, backend_xmin::text FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid() AND state LIKE $1",
+                "%in transaction%",
+            )
+            if len(rows) == expected or asyncio.get_running_loop().time() >= deadline:
+                return rows
+            await asyncio.sleep(0.02)
+
+    asyncio.run(
+        execute(
+            "DROP TABLE IF EXISTS l4_items; "
+            "CREATE TABLE l4_items AS SELECT i AS id, i * 10 AS amount FROM generate_series(1, 60) AS t(i);"
+        )
+    )
+
+    # 1. Open keyed direct result with short result_ttl: verify bounded server-side timeout,
+    #    multi-page read consistency under concurrent writes, and full cleanup on TTL expiration.
+    app, ops = mount(f"""
+        import palier as p
+        s = p.sql.postgres(dsn={dsn!r}, result_ttl=0.25)
+        d = p.sql.query(s, "SELECT id, amount FROM l4_items")
+        p.table(d.sort("id"), remote=True, row_key="id", key="t")
+    """)
+    app.settle()
+    assert not [op for op in ops if op.get("kind") == "error"], ops
+    (res,) = app.screen.results.values()
+    root = res.root
+
+    async def check_active_and_expire():
+        timeout_ms = int(
+            await root.fetchval(
+                "SELECT setting::bigint FROM pg_settings WHERE name = $1",
+                "idle_in_transaction_session_timeout",
+            )
+        )
+        assert 1_000 <= timeout_ms <= 6_000
+
+        active = await wait_idle_tx(1)
+        assert len(active) == 1 and active[0]["backend_xmin"] is not None
+
+        # Read page 0, mutate table concurrently, then read page 1 from the same snapshot.
+        replies = []
+        service = RemoteReads(replies.append)
+        await service.serve(_credit(offset=0, limit=10), res)
+        p0 = _decode(replies[-1])
+        assert p0["id"].to_pylist() == list(range(1, 11))
+
+        await execute("UPDATE l4_items SET amount = -1 WHERE id = 15; DELETE FROM l4_items WHERE id = 12; INSERT INTO l4_items VALUES (999, 9990)")
+        await service.serve(_credit(offset=10, limit=10), res)
+        p1 = _decode(replies[-1])
+        assert p1["id"].to_pylist() == list(range(11, 21))
+        assert p1["amount"][4].as_py() == 150  # id=15 still reflects snapshot before UPDATE
+
+        # Wait past result_ttl for natural expiration and verify server/pool return to idle.
+        await asyncio.sleep(0.35)
+        assert res.expired and res.root is None and root.is_closed()
+        assert res.pool.get_idle_size() == res.pool.get_size()
+        assert await wait_idle_tx(0) == []
+
+        # Calling transaction() after disposal fails closed as Expired (never AttributeError).
+        with pytest.raises(Expired):
+            async with res.transaction():
+                pass
+        await service.serve(_credit(offset=0, limit=10), res)
+        assert replies[-1]["params"] == {"error": "expired", "done": True}
+
+    _drive(res, check_active_and_expire)
+    app.close()
+
+    # 2. Server-terminated snapshot (pg_terminate_backend) fails closed as expired and leaves pool idle.
+    app2, ops2 = mount(f"""
+        import palier as p
+        s = p.sql.postgres(dsn={dsn!r}, result_ttl=30)
+        d = p.sql.query(s, "SELECT id, amount FROM l4_items")
+        p.table(d.sort("id"), remote=True, row_key="id", key="t")
+    """)
+    app2.settle()
+    assert not [op for op in ops2 if op.get("kind") == "error"], ops2
+    (res2,) = app2.screen.results.values()
+
+    async def check_server_termination_and_cancel():
+        active = await wait_idle_tx(1)
+        assert len(active) == 1
+        await query("SELECT pg_terminate_backend($1)", active[0]["pid"])
+        replies = []
+        service = RemoteReads(replies.append)
+        await service.serve(_credit(offset=0, limit=10), res2)
+        assert replies[-1]["params"] == {"error": "expired", "done": True}
+        assert res2.expired and res2.root is None
+        assert res2.pool.get_idle_size() == res2.pool.get_size()
+        assert await wait_idle_tx(0) == []
+
+        # 3. Cancelled open never leaks a snapshot transaction.
+        token = CancelToken()
+        token._event.set()
+        ctx = Context(UserContext(), token)
+        builder = ResultBuilder(ctx, "id", 0, 8192, (("id", False, True),))
+        with pytest.raises(asyncio.CancelledError):
+            await PostgresResult.open(
+                dsn, res2.pool, Statement("SELECT id FROM l4_items", ()), ctx, builder, lambda *a: None
+            )
+        assert await wait_idle_tx(0) == []
+        assert res2.pool.get_idle_size() == res2.pool.get_size()
+
+    _drive(res2, check_server_termination_and_cancel)
+    app2.close()

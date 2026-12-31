@@ -1,7 +1,7 @@
 //! Arrow tables kept in memory: paged, filtered, sorted, and exported directly from Arrow.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
@@ -112,8 +112,71 @@ impl ViewCache {
     }
 }
 
+fn record_alloc(allocs: &mut HashMap<usize, usize>, ptr: usize, bytes: usize) {
+    if bytes > 0 {
+        allocs
+            .entry(ptr)
+            .and_modify(|prev| *prev = (*prev).max(bytes))
+            .or_insert(bytes);
+    }
+}
+
+/// Separate deduplicated physical Arrow buffer allocations from logical slice bytes.
+///
+/// Single-batch IPC streams share one backing allocation across columns, so summing
+/// `Array::get_array_memory_size()` multiplies that capacity by the column count.
+/// Deduplicating by each Arrow buffer's base `data_ptr()` counts every shared allocation
+/// once while still covering dictionaries, null bitmaps, variadic views and child arrays.
+fn inspect_batch_memory(batch: &RecordBatch) -> (Vec<(usize, usize)>, usize) {
+    let mut allocs: HashMap<usize, usize> = HashMap::new();
+    let mut logical = 0usize;
+    let mut stack = Vec::with_capacity(batch.num_columns());
+    for col in batch.columns() {
+        let data = col.to_data();
+        let slice_size = data.get_slice_memory_size().ok();
+        if let Some(size) = slice_size {
+            logical = logical.saturating_add(size);
+        }
+        stack.push((data, slice_size.is_some()));
+    }
+    while let Some((data, adjust_variadic)) = stack.pop() {
+        if adjust_variadic
+            && matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView)
+        {
+            // `ArrayData::get_slice_memory_size()` adds `buffer.capacity()` for variadic
+            // data buffers; replace excess shared IPC capacity with each buffer's slice len.
+            for buffer in data.buffers().iter().skip(1) {
+                let excess = buffer.capacity().saturating_sub(buffer.len());
+                logical = logical.saturating_sub(excess);
+            }
+        } else if !adjust_variadic {
+            logical = logical
+                .saturating_add(data.buffers().iter().map(|b| b.len()).sum::<usize>())
+                .saturating_add(data.nulls().map_or(0, |n| n.buffer().len()));
+        }
+        for buffer in data.buffers() {
+            let retained = buffer.capacity().max(buffer.len());
+            record_alloc(&mut allocs, buffer.data_ptr().as_ptr() as usize, retained);
+        }
+        if let Some(nulls) = data.nulls() {
+            let buffer = nulls.buffer();
+            let retained = buffer.capacity().max(buffer.len());
+            record_alloc(&mut allocs, buffer.data_ptr().as_ptr() as usize, retained);
+        }
+        stack.extend(
+            data.child_data()
+                .iter()
+                .cloned()
+                .map(|child| (child, adjust_variadic)),
+        );
+    }
+    (allocs.into_iter().collect(), logical)
+}
+
 pub struct Table {
     batch: RecordBatch,
+    batch_allocs: Vec<(usize, usize)>,
+    logical_bytes: usize,
     views: Mutex<ViewCache>,
     // Keep at most one previously published parent. It is not a routable
     // table reference: only the current projection is in the session map.
@@ -136,8 +199,11 @@ impl Table {
     }
 
     fn from_batch(batch: RecordBatch) -> Self {
+        let (batch_allocs, logical_bytes) = inspect_batch_memory(&batch);
         let mut table = Self {
             batch,
+            batch_allocs,
+            logical_bytes,
             views: Mutex::new(ViewCache::default()),
             inline_page_json: None,
             parent: None,
@@ -176,10 +242,26 @@ impl Table {
         self.inline_page_json.as_deref()
     }
 
-    pub fn approx_bytes(&self) -> usize {
-        let cols: usize = self.batch.columns().iter().map(|c| c.get_array_memory_size()).sum();
+    #[cfg(test)]
+    fn approx_bytes(&self) -> usize {
+        let mut allocs = HashMap::new();
+        let other = self.account_memory(&mut allocs);
+        allocs.values().copied().fold(other, usize::saturating_add)
+    }
+
+    /// Logical Arrow data bytes across this table's columns, nulls, dictionaries and children.
+    pub fn logical_bytes(&self) -> usize {
+        self.logical_bytes
+    }
+
+    /// Record this table's physical Arrow buffer allocations into `allocs` (deduplicated by base
+    /// pointer across tables/parents) and return non-buffer owned bytes (inline page + cached views).
+    pub(crate) fn account_memory(&self, allocs: &mut HashMap<usize, usize>) -> usize {
+        for &(ptr, bytes) in &self.batch_allocs {
+            record_alloc(allocs, ptr, bytes);
+        }
         let inline = self.inline_page_json.as_ref().map_or(0, |s| s.len());
-        cols + inline + self.views.lock().unwrap_or_else(|p| p.into_inner()).bytes
+        inline.saturating_add(self.views.lock().unwrap_or_else(|p| p.into_inner()).bytes)
     }
 
     pub fn page(&self, offset: usize, limit: usize, order: Option<Order>) -> Result<Page, ArrowError> {
@@ -2119,5 +2201,93 @@ mod tests {
         let csv_bytes = table.export_csv(None, &TableFilter::default()).unwrap().collect_bytes().unwrap();
         let csv = String::from_utf8(csv_bytes).unwrap();
         assert_eq!(csv, "only\r\na\r\n\"\"\r\n\"\"\r\nb\r\n");
+    }
+
+    #[test]
+    fn memory_metrics_deduplicate_shared_ipc_buffers_and_account_for_dicts_views_and_parents() {
+        use arrow_array::DictionaryArray;
+        use arrow_array::types::Int32Type;
+        use crate::session::Session;
+
+        let rows = 10_000usize;
+        let expected_logical = rows * 8 * size_of::<i32>();
+
+        // 1. Single-batch IPC stream: all 8 columns slice one shared IPC buffer.
+        let values: Vec<i32> = (0..rows as i32).collect();
+        let single_batch = RecordBatch::try_from_iter(
+            (0..8).map(|i| (format!("c{i}"), Arc::new(Int32Array::from(values.clone())) as ArrayRef)),
+        )
+        .unwrap();
+        let shared = Arc::new(to_table(single_batch));
+        assert_eq!(shared.logical_bytes(), expected_logical);
+        assert!(shared.approx_bytes() >= expected_logical);
+        assert!(shared.approx_bytes() < expected_logical * 2);
+
+        // 2. Multi-batch concatenated IPC stream: concat_batches allocates distinct buffers per column.
+        let half = rows / 2;
+        let b1 = RecordBatch::try_from_iter(
+            (0..8).map(|i| (format!("c{i}"), Arc::new(Int32Array::from((0..half as i32).collect::<Vec<_>>())) as ArrayRef)),
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_from_iter(
+            (0..8).map(|i| (format!("c{i}"), Arc::new(Int32Array::from((half as i32..rows as i32).collect::<Vec<_>>())) as ArrayRef)),
+        )
+        .unwrap();
+        let mut concat_ipc = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut concat_ipc, &b1.schema()).unwrap();
+            writer.write(&b1).unwrap();
+            writer.write(&b2).unwrap();
+            writer.finish().unwrap();
+        }
+        let unshared = Table::from_ipc(concat_ipc).unwrap();
+        assert_eq!(unshared.logical_bytes(), expected_logical);
+        assert!(unshared.approx_bytes() >= expected_logical);
+        assert!(unshared.approx_bytes() < expected_logical * 2);
+
+        // 3. Cached sort view adds its UInt32Array index without altering logical table bytes.
+        let before_view = shared.approx_bytes();
+        shared.page(0, 10, Some(Order { column: 0, descending: true })).unwrap();
+        let after_view = shared.approx_bytes();
+        assert!(after_view >= before_view + rows * size_of::<u32>());
+        assert_eq!(shared.logical_bytes(), expected_logical);
+
+        // 4. Dictionary + nulls: keys, validity bitmap and dictionary values are all accounted for.
+        let dict_keys = Int32Array::from(
+            (0..rows as i32).map(|i| if i % 5 == 0 { None } else { Some(i % 4) }).collect::<Vec<_>>(),
+        );
+        let dict_vals = Arc::new(StringArray::from(vec!["alpha-0000", "beta-1111", "gamma-2222", "delta-3333"])) as ArrayRef;
+        let dict = Arc::new(DictionaryArray::<Int32Type>::try_new(dict_keys, dict_vals).unwrap()) as ArrayRef;
+        let dict_batch = RecordBatch::try_from_iter([("label", dict)]).unwrap();
+        let dict_table = Arc::new(to_table(dict_batch));
+        let min_dict_logical = rows * size_of::<i32>() + rows.div_ceil(8) + 40;
+        assert!(dict_table.logical_bytes() >= min_dict_logical);
+        assert!(dict_table.approx_bytes() >= dict_table.logical_bytes());
+
+        // 5. Projection keeps parent accounted in Session without duplicating shared allocations.
+        let positions: Vec<u8> = (0u32..500u32).flat_map(|i| i.to_le_bytes()).collect();
+        let projected = shared.project("root".into(), &positions).unwrap();
+        let mut session = Session::new();
+        session.add_table("proj".into(), projected.clone());
+        assert_eq!(session.table_bytes(), shared.approx_bytes() + projected.approx_bytes());
+        assert_eq!(session.table_logical_bytes(), shared.logical_bytes() + projected.logical_bytes());
+
+        // 6. Variadic Utf8View columns in one IPC batch do not inflate logical or physical bytes.
+        let long_str = "long-variadic-string-payload-0123456789";
+        let view_rows = 2_000usize;
+        let base_strings = StringArray::from(vec![long_str; view_rows]);
+        let view_batch = RecordBatch::try_from_iter((0..4).map(|i| {
+            (
+                format!("v{i}"),
+                Arc::new(StringViewArray::from(&base_strings)) as ArrayRef,
+            )
+        }))
+        .unwrap();
+        let view_table = to_table(view_batch);
+        let expected_view_logical = 4 * (view_rows * 16 + view_rows * long_str.len());
+        assert!(view_table.logical_bytes() >= expected_view_logical);
+        assert!(view_table.logical_bytes() < expected_view_logical * 2);
+        assert!(view_table.approx_bytes() >= view_table.logical_bytes());
+        assert!(view_table.approx_bytes() < expected_view_logical * 2);
     }
 }

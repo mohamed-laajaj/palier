@@ -158,7 +158,7 @@ def remote_table(
         ctx._cost["sql_queries"] = 1
         builder = ResultBuilder(
             ctx, row_key, budget, target, data._ordering, spool=spool,
-            usage=screen.jobs.bigquery,
+            usage=screen.jobs.bigquery, result_ttl=source.result_ttl,
             hidden=len(data._hidden) if source.dialect == "bigquery" or (source.dialect == "postgres" and row_key) else 0,
         )
         result = await stream(statement, ctx, builder)

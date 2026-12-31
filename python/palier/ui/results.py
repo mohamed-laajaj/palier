@@ -159,6 +159,7 @@ class ResultBuilder:
     spool: Spool | None = None
     hidden: int = 0
     usage: BigQueryUsage | None = None
+    result_ttl: float = 300
 
     def __post_init__(self) -> None:
         # Even with a larger application budget, one local IPC block must

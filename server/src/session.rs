@@ -514,6 +514,7 @@ impl Session {
                             last.insert("browser_bytes".into(), json!(self.view_bytes - before));
                         }
                         trace["resident_table_bytes"] = json!(self.table_bytes());
+                        trace["logical_table_bytes"] = json!(self.table_logical_bytes());
                     }
                 }
                 self.run_started_at = None;
@@ -561,10 +562,28 @@ impl Session {
 
     pub fn table_bytes(&self) -> usize {
         let mut seen = HashSet::new();
-        self.tables.values()
+        let mut allocs = HashMap::new();
+        let mut extra = 0usize;
+        for table in self
+            .tables
+            .values()
+            .flat_map(|t| std::iter::once(t).chain(t.parent.iter().map(|(_, root)| root)))
+        {
+            if seen.insert(Arc::as_ptr(table)) {
+                extra = extra.saturating_add(table.account_memory(&mut allocs));
+            }
+        }
+        allocs.values().copied().fold(extra, usize::saturating_add)
+    }
+
+    pub fn table_logical_bytes(&self) -> usize {
+        let mut seen = HashSet::new();
+        self.tables
+            .values()
             .flat_map(|t| std::iter::once(t).chain(t.parent.iter().map(|(_, root)| root)))
             .filter(|t| seen.insert(Arc::as_ptr(t)))
-            .map(|t| t.approx_bytes()).sum()
+            .map(|t| t.logical_bytes())
+            .fold(0usize, usize::saturating_add)
     }
 
     pub fn add_asset(&mut self, name: String, asset: Arc<Asset>) {

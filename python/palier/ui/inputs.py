@@ -247,6 +247,8 @@ class _Choices:
             return "+" + str(item)
 
         self.items, encoded = _options(options, tag)
+        if multiple and "*" in encoded:
+            raise ValueError("p.ALL is not an option of a multiple select; use an empty selection with empty='all' instead.")
         self.labels = [raw[1:] for raw in encoded]
         taken = {raw[1:] for raw in encoded if raw.startswith("+")}
         self.null_label = "None"

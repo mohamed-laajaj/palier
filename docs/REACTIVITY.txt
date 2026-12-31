@@ -138,7 +138,9 @@ the first available option (an empty fixed sequence raises ValueError; a live
 select stays disabled with None while empty, then selects the first option
 once values arrive unless an explicit value= is present). To start unfiltered
 in a single select, put p.ALL first (for example [p.ALL, ...]) or use
-multiple=True. p.select displays p.ALL as "All" in English and "Tous" in
+multiple=True without p.ALL. Multiple controls reject p.ALL as an option:
+use their empty selection with empty="all" instead.
+A single select displays p.ALL as "All" in English and "Tous" in
 French, adding parentheses if that literal exists in the data, while decoding
 back to p.ALL; None and p.NULL remain distinct from literal "None" and "NULL".
 A live select returns the effective signal. Loading or an empty domain

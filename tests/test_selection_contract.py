@@ -183,3 +183,10 @@ def test_live_select_empty_then_filled_for_omitted_none_value_and_multiple(mount
 
     app.update(app.prepare({"k:fill": True}, intent="i3"))
     assert _text(ops) == "('Lyon', 'Lyon', 'Paris', ((), 'all'), ((), 'none'))"
+
+
+@pytest.mark.parametrize("options", ["[p.ALL, 'Web']", "lambda: [p.ALL, 'Web']"])
+@pytest.mark.parametrize("empty", ["all", "none"])
+def test_multiple_rejects_all_sentinel(mount, causes, options, empty):
+    mount(f'import palier as p\np.select("Channel", {options}, multiple=True, empty={empty!r})\n')
+    assert any(isinstance(exc, ValueError) and "p.ALL is not an option" in str(exc) for _, exc in causes)

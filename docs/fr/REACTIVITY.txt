@@ -146,7 +146,9 @@ tableau montre les deux ventes de bureaux dans North.
   ne contraignent pas le parent, y compris au premier montage. Si les options
   dépendent du choix lui-même, prévoir un choix stable : un menu qui exclut
   sans cesse sa propre valeur affiche une erreur locale au lieu de boucler.
-  p.ALL s’affiche « All » en anglais et « Tous » en français (entre parenthèses
+  Les menus multiples refusent p.ALL dans les options : pour tout sélectionner,
+  laissez la sélection vide et gardez empty="all".
+  En choix unique, p.ALL s’affiche « All » en anglais et « Tous » en français (entre parenthèses
   si ce texte existe déjà dans les données) tout en décodant la sentinelle p.ALL.
   None et p.NULL ont leurs propres libellés, distincts des chaînes « None » et
   « NULL ». Le filtre s’applique à la valeur typée et non au libellé.

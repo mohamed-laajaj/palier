@@ -20,7 +20,7 @@ def test_pep723_python_constraint_triggers_uv_without_declared_dependencies(monk
     args = argparse.Namespace(script=script, host="localhost", port=8600, workers=1)
     assert cli.run(args) == 0
     assert seen[0][:5] == ["/bin/uv", "run", "--no-project", "--python", ">=3.12"]
-    assert "pyarrow>=15" in seen[0] and "--no-uv" in seen[0]
+    assert "pyarrow>=26.0.1" in seen[0] and "--no-uv" in seen[0]
 
 
 @pytest.mark.skipif(not shutil.which("uv"), reason="requires uv to build the isolated test wheel")

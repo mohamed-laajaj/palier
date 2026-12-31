@@ -189,7 +189,7 @@ def run(args: argparse.Namespace) -> int:
                         cmd = build_uv_command(args.script, meta, args, uv_bin=uv_bin,
                                                package_root=package_root, launcher=launcher)
                         return _run_managed(cmd, env=uv_env)
-                except OSError as err:
+                except (OSError, ValueError) as err:
                     print(f"palier run: could not launch uv: {err}", file=sys.stderr)
                     return EXIT_USAGE
                 except KeyboardInterrupt:

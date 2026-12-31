@@ -170,6 +170,8 @@ def test_build_uv_command_preserves_flags_and_adds_no_uv():
         "polars>=1.0",
         "--with",
         "pyarrow",
+        "--with",
+        "pyarrow>=26.0.1",
         "python",
         "-m",
         "palier.cli",

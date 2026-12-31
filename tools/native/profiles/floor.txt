@@ -1,0 +1,13 @@
+# Coherent dependency floor matching pyproject.toml (Python 3.11).
+# Checked against pyproject.toml and pep723.py by tools/native/check_profiles.py.
+pyarrow==26.0.1
+polars==1.0.0
+duckdb==1.5.0
+asyncpg==0.29.0
+google-cloud-bigquery==3.35.0
+plotly==5.0.0
+pandas==2.2.2
+numpy==2.0.0
+openpyxl==3.1.5
+websockets==14.0
+pytest==9.0.3

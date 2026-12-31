@@ -711,8 +711,10 @@ def test_wheel_check_arguments_under_nounset(tmp_path, workflow, job, step):
         }
     """
     for runner in ("macOS", "Windows", "Linux"):
-        env = dict(PATH=os.environ["PATH"], RUNNER_TEMP=str(tmp_path), RUNNER_OS=runner,
-                   GITHUB_SHA=COMMIT_SHA, GITHUB_REF_NAME="v1.0.1")
+        env = {
+            "PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path), "RUNNER_OS": runner,
+            "GITHUB_SHA": COMMIT_SHA, "GITHUB_REF_NAME": "v1.0.1",
+        }
         args = subprocess.check_output(["bash", "-c", stubs + script], cwd=tmp_path, env=env, text=True).splitlines()
         assert args[:3] == ["tools/native/check_wheel.py", "dist/*.whl", "--report"]
         assert args[3].endswith(f"wheel-check-{runner}.json" if workflow == "release" else "dist/wheel.json")
@@ -860,7 +862,9 @@ def test_workflows_enforce_same_sha_qualification_and_explicit_artifact_selectio
     verdict_job = _extract_job_block(ci_text, "qualify_verdict")
     assert "github.event_name" not in verdict_job + wheels_job
     assert "inputs.release_check &&" in verdict_job
-    assert "needs: test" in verdict_job and "needs.test.result == 'success'" in verdict_job
+    assert "needs: [test, compatibility]" in verdict_job
+    for job in ("test", "compatibility"):
+        assert f"needs.{job}.result == 'success'" in verdict_job
 
     # release.yml: tag-only trigger, non-cancelling concurrency, minimal top-level permissions.
     assert "tags: ['v[0-9]*']" in rel_text

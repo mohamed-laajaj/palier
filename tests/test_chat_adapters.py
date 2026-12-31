@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_imports_are_optional_and_packaged():
     config = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert config["project"]["dependencies"] == ["pyarrow>=15"]
+    assert config["project"]["dependencies"] == ["pyarrow>=26.0.1"]
     assert {"/python/palier", "/examples/reactive/*.py"} <= set(
         config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
     )

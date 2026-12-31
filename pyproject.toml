@@ -6,7 +6,7 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "server/web/fonts/OFL.txt"]
 requires-python = ">=3.11"
-dependencies = ["pyarrow>=15"]
+dependencies = ["pyarrow>=26.0.1"]
 
 [project.urls]
 Source = "https://github.com/mohamed-laajaj/palier"
@@ -16,11 +16,11 @@ Documentation = "https://github.com/mohamed-laajaj/palier#readme"
 data = ["polars>=1"]
 duckdb = ["polars>=1", "duckdb>=1.5"]
 postgres = ["polars>=1", "asyncpg>=0.29"]
-bigquery = ["polars>=1", "google-cloud-bigquery>=3"]
+bigquery = ["polars>=1", "google-cloud-bigquery>=3.35"]
 bigquery-storage = ["polars>=1", "google-cloud-bigquery[bqstorage]>=3.47"]
 plotly = ["plotly>=5"]
 remote = ["polars>=1", "duckdb>=1.5"]
-dev = ["pytest>=8", "pandas>=2", "numpy", "websockets>=14", "polars>=1", "duckdb>=1.5", "openpyxl>=3.1.5"]
+dev = ["pytest>=9.0.3", "pandas>=2.2.2", "numpy>=2", "websockets>=14", "polars>=1", "duckdb>=1.5", "openpyxl>=3.1.5"]
 
 [project.scripts]
 palier = "palier.cli:main"
@@ -46,7 +46,7 @@ include = [
     "/assets/studio", "/brand", "/docs/DEBUG_ONLY_CHECKS.md",
     "/docs/fr/", "/docs/CHARTS.md", "/docs/REPORTS.md", "/docs/STUDIO.md", "/CHANGELOG.md",
     "/llms.txt", "/docs/REACTIVITY.txt", "/docs/MIGRATION.md", "/docs/THREAT_MODEL.md", "/docs/REMOTE_TABLES.md",
-    "/docs/CONFIGURATION.md", "/docs/ERRORS.md",
+    "/docs/CONFIGURATION.md", "/docs/ERRORS.md", "/docs/DEPENDENCIES.md",
     "/docs/CHAT.md", "/docs/CHAT_ARCHITECTURE.md",
     "/examples/reactive/*.py", "/examples/reactive/sales.csv", "/examples/reactive/retail.csv",
 ]

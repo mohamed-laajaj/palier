@@ -278,7 +278,7 @@ def test_intervals_match_python_at_and_around_every_edge(mount, warehouse, monke
         values = [v for b in edges for v in (math.nextafter(b, -math.inf), b, math.nextafter(b, math.inf))
                   if lo <= v <= hi]
         raw.extend({"k": case, "v": v} for v in values)
-    warehouse("SELECT * FROM (VALUES " + ",".join(f"({r['k']},{r['v']!r}::DOUBLE)" for r in raw) + ") t(k,v)")
+    warehouse("SELECT * FROM (VALUES " + ",".join(f"({r['k']},'{r['v']!r}'::DOUBLE)" for r in raw) + ") t(k,v)")
     monkeypatch.setitem(sys.modules, "_boundaries", SimpleNamespace(raw=raw))
     app, ops = mount("""
         import palier as p, _facts, _boundaries

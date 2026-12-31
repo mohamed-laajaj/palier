@@ -16,7 +16,7 @@ from typing import Any, Literal, TypeVar, cast, overload
 from ..cache import _seconds
 from ..reactive import Derived, ReactiveError, Signal, State
 from ..reactive.identity import reader_key
-from ..reactive.owner import current_owner
+from ..reactive.owner import Owner, current_owner
 from ..reactive.signal import _Pending
 from ..user import UserContext
 from .jobs import Context, Result, Ticket
@@ -141,11 +141,11 @@ class Query(Derived[T]):
             self._active = ticket
             return ticket
 
-        request = Derived(start)
-        request.kind = "request"
+        self._request = Derived(start)
+        self._request.kind = "request"
 
         def snapshot() -> Result:
-            current_request = request()
+            current_request = self._request()
             pulse()
             return current_request.outcome
 
@@ -230,6 +230,33 @@ class Query(Derived[T]):
             self._paused_in_flight = True
             return
         self._epoch.set(self._epoch.version + 1)
+
+
+def _command_snapshot(owner: Owner) -> dict[Query[Any], Result]:
+    """Capture immutable ticket outcomes without pulling queries or copying unused data."""
+    captured = {}
+    deferred: list[Derived[Any]] = []
+    for node in owner.runtime._nodes.values():
+        if not isinstance(node, Query) or node.owner.island != owner.island:
+            continue
+        # A completion can dirty the output after its last view disappears.
+        # The request, not the output, tracks changes to the ticket's inputs.
+        request = node._request
+        if node._paused_in_flight:
+            deferred.append(request)
+        elif node._active is not None and not request._dirty and not request._stale:
+            captured[node] = node._active.outcome
+    if not deferred:
+        return captured
+
+    # A suspended request's refresh waits for resume, so its dependents need
+    # not be marked dirty yet. Exclude only those readers, not the whole page.
+    unavailable = set(deferred)
+    while deferred:
+        readers = deferred.pop()._users - unavailable
+        unavailable.update(readers)
+        deferred.extend(readers)
+    return {node: result for node, result in captured.items() if node._request not in unavailable}
 
 
 @overload

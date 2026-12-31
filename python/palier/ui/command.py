@@ -12,7 +12,7 @@ from ..reactive import Derived, Signal, State
 from ..reactive.owner import acting, current_owner
 from ..reactive.signal import _Pending, command_runtime
 from .jobs import CancelToken, Context, Result, Ticket
-from .query import Query, command_queries
+from .query import Query, _command_snapshot, command_queries
 from .screen import Props, current
 from .warehouse import Warehouse
 
@@ -96,14 +96,7 @@ class Command:
                   complete: Callable[[Outcome], None] | None = None) -> None:
         runtime = self.jobs.runtime
         if inspect.iscoroutinefunction(self._func):
-            # Tickets replace immutable outcomes on the session thread. Capture
-            # those references now; only copy the values the command reads.
-            captured = {
-                node: node._active.outcome
-                for node in runtime._nodes.values()
-                if isinstance(node, Query) and node._active is not None
-                and node.owner.island == self.pending.owner.island
-            }
+            captured = _command_snapshot(self.pending.owner)
 
             async def submit(ctx: Context, publish: Callable[[Result], None]) -> Any:
                 token = command_queries.set(captured)

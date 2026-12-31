@@ -67,8 +67,9 @@ function rememberOfflineContract(id) {
 }
 
 function discardPreviousLink() {
-  for (const id of Object.keys(unsent)) {
-    if (offlineContracts.get(id)?.url || elements.get(id)?.data.props.url_bound) delete unsent[id];
+  // An edit may also be waiting in the view queue, behind a running calculation.
+  for (const values of [unsent, views.outgoing[0] || {}]) for (const id of Object.keys(values)) {
+    if (offlineContracts.get(id)?.url || elements.get(id)?.data.props.url_bound) delete values[id];
   }
 }
 

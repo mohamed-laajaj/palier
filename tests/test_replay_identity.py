@@ -684,6 +684,33 @@ if (scenario === "back_during_mount" || scenario === "replace_during_mount") {
   assert.equal(fresh.sent[0]["k:note"], "12");
 }
 
+if (scenario === "back_beats_queued_url_edit" || scenario === "drop_keeps_back_over_queued_url_edit") {
+  await import(appUrl);
+  const ws = sockets.at(-1), session = "1".repeat(32);
+  hello(ws, session, false, CTX_A);
+  snap(ws, "g1", 1, [regionEl("Nord")]);
+  ws.recv({op:"query", params:{region:["Nord"]}});
+  // A calculation is running: the choice waits in the view queue, then Back supersedes it.
+  ws.recv({op:"run", run:{busy:true, native:stamp("g1", 1)}});
+  const region = main.children.find(n => n.dataset.id === "k:region").querySelector("select");
+  region.value = "Sud";
+  region.dispatch("change");
+  history.replaceState(null, "", "/?region=Est");
+  for (const fn of listeners.get("popstate") ?? []) fn({});
+  assert.deepEqual(ws.sent, []);
+  if (scenario === "back_beats_queued_url_edit") {
+    ws.recv({op:"run", run:{busy:false, native:{...stamp("g1", 2), base:1}}});
+    assert.deepEqual(ws.sent.map(m => [m["k:region"], m.__palier_popstate__]), [[undefined, {region:["Est"]}]]);
+  } else {
+    ws.close();
+    flushTimersMin(250);
+    const next = sockets.at(-1);
+    hello(next, session, true, CTX_A);
+    snap(next, "g1", 2, [regionEl("Est")]);
+    assert.deepEqual(next.sent, [], "the superseded choice must not come back");
+  }
+}
+
 if (scenario === "navigation_during_handshake") {
   await import(appUrl);
   const ws = sockets.at(-1);
@@ -989,6 +1016,8 @@ def _run_node(scenario: str) -> None:
         "interrupted_reload_keeps_edit",
         "interrupted_restart_keeps_edit",
         "navigation_during_handshake",
+        "back_beats_queued_url_edit",
+        "drop_keeps_back_over_queued_url_edit",
         "back_during_mount",
         "replace_during_mount",
         "same_account_slider_remount_preserves_last_value",

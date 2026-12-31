@@ -1,5 +1,6 @@
 """Portable wheel: installed runtime must work outside of the checkout."""
 import argparse
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -58,8 +59,20 @@ def test_wheel_installs_with_binary_api_and_theme(tmp_path):
     (source / "pyproject.toml").write_text("\n".join(l for l in metadata.splitlines() if not l.startswith("readme =")))
     env = {**os.environ, "PALIER_PREBUILT_SERVER": str(binary), "UV_OFFLINE": "1"}
     build = subprocess.run(["uv", "build", "--wheel"], cwd=source, env=env, text=True, capture_output=True, check=False)
-    if build.returncode and "not found in the cache" in build.stderr:
-        pytest.skip("offline build dependencies unavailable")
+    if build.returncode and (
+        "not found in the cache" in build.stderr
+        or "because the network was disabled" in build.stderr
+    ):
+        if importlib.util.find_spec("hatchling") is None:
+            pytest.skip("offline build dependencies unavailable")
+        build = subprocess.run(
+            ["uv", "build", "--wheel", "--no-build-isolation", "--python", sys.executable],
+            cwd=source,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
     assert build.returncode == 0, build.stderr
     wheel, = (source / "dist").glob("*.whl")
     assert "none-any" not in wheel.name

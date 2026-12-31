@@ -37,11 +37,10 @@ class _Branch:
     def update(self) -> Callable[[], None] | None:
         if self.parent.disposed:
             return None  # An outer branch unmounted this listener in the same tick.
-        for source, version in self.reads.items():
-            source._pull()
-            if source.version != version:
-                self.discard()
-                return self.mount
+        runtime = self.parent.runtime
+        if runtime._guard_changed(self.key, self.child, self.reads):
+            self.discard()
+            return self.mount
         return None
 
     def mount(self) -> None:
@@ -61,6 +60,7 @@ class _Branch:
             except (_Pending, Exception, SystemExit) as exc:  # noqa: BLE001 - replace only this branch
                 # A failed mount has already disposed all partial controls and
                 # jobs. Retain the live guard reads to allow a later recovery.
+                self.parent.runtime._abort_guard(self.key, self.reads)
                 waiting = isinstance(exc, _Pending)
                 if waiting and not any(s.status == "pending" and not s.owner.disposed for s in self.reads):
                     exc = ReactiveError("Declare the pending source above @view or pass it to a leaf.")
@@ -114,13 +114,6 @@ class _RetainedPanel:
         self.parent._deferred_structures.pop(self.key, None)
         self._dispose_child()
 
-    def _reads_changed(self) -> bool:
-        for source, version in self.reads.items():
-            source._pull()
-            if source.version != version:
-                return True
-        return False
-
     def update(self) -> Callable[[], None] | None:
         if self.parent.disposed:
             return None
@@ -134,7 +127,8 @@ class _RetainedPanel:
             return None
         if self.child is None:
             return self.mount
-        if self.failed or self._reads_changed():
+        runtime = self.parent.runtime
+        if self.failed or runtime._guard_changed(self.key, self.child, self.reads):
             self._dispose_child()
             return self.mount
         if self.child._suspended and (turn := self.parent.runtime._turn) is not None:
@@ -161,6 +155,7 @@ class _RetainedPanel:
                     finally:
                         structural_reads.reset(token)
             except (_Pending, Exception, SystemExit) as exc:  # noqa: BLE001 - replace only this branch
+                self.parent.runtime._abort_guard(self.key, self.reads)
                 waiting = isinstance(exc, _Pending)
                 if waiting and not any(s.status == "pending" and not s.owner.disposed for s in self.reads):
                     exc = ReactiveError("Declare the pending source above @view or pass it to a leaf.")

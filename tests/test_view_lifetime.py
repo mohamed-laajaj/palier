@@ -33,6 +33,41 @@ def test_leaving_a_nested_view_does_not_normalize_its_parent(mount, retained_dom
     assert latest(ops, "territory")["value"] == "North"
 
 
+@pytest.mark.parametrize("reference", ["city", "p.derived(lambda: city())"], ids=["direct", "derived"])
+def test_remounted_menu_settles_its_own_reader_but_cannot_write_after_exit(mount, monkeypatch, reference):
+    pairs = []
+    monkeypatch.setitem(sys.modules, "_lifetime_pairs", pairs)
+    app, ops = mount(f"""
+        import palier as p, _lifetime_pairs as pairs
+        stock = {{("EU", "Lyon"): 3, ("US", "NYC"): 7}}
+        region = p.select("Region", ["EU", "US"], key="region")
+        opened = p.toggle("Open", True, key="open")
+        city = p.state("Lyon")
+        read_city = {reference}
+        p.metric("City", city, key="city_out")
+        @p.view
+        def panel():
+            current = read_city()
+            if opened():
+                p.select("City", lambda: ["Lyon"] if region() == "EU" else ["NYC"], bind=city, key="city")
+                pair = region(), current
+                pairs.append(pair)
+                p.metric("Stock", stock[pair], key="stock")
+            p.metric("Current", current, key="current")
+    """)
+    pairs.clear()
+    ops.clear()
+    update(app, region="US")
+    assert pairs == [("US", "NYC")]
+    assert latest(ops, "stock")["value"] == "7"
+    assert [op["props"]["value"] for op in ops if op.get("id") == "k:city_out"] == ["NYC"]
+    ops.clear()
+    update(app, region="EU", open=False)
+    assert "k:city" not in app.screen.controls
+    assert latest(ops, "current")["value"] == "NYC"
+    assert not any(op.get("id") == "k:city_out" for op in ops)
+
+
 def test_surviving_domains_settle_before_a_siblings_structural_read(mount, monkeypatch):
     seen = []
     monkeypatch.setitem(sys.modules, "_lifetime_reads", seen)

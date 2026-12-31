@@ -2,23 +2,52 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Container, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import count
 from threading import get_ident
-from typing import Any
+from typing import Any, TypeVar
 
 from .._cleanup import finish_all
 from ..diagnostics import report
 from .owner import Owner, ReactiveError, current_owner, evaluating, mounting
-from .signal import Derived, Signal, State, StructuralUpdate, structural_reads
+from .signal import (
+    Derived,
+    Signal,
+    State,
+    StructuralUpdate,
+    _LiveGuardRead,
+    _same,
+    structural_reads,
+)
 from .trace import Tick, Work, snapshot
 
 _Writes = dict[Signal[Any], tuple[object, Exception | None]]
 _Binding = tuple[int, Signal[Any], Owner, Callable[[], None], bool]
 _Rule = tuple[Owner, State[Any], Derived[Any], Callable[[], Any]]
 _Stamp = tuple[int, str, bool]
+_Menu = tuple[Derived[Any], Callable[[Any, Any], Any]]
+_Result = TypeVar("_Result")
+
+
+@dataclass(slots=True)
+class _GuardInputs:
+    choices: dict[State[Any], tuple[int, Any]]
+    observed: dict[Signal[Any], tuple[str, Any]] = field(default_factory=dict)
+
+
+def _inputs_of(sources: Iterable[Signal[Any]]) -> set[Signal[Any]]:
+    pending = list(sources)
+    inputs = set(pending)
+    while pending:
+        source = pending.pop()
+        if isinstance(source, Derived):
+            parents = source._inputs.keys() - inputs
+            inputs.update(parents)
+            pending.extend(parents)
+    return inputs
 
 
 @dataclass(slots=True)
@@ -30,6 +59,9 @@ class _Turn:
     rendering: int | None = None
     mounts: dict[int, Callable[[], None]] = field(default_factory=dict)
     deferred_structures: dict[int, tuple[Owner, StructuralUpdate]] = field(default_factory=dict)
+    guard_choices: dict[int, _GuardInputs] = field(default_factory=dict)
+    checked_guards: set[int] = field(default_factory=set)
+    previewing: bool = False
     writes: _Writes = field(default_factory=dict)
     initial: dict[int, _Binding] = field(default_factory=dict)
     resumed: dict[int, _Binding] = field(default_factory=dict)
@@ -78,6 +110,7 @@ class Runtime:
         self._turn: _Turn | None = None
         self._publishing = False
         self._domains: dict[int, _Rule] = {}
+        self._menu_choices: dict[int, Callable[[], Any]] = {}
         self._sink_stamps: dict[int, _Stamp] = {}
         self._closed = False
         self.failure: str | None = None
@@ -158,6 +191,106 @@ class Runtime:
             return set()
         return turn.writes.keys() | {self._domains[key][1] for key in turn.domains if key in self._domains}
 
+    @contextmanager
+    def _guard_preview(self) -> Iterator[_Turn]:
+        # A guard can request an ordinary derived value as well as a state.
+        # Neither its hypothetical version nor its dependency edges may escape.
+        previous, tick = self._turn, self._tick
+        local = _Turn(previewing=True)
+        self._turn, self._tick = local, Tick()
+        try:
+            yield local
+        finally:
+            local.rollback()
+            self._turn, self._tick = previous, tick
+
+    def _menu_values(self, rules: set[int], inputs: set[Signal[Any]]) -> dict[State[Any], Any]:
+        values: dict[State[Any], Any] = {}
+        for rule in sorted(rules & self._menu_choices.keys()):
+            owner, target, _, _ = self._domains[rule]
+            if target in inputs and not owner.suspended and values.get(target, target._value) is target._value:
+                values[target] = self._menu_choices[rule]()
+        return values
+
+    def _guard_inputs(self, child: Owner | None, reads: dict[Signal[Any], int]) -> _GuardInputs | None:
+        turn = self._turn
+        if turn is None or child is None or not (rules := turn.domains & child._domain_rules):
+            return None
+        try:
+            with self._guard_preview():
+                values = self._menu_values(rules, _inputs_of(reads))
+        except _LiveGuardRead:
+            return None
+        return _GuardInputs({target: (target.version, value) for target, value in values.items()}) if values else None
+
+    def _guard_read(
+        self, source: Signal[Any], view: _GuardInputs | None, read: Callable[[], _Result], owner: Owner | None = None,
+    ) -> _Result:
+        """Read a guard without granting a possibly departing menu a shared-state write."""
+        inputs = _inputs_of((source,))
+        values: dict[State[Any], Any] = {}
+        if view is not None:
+            values = {
+                target: value for target, (version, value) in view.choices.items()
+                if target in inputs and target.version == version
+            }
+        rules = owner._domain_rules if owner is not None else set()
+        if not values and not any(self._domains[rule][1] in inputs for rule in rules & self._menu_choices.keys()):
+            return read()
+        turn = self._turn
+        try:
+            with self._guard_preview() as local:
+                # The menu already redeclared in the new body takes precedence
+                # over the old rule used for reads before the declaration.
+                values.update(self._menu_values(rules, inputs))
+                if any(value is not target._value for target, value in values.items()):
+                    for target, value in values.items():
+                        local.remember(target)
+                        if value is not target._value:
+                            target._replace(value)
+                    for node in inputs:
+                        if isinstance(node, Derived):
+                            local.remember(node)
+                            node._dirty = True
+                    try:
+                        return read()
+                    finally:
+                        if owner is not None and turn is not None and turn.rendering is not None:
+                            if view is None:
+                                view = turn.guard_choices[turn.rendering] = _GuardInputs({})
+                            view.observed[source] = source.status, source._value
+        except _LiveGuardRead:
+            if view is not None:
+                view.observed.pop(source, None)
+        return read()
+
+    def _guard_changed(self, key: int, child: Owner | None, reads: dict[Signal[Any], int]) -> bool:
+        turn = self._turn
+        previous = turn.guard_choices.pop(key, None) if turn else None
+        pending = self._guard_inputs(child, reads) if turn is not None and key not in turn.checked_guards else None
+        for source, version in reads.items():
+            stamp = source._guard_stamp() if pending is None else self._guard_read(source, pending, source._guard_stamp)
+            current, status, value = stamp
+            if previous is not None and source in previous.observed:
+                # Only the surviving declarations can confirm this read.
+                old_status, old_value = previous.observed[source]
+                if old_status == status and (status != "ready" or value is old_value or _same(value, old_value)):
+                    reads[source] = current
+                    continue
+            elif current == version:
+                continue
+            if turn is not None and pending is not None:
+                turn.guard_choices[key] = pending
+            return True
+        return False
+
+    def _abort_guard(self, key: int, reads: dict[Signal[Any], int]) -> None:
+        # A failed mount has already reported or suspended. Wake it on a
+        # genuine subsequent change, not to verify its discarded controls.
+        if self._turn is not None and (view := self._turn.guard_choices.pop(key, None)) is not None:
+            for source in view.observed:
+                reads[source] = source.version
+
     def close(self) -> None:
         if self._closed:
             return
@@ -198,23 +331,34 @@ class Runtime:
         self, target: State[Any], domain: Derived[Any], normalize: Callable[[Any, Any], Any]
     ) -> None:
         """Stabilize a bound state before any consumer sees a changed domain."""
+        self._bind_domain(target, domain, normalize)
+
+    def _bind_domain(
+        self, target: State[Any], domain: Derived[Any], normalize: Callable[[Any, Any], Any],
+        *, menu: _Menu | None = None,
+    ) -> None:
         owner = current_owner()
         owner._check_source(target.owner)
         owner._check_source(domain.owner)
 
-        def proposed() -> Any:
-            domain._pull()
+        def choose(source: Derived[Any], reconcile: Callable[[Any, Any], Any]) -> Any:
+            source._pull()
             old = target.peek()
-            if domain.status != "ready" or domain._stale:
+            if source.status != "ready" or source._stale:
                 return old
-            return normalize(domain.peek(), old)
+            return reconcile(source.peek(), old)
+
+        proposed = partial(choose, domain, normalize)
 
         key = next(self._ids)
         self._domains[key] = (owner, target, domain, proposed)
+        if menu is not None:
+            self._menu_choices[key] = partial(choose, *menu)
         owner._domain_rules.add(key)
 
         def drop_domain() -> None:
             self._domains.pop(key, None)
+            self._menu_choices.pop(key, None)
             owner._domain_rules.discard(key)
 
         owner._bindings.callback(drop_domain)
@@ -310,10 +454,11 @@ class Runtime:
         tick = self._tick
         bindings: dict[int, _Binding] = {}
         structures: dict[int, tuple[Owner, StructuralUpdate]] = {}
+        recheck: dict[int, tuple[Owner, StructuralUpdate]] = {}
         corrected: dict[tuple[int, int], set[int]] = {}
         # Finish the entire push before pulling any leaf, including diamonds
         # reached by more than one source. Unobserved computations stay lazy.
-        while stack or turn.domains or turn.writes or turn.mounts or turn.deferred_structures or structures:
+        while stack or turn.domains or turn.writes or turn.mounts or turn.deferred_structures or structures or recheck:
             for node, (value, error) in turn.writes.items():
                 turn.remember(node)
                 if not node.owner.disposed and node._replace(value, error):
@@ -371,6 +516,12 @@ class Runtime:
                     stack.append(target)
             if stack or (turn.domains and not decide):
                 continue
+            if not turn.mounts and not turn.domains:
+                # If an advisory choice is rejected, retry on the real graph,
+                # not on the same proposal from another copy of that menu.
+                turn.checked_guards.update(recheck)
+                structures.update(recheck)
+                recheck.clear()
             # Release *all* old keys first: sibling branches can exchange a
             # control. Decide a constraint's lifetime before applying it, but
             # leave unrelated guards and new mounts behind stable domains.
@@ -393,6 +544,11 @@ class Runtime:
             for key, render in sorted(mounts.items()):
                 turn.rendering = key
                 render()
+                if view := turn.guard_choices.get(key):
+                    for source in view.observed:
+                        if key in source._structures:
+                            recheck[key] = source._structures[key]
+                            break
             turn.rendering = None
 
         bindings.update(turn.resumed)

@@ -508,7 +508,10 @@ def _live_select(
         if url is not None:
             screen.urls.add(url, transfer)
         screen.recovery.field(saved, kind, transfer)
-        screen.runtime.constrain(requested, Derived(lambda: (domain(), incoming())), from_url)
+        screen.runtime._bind_domain(
+            requested, Derived(lambda: (domain(), incoming())), from_url,
+            menu=(domain, normalize) if bind is not None else None,
+        )
     else:
         def checkpoint(_: Any) -> Any:
             if (ready := snapshot()) is not None:
@@ -518,7 +521,7 @@ def _live_select(
 
         screen.recovery.field(saved, kind, Control(requested, control.decode, checkpoint, disabled, False))
         if bind is not None:
-            screen.runtime.constrain(requested, domain, normalize)
+            screen.runtime._bind_domain(requested, domain, normalize, menu=(domain, normalize))
     return selected
 
 

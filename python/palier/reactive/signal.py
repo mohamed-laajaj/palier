@@ -40,6 +40,10 @@ class _Pending(BaseException):
     """Suspend a formula without falling into an application's except Exception."""
 
 
+class _LiveGuardRead(BaseException):
+    """Retry an effectful structural read outside a prospective menu snapshot."""
+
+
 def _same(before: object, after: object, depth: int = 0, budget: list[int] | None = None) -> bool:
     # Never ask an array, a frame or user code to compute a truth value. An
     # explicit write of an opaque payload is a new revision, even on aliasing.
@@ -117,6 +121,17 @@ class Signal(Generic[T]):
         else:
             raise ReactiveError("Use signal() inside @derived or @view, or signal.peek() for a snapshot.")
         owner._check_source(self.owner)
+        if reader is None and (turn := owner.runtime._turn) is not None and turn.rendering is not None:
+            view = turn.guard_choices.get(turn.rendering)
+            if turn.rendering not in turn.checked_guards and (view is not None or owner._domain_rules):
+                return owner.runtime._guard_read(self, view, lambda: self._read(inputs), owner)
+        return self._read(inputs)
+
+    def _guard_stamp(self) -> tuple[int, str, object]:
+        self._pull()
+        return self.version, self.status, self._value
+
+    def _read(self, inputs: dict[Signal[Any], int]) -> T:
         self._pull()
         inputs[self] = self.version
         if self._value is _PENDING:
@@ -227,9 +242,12 @@ class Derived(Signal[T]):
         super()._release()
 
     def _pull(self) -> None:
+        turn = self.owner.runtime._turn
+        if turn is not None and turn.previewing and self.kind not in ("derived", "options"):
+            raise _LiveGuardRead
         if not self._dirty:
             return
-        if (turn := self.owner.runtime._turn) is not None:
+        if turn is not None:
             turn.remember(self)
         path = self.owner.runtime._path
         if self in path:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 import pyarrow as pa
@@ -32,7 +33,39 @@ def _as_table(obj: Any) -> pa.Table:
     return pa.table(obj)
 
 
+def _column_names(keys: Iterable[Any]) -> list[str]:
+    names = [str(key) for key in keys]
+    if len(set(names)) != len(names):
+        raise PalierError("Tables need unique column names after conversion to text.")
+    return names
+
+
+def _from_records(rows: list[dict[Any, Any]] | tuple[dict[Any, Any], ...]) -> pa.Table:
+    seen: set[tuple[str, Any]] = set()
+    out: dict[str, list[Any]] = {}
+    count = len(rows)
+    for idx, row in enumerate(rows):
+        for key, cell in row.items():
+            name = str(key)
+            # Match both the original key and the display name. In Python
+            # 1 == True, but those two keys must not borrow each other's cells.
+            if name not in out:
+                seen.add((name, key))
+                out[name] = [None] * count
+            elif (name, key) not in seen:
+                raise PalierError("Tables need unique column names after conversion to text.")
+            out[name][idx] = cell
+    return pa.table(out)
+
+
 def to_arrow(value: Any, index: bool = True) -> pa.Table:
+    table = _to_arrow(value, index)
+    if len(set(table.column_names)) != table.num_columns:
+        raise PalierError("Tables need unique column names.")
+    return table
+
+
+def _to_arrow(value: Any, index: bool = True) -> pa.Table:
     if hasattr(value, "data") and hasattr(value.data, "columns") and type(value).__name__ == "Styler":
         value = value.data
     if isinstance(value, pa.Table):
@@ -82,22 +115,11 @@ def to_arrow(value: Any, index: bool = True) -> pa.Table:
     if hasattr(value, "to_frame") and not hasattr(value, "columns"):
         value = value.to_frame()
     if isinstance(value, dict):
-        return pa.table({str(k): list(v) for k, v in value.items()})
+        names = _column_names(value)
+        return pa.table({name: list(column) for name, column in zip(names, value.values(), strict=True)})
     if isinstance(value, (list, tuple)):
         if value and all(isinstance(row, dict) for row in value):
-            # Union all keys in insertion order, keeping original raw keys for lookup.
-            cols: list[tuple[Any, str]] = []
-            seen: dict[str, Any] = {}
-            for row in value:
-                for k in row:
-                    sk = str(k)
-                    if sk not in seen:
-                        seen[sk] = k
-                        cols.append((k, sk))
-            out: dict[str, list[Any]] = {}
-            for raw_k, sk in cols:
-                out[sk] = [row[raw_k] if raw_k in row else row.get(sk) for row in value]
-            return pa.table(out)
+            return _from_records(value)
         return pa.table({"value": list(value)})
     raise PalierError(f"Cannot show a {type(value).__name__} as a table.")
 
@@ -105,8 +127,9 @@ def to_arrow(value: Any, index: bool = True) -> pa.Table:
 def _from_pandas(frame: Any, index: bool) -> pa.Table:
     import pandas as pd
 
+    columns = _column_names(frame.columns)
     if index and not isinstance(frame.index, pd.RangeIndex):
-        existing = {str(c) for c in frame.columns}
+        existing = set(columns)
         names = []
         for i, n in enumerate(frame.index.names):
             base = str(n) if n is not None else f"index{i or ''}"
@@ -115,7 +138,8 @@ def _from_pandas(frame: Any, index: bool) -> pa.Table:
                 name = f"{name}_index"
             names.append(name)
         frame = frame.set_axis(frame.index.set_names(names), axis=0).reset_index()
-    frame = frame.set_axis([str(c) for c in frame.columns], axis=1)
+        columns = _column_names(frame.columns)
+    frame = frame.set_axis(columns, axis=1)
     try:
         return pa.Table.from_pandas(frame, preserve_index=False).replace_schema_metadata()
     except (pa.ArrowInvalid, pa.ArrowTypeError):  # columns of mixed types
@@ -134,7 +158,4 @@ def ipc_buffer(table: pa.Table) -> tuple[str, pa.Buffer]:
 
 def table_view(data: Any) -> pa.Table:
     """Expose data columns only. Selections use the declared row key, never a hidden index."""
-    table = to_arrow(data, index=False)
-    if len(set(table.column_names)) != table.num_columns:
-        raise PalierError("Tables need unique column names.")
-    return table
+    return to_arrow(data, index=False)

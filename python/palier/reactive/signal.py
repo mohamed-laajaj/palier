@@ -79,7 +79,7 @@ class Signal(Generic[T]):
         self.version = 0
         self._value = value
         self._stale = False
-        self._error: tuple[Exception, Failure | None] | None = None
+        self._error: tuple[Exception, Failure | None, BaseException | None] | None = None
         self._users: set[Derived[Any]] = set()
         self._sinks: dict[int, tuple[Owner, Callable[[], None], bool]] = {}
         self._structures: dict[int, tuple[Owner, StructuralUpdate]] = {}
@@ -137,14 +137,13 @@ class Signal(Generic[T]):
 
     def _result(self) -> T:
         if self._error is not None:
-            error, incident = self._error
+            error, incident, cause = self._error
             # Raising the cached instance attaches the reader's traceback to
             # it, pinning even disposed children and their captured payloads.
             try:
                 failure = copy(error)
             except Exception:  # noqa: BLE001 - custom exceptions need not be copyable
                 failure = error
-            cause = error.__cause__  # copy() drops the reason
             if failure is error:
                 failure, cause = ReactiveError(f"Calculation {self.id} failed."), error
             raise follow(failure, incident, cause)
@@ -166,7 +165,7 @@ class Signal(Generic[T]):
         if error is None:
             self._error = None
         else:
-            self._error = (error, trace(error))
+            self._error = (error, trace(error), error.__cause__)
             BaseException.with_traceback(error, None)
         self.version += 1
         return True

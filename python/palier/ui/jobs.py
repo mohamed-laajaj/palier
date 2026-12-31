@@ -18,7 +18,7 @@ from weakref import WeakValueDictionary
 
 from ..cache import estimate_weight_bytes
 from ..dataset.parquet import ParquetPool
-from ..diagnostics import Cancelled, contain
+from ..diagnostics import Cancelled, contain, original
 from ..reactive import Runtime
 from ..user import UserContext
 from ._bigquery_usage import BigQueryUsage, JobStats
@@ -163,7 +163,7 @@ class _Loop:
             except GeneratorExit:
                 raise
             except BaseException as exc:  # noqa: BLE001 - even a failing user task must release its flight
-                result = Result(error=contain(exc), uncertain=isinstance(exc, (TimeoutError, ConnectionError)))
+                result = Result(error=contain(exc), uncertain=isinstance(original(exc), (TimeoutError, ConnectionError)))
             try:
                 flight.finish(result)
             finally:
@@ -232,7 +232,21 @@ class WorkerLoop:
         driver = self._loop
         if driver is None or driver.loop is not asyncio.get_running_loop():
             raise asyncio.CancelledError
-        return await driver.sync.call(self, func, lambda: func(**values), ctx)
+
+        def read() -> Any:
+            try:
+                return func(**values)
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
+            except BaseException as exc:
+                # A Future only stores the exception object. Another read can
+                # raise it again before the event loop picks up this result.
+                error = contain(exc)
+                if error is exc:
+                    raise
+                raise error from exc
+
+        return await driver.sync.call(self, func, read, ctx)
 
     async def sync_chat(self, handler: Callable[..., Any], produce: Callable[[], None], ctx: Context) -> None:
         driver = self._loop

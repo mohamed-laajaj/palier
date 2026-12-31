@@ -224,10 +224,13 @@ class _LoopbackProxy:
 
     def _handle(self, client: socket.socket) -> None:
         try:
-            first = client.recv(65536)
-            if not first:
-                client.close()
-                return
+            first = b""
+            while b"\r\n\r\n" not in first:
+                block = client.recv(65536)
+                if not block or len(first) + len(block) > 65536:
+                    client.close()
+                    return
+                first += block
             path = first.split(b"\r\n", 1)[0].decode("latin-1").split(" ")[1].split("?", 1)[0]
             is_ws = path.endswith("/ws")
             with self._lock:
@@ -235,6 +238,12 @@ class _LoopbackProxy:
                     client.close()
                     return
                 hdrs = dict(self.headers)
+            if hdrs and not is_ws:
+                # The injector sees one request per TCP connection. Do not let a
+                # later /session-check reuse a tunnel without the proxy headers.
+                head, body = first.split(b"\r\n\r\n", 1)
+                lines = [line for line in head.split(b"\r\n") if not line.lower().startswith(b"connection:")]
+                first = b"\r\n".join([*lines, b"Connection: close", b"", body])
             if hdrs:
                 line, rest = first.split(b"\r\n", 1)
                 first = line + b"\r\n" + b"".join(f"{k}: {v}\r\n".encode("latin-1") for k, v in hdrs.items()) + rest

@@ -118,9 +118,20 @@ units, not customers. The local Parquet file is not tracked or distributed.
 Datasets, filters and measures
 ------------------------------
 Use p.data with a path, Arrow, Polars, pandas or a signal producing a frame.
-Use where, select, sort, limit and group_by to build a plan. Reuse the same
-plan for multiple measures so the runtime can fuse compatible aggregations.
-Within a derived calculation use to_polars() for custom work.
+Declare dataset plans (where, select, sort, limit, group_by and measures)
+outside @p.derived, never inside a derived calculation. Reuse the same plan
+for multiple measures so the runtime can fuse compatible aggregations, then
+read an already declared plan inside @p.derived with to_polars() for custom work.
+
+p.data("file.csv") reads comma-separated CSVs without guessing ambiguous date
+strings. For ISO dates, semicolon separators or comma decimals, parse types
+explicitly with Polars or use Parquet:
+
+    import polars as pl
+    sales = p.data(pl.scan_csv("sales.csv", separator=";", decimal_comma=True, try_parse_dates=True))
+
+To keep automatic file reload on a typed CSV, wrap a raw p.data("sales.csv")
+in p.data(p.derived(lambda: raw.to_polars().with_columns(pl.col("date").str.to_date("%Y-%m-%d")))).
 
     sales = p.data("sales.csv")
     region = p.select("Region", sales.distinct("region"), key="region")

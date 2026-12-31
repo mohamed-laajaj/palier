@@ -368,6 +368,16 @@ Avec les colonnes du fichier de démonstration :
   de [sources] dans palier.toml, un DataFrame Pandas/Polars, une LazyFrame
   Polars ou une table Arrow. distinct renvoie une liste pour une source locale
   fixe, un signal pour un plan réactif ou un entrepôt SQL.
+• Déclarez les plans (where, select, sort, limit, group_by et mesures) hors
+  de @p.derived, jamais à l’intérieur d’un calcul dérivé ; dans @p.derived,
+  lisez un plan déjà déclaré via to_polars() ou un signal de mesure.
+• p.data("fichier.csv") lit un CSV séparé par virgules sans deviner les
+  formats de date ambigus. Pour des dates ISO, un séparateur « ; » ou des
+  décimales à virgule, prétypez explicitement avec Polars (par exemple
+  pl.scan_csv("ventes.csv", separator=";", decimal_comma=True, try_parse_dates=True))
+  ou utilisez Parquet. Pour conserver le rechargement automatique d’un CSV
+  prétypé, enveloppez raw = p.data("ventes.csv") dans
+  p.data(p.derived(lambda: raw.to_polars().with_columns(pl.col("date").str.to_date("%Y-%m-%d")))).
 • where accepte des valeurs et des signaux. p.ALL ou une sélection vide
   laisse passer toutes les lignes ; multiple=True, empty="none" permet
   d’inverser cette convention. Une liste, un ensemble ou un tuple Python

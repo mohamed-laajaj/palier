@@ -146,3 +146,61 @@ def test_control_eof_does_not_wait_for_a_peer_that_stopped_reading(tmp_path):
             assert process.wait(timeout=5) == 0
         finally:
             process.kill()
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_app_print_reaches_stderr_before_worker_exit(tmp_path, isolated):
+    import json
+    import select
+
+    app = tmp_path / "main.py"
+    app.write_text(
+        'import palier as p\nprint("LIVE_STDOUT_LINE")\np.text("ready")\n',
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    env.update(
+        PYTHONPATH=str(ROOT / "python"),
+        PALIER_ISOLATE_SESSIONS="1" if isolated else "0",
+        PALIER_WORKER_HELLO="0",
+        PALIER_WATCH="0",
+    )
+    with subprocess.Popen(
+        [sys.executable, "-B", "-m", "palier.worker", str(app)],
+        cwd=tmp_path,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as proc:
+        try:
+            Pipe(proc.stdin).send({"type": "open", "sid": "s1"})
+            frames = []
+            while True:
+                header = proc.stdout.read(HEADER.size)
+                assert len(header) == HEADER.size
+                jlen, blen = HEADER.unpack(header)
+                payload = json.loads(proc.stdout.read(jlen).decode("utf-8"))
+                if blen:
+                    proc.stdout.read(blen)
+                frames.append(payload)
+                if payload.get("op") == "run" and payload.get("busy") is False:
+                    break
+            assert any(f.get("kind") == "text" and f["props"]["body"] == "ready" for f in frames)
+            # Without closing stdin (worker still running), print() must arrive on stderr.
+            captured = []
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and "LIVE_STDOUT_LINE" not in "".join(captured):
+                ready, _, _ = select.select([proc.stderr], [], [], 0.05)
+                if ready:
+                    chunk = os.read(proc.stderr.fileno(), 4096)
+                    if chunk:
+                        captured.append(chunk.decode("utf-8", "replace"))
+            assert "LIVE_STDOUT_LINE" in "".join(captured)
+            assert proc.poll() is None
+            proc.stdin.close()
+            assert proc.wait(timeout=5) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()

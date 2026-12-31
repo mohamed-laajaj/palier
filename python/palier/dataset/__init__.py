@@ -5,12 +5,20 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
+from datetime import date, datetime
+from decimal import (
+    MAX_EMAX,
+    MIN_EMIN,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    InvalidOperation,
+)
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from ..reactive import Derived, Signal
+from ..reactive import Derived, ReactiveError, Signal
 from ..reactive.owner import current_owner, evaluating, mounting
 from ..reactive.signal import structural_reads
 from ..tables import to_arrow
@@ -93,8 +101,44 @@ def _condition(condition: Any) -> Any:
     return tuple(value) if isinstance(value, (tuple, list, set, frozenset)) else value
 
 
-def _predicate(field: Any, value: Any, dtype: Any = None) -> Any:
+def _is_temporal(value: Any) -> bool:
+    if isinstance(value, (date, datetime)):
+        return True
+    if isinstance(value, Predicate):
+        return any(isinstance(arg, (date, datetime)) for arg in value.args)
+    if isinstance(value, tuple):
+        return any(isinstance(item, (date, datetime)) for item in value)
+    return False
+
+
+def _csv_separator_hint(schema: Any) -> str:
+    names = list(schema.names())
+    if len(names) == 1 and ";" in names[0]:
+        return (
+            " The CSV header was read as a single column containing ';'. "
+            "Load it explicitly with Polars (for example "
+            "pl.scan_csv(..., separator=';', decimal_comma=True, try_parse_dates=True)) "
+            "or convert it to Parquet."
+        )
+    return ""
+
+
+def _check_plan_context(operation: str) -> None:
+    if evaluating.get() is not None:
+        raise ReactiveError(
+            f"Cannot build a dataset plan ({operation}) inside @p.derived. "
+            f"Declare the plan outside @p.derived, then read it inside with .to_polars() or a measure signal."
+        )
+
+
+def _predicate(field: Any, value: Any, dtype: Any = None, *, column: str = "") -> Any:
     pl = _polars()
+    if dtype is not None and dtype == pl.String and _is_temporal(value):
+        raise ValueError(
+            f"Column {column!r} is text (String), not a date/datetime, so it cannot be filtered with a date value. "
+            f"Parse dates explicitly with Polars (for example pl.scan_csv(..., try_parse_dates=True) or "
+            f"pl.col({column!r}).str.to_date(...)) or use a typed Parquet file."
+        )
     if value is ALL:
         return pl.lit(True)
     if value is NULL or value is None:
@@ -142,7 +186,7 @@ def _expression(measure: Measure, schema: Any) -> Any:
     if measure.column is None:
         return pl.len().cast(pl.Int64)
     if measure.column not in schema:
-        raise ValueError(f"Unknown column {measure.column!r}.")
+        raise ValueError(f"Unknown column {measure.column!r}.{_csv_separator_hint(schema)}")
     field = pl.col(measure.column)
     # A perfectly ordinary ledger of Int32 cents can overflow before display.
     if measure.operation == "sum" and schema[measure.column] in (pl.Int32, pl.UInt32):
@@ -294,9 +338,11 @@ class Analytics:
 class Dataset(Analytics):
     """Session-local graph, with shared storage for identical Parquet row plans."""
 
-    def __init__(self, build: Callable[[], Plan], *, dynamic: bool = False) -> None:
+    def __init__(self, build: Callable[[], Plan], *, dynamic: bool = False, csv: bool = False) -> None:
+        _check_plan_context("p.data")
         self._build = build
         self._dynamic = dynamic
+        self._csv = csv
         self._work = current_owner().runtime.work
         self._row_readers = 0
         self._filter: tuple[Dataset, Callable[[Plan], Plan]] | None = None
@@ -384,11 +430,32 @@ class Dataset(Analytics):
         self._work.plans += 1
         if scan:
             self._work.scans += 1
-        return plan.collect()
+        pl = _polars()
+        try:
+            return plan.collect()
+        except pl.exceptions.ComputeError as exc:
+            if self._csv:
+                raise ValueError(
+                    "Could not parse CSV with default comma-separated settings. "
+                    "For semicolon-delimited files, comma decimals or dates, load explicitly with Polars "
+                    "(for example pl.scan_csv(..., separator=';', decimal_comma=True, try_parse_dates=True)) "
+                    "or use a typed Parquet file."
+                ) from exc
+            raise
+        except pl.exceptions.ColumnNotFoundError as exc:
+            if self._csv:
+                try:
+                    hint = _csv_separator_hint(plan.collect_schema())
+                except Exception:  # noqa: BLE001 - best-effort schema hint only
+                    hint = ""
+                if hint:
+                    raise ValueError(f"{exc}{hint}") from exc
+            raise
 
-    def _step(self, transform: Callable[[Plan], Plan]) -> Dataset:
+    def _step(self, transform: Callable[[Plan], Plan], *, operation: str = "dataset") -> Dataset:
+        _check_plan_context(operation)
         current_owner()._check_source(self.frame.owner)
-        child = Dataset(lambda: transform(self._input()), dynamic=self._dynamic)
+        child = Dataset(lambda: transform(self._input()), dynamic=self._dynamic, csv=self._csv)
         child.filter_inputs = self.filter_inputs
         return child
 
@@ -409,9 +476,13 @@ class Dataset(Analytics):
         def apply(plan: Plan) -> Plan:
             for column, condition in filters.items():
                 value = _condition(condition)
-                need_dtype = (isinstance(value, tuple) and bool(value)) or type(value) in (float, int, Decimal)
+                need_dtype = (
+                    (isinstance(value, tuple) and bool(value))
+                    or type(value) in (float, int, Decimal)
+                    or _is_temporal(value)
+                )
                 dtype = plan.lazy.collect_schema().get(column) if need_dtype else None
-                lazy = plan.lazy.filter(_predicate(_polars().col(column), value, dtype))
+                lazy = plan.lazy.filter(_predicate(_polars().col(column), value, dtype, column=column))
                 # Preserve Parquet sharing for resolved comparison operands.
                 # A range and an IN tuple must never share the same row plan.
                 if isinstance(value, Predicate):
@@ -420,7 +491,7 @@ class Dataset(Analytics):
                     plan = plan.step(lazy, "where", column, value)
             return plan
 
-        filtered = self._step(apply)
+        filtered = self._step(apply, operation="where")
         filtered.filter_inputs = self._filtered_by(filters)
         filtered._dynamic |= any(isinstance(v, (Signal, Predicate)) for v in filters.values())
         filtered._filter = self, apply
@@ -437,29 +508,31 @@ class Dataset(Analytics):
             exprs = [compile_expr(v, pl=pl, schema=schema, signature=signature).alias(k) for k, v in named.items()]
             return plan.step(plan.lazy.with_columns(exprs), "with_columns", tuple(named), tuple(signature))
 
-        result = self._step(apply)
+        result = self._step(apply, operation="with_columns")
         result._dynamic = True
         return result
 
     def select(self, *columns: str) -> Dataset:
-        return self._step(lambda plan: plan.step(plan.lazy.select(*columns), "select", columns))
+        return self._step(lambda plan: plan.step(plan.lazy.select(*columns), "select", columns), operation="select")
 
     def sort(self, *columns: str, descending: bool = False, nulls_last: bool = True) -> Dataset:
         def ordered(plan: Plan) -> Plan:
             lazy = plan.lazy.sort(*columns, descending=descending, nulls_last=nulls_last)
             return plan.step(lazy, "sort", columns, descending, nulls_last)
 
-        return self._step(ordered)
+        return self._step(ordered, operation="sort")
 
     def limit(self, rows: int) -> Dataset:
         if type(rows) is not int or rows < 0:
             raise ValueError("limit requires a non-negative integer.")
-        return self._step(lambda plan: plan.step(plan.lazy.limit(rows), "limit", rows))
+        return self._step(lambda plan: plan.step(plan.lazy.limit(rows), "limit", rows), operation="limit")
 
     def group_by(self, *columns: str) -> Groups:
+        _check_plan_context("group_by")
         return Groups(self, columns)
 
     def _aggregate(self, measure: Measure) -> Derived[Any]:
+        _check_plan_context(measure.operation)
         owner = current_owner()
         owner._check_source(self.frame.owner)
         # Later or shorter-lived declarations cannot change a published batch.
@@ -488,7 +561,7 @@ class Groups:
             expressions = [_expression(spec, schema).alias(name) for name, spec in named.items()]
             return plan.step(plan.lazy.group_by(*self.columns, maintain_order=True).agg(expressions))
 
-        return self.dataset._step(grouped)
+        return self.dataset._step(grouped, operation="group_by")
 
 
 def local(
@@ -509,7 +582,7 @@ def local(
                 return Plan(plan, True, parquet, path)
             return Plan(plan, True)
 
-        return Dataset(scan)
+        return Dataset(scan, csv=source.suffix.lower() == ".csv")
 
     def lazy(value: Any) -> Any:
         if isinstance(value, pl.LazyFrame):

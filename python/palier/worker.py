@@ -918,6 +918,8 @@ def main() -> None:
         with open(os.devnull, "rb") as empty:
             os.dup2(empty.fileno(), 0)
         os.dup2(2, 1)  # Whatever the app prints goes to the console.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(line_buffering=True)
         _serve(path, source, Pipe(target), supervised=supervised)
 
 

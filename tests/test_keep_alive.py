@@ -391,6 +391,7 @@ def test_async_query_stream_and_command_with_keep_alive(mount, monkeypatch):
         stream_cancels=0,
         q_release=None,
         q_entered=threading.Event(),
+        stream_restarted=threading.Event(),
         cmd_release=None,
         cmd_entered=threading.Event(),
     )
@@ -412,6 +413,8 @@ def test_async_query_stream_and_command_with_keep_alive(mount, monkeypatch):
             @p.stream(inputs={"n": n})
             async def ticker(n):
                 gate.stream_starts += 1
+                if gate.stream_starts == 2:
+                    gate.stream_restarted.set()
                 try:
                     yield f"tick:{n}"
                     await asyncio.Event().wait()
@@ -469,6 +472,7 @@ def test_async_query_stream_and_command_with_keep_alive(mount, monkeypatch):
     update(app, page=0)
     assert latest(ops, "cmd_out")["value"] == "saved-ok"
     assert gate.q_entered.wait(2)
+    assert gate.stream_restarted.wait(2)
     assert gate.starts == 2 and gate.stream_starts == 2
 
     # Leave P1 while slow_q #2 is still IN FLIGHT -> cancels in-flight query cleanly!

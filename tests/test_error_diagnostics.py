@@ -571,6 +571,19 @@ def test_frozen_cause_keeps_diagnostics_but_not_the_providers_locals(monkeypatch
             cause = failed.value.__cause__
             assert isinstance(cause, LookupError) and cause.args == ("unavailable",)
             assert "in provider" in trace(failed.value).detail
+
+            @p.derived
+            def invoice():
+                try:
+                    return quote()
+                except ValueError as exc:
+                    raise RuntimeError("no price") from exc
+
+            with pytest.raises(RuntimeError) as translated:
+                invoice.peek()
+            detail = trace(translated.value).detail
+            assert detail.count("in provider") == 1
+            assert "in invoice" in detail
             gc.collect()
             assert refs[0]() is None
             assert cause.__traceback__ is None

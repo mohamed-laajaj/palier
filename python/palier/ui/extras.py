@@ -128,12 +128,6 @@ def upload(
     return state
 
 
-def _module(content: bytes) -> str:
-    name = hashlib.sha256(content).hexdigest()
-    current().assets[name] = content
-    return name
-
-
 def component(
     js: str | Path,
     *,
@@ -149,6 +143,8 @@ def component(
         raise ValueError("Expected a trusted JS module inside the application.")
     screen.watch_file(path)
     state = State[Any](None)
+    content = path.read_bytes()
+    ref = hashlib.sha256(content).hexdigest()
 
     def decode(raw: Any) -> Any:
         if len(json.dumps(raw)) > 65536:
@@ -163,12 +159,14 @@ def component(
 
     screen.element(
         "component",
-        {"ref": _module(path.read_bytes()), "data": props, "replayable": False},
+        {"ref": ref, "data": props, "replayable": False},
         key=key,
         span=span,
         control=Control(state, decode, lambda v: v, False, False),
         render=render,
+        asset=ref,
     )
+    screen.assets[ref] = content
     return state
 
 
@@ -185,8 +183,8 @@ def plotly(
 ) -> None:
     """Load Plotly from the installed Python package, never a CDN or user-supplied script."""
     from plotly.io import to_json
+    screen = current()
     ref, content = _plotly_asset()
-    current().assets[ref] = content
 
     def render(fields: Props) -> Props:
         # Graph objects are already validated at construction; validate=False
@@ -199,10 +197,12 @@ def plotly(
         fields["height"] = (layout.get("height") if isinstance(layout, dict) else None) or height
         return fields
 
-    current().element(
+    screen.element(
         "plotly",
         {"ref": ref, "figure": fig, "height": height},
         span=span,
         key=key,
         render=render,
+        asset=ref,
     )
+    screen.assets[ref] = content

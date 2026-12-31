@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
-use crate::frames::{UserInfo, extract_ref};
+use crate::frames::{UserInfo, extract_asset_ref, extract_ref};
 use crate::tables::Table;
 
 const BACKLOG: usize = 1024;
@@ -44,8 +44,16 @@ pub struct Asset {
 struct StoredElement {
     /// Pre-serialized element JSON object (for instant snapshot assembly).
     json: Arc<str>,
-    /// Optional table/asset content hash referenced by this element.
+    /// Optional table/remote content hash referenced by this element.
     blob_ref: Option<String>,
+    /// Optional asset hash owned by this element (kept across spinner/error states).
+    asset_ref: Option<String>,
+}
+
+#[derive(Default)]
+struct Retiring {
+    tables: HashSet<String>,
+    assets: HashSet<String>,
 }
 
 /// Native workers publish a coherent view at the end of a pass. While a
@@ -66,7 +74,7 @@ pub struct Session {
     pub chat: Arc<crate::chat::ChatBus>,
     pending: Option<PendingView>,
     // Release only after the entire native diff: names may move between elements.
-    retiring: Option<HashSet<String>>,
+    retiring: Option<Retiring>,
     pub owner_user_id: Option<String>,
     pub opened: OpenContext,
     checkpoint: Option<Box<RawValue>>,
@@ -351,6 +359,10 @@ impl Session {
             return;
         }
         let blob_ref = extract_ref(&kind, &props);
+        let mut asset_ref = extract_asset_ref(&kind, &props);
+        if asset_ref.is_none() && matches!(kind.as_str(), "spinner" | "error") {
+            asset_ref = self.elements.get(&id).and_then(|el| el.asset_ref.clone());
+        }
         let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
         let parent_json = serde_json::to_string(&parent).unwrap_or_else(|_| "\"main\"".into());
         let kind_json = serde_json::to_string(&kind).unwrap_or_else(|_| "\"text\"".into());
@@ -376,7 +388,7 @@ impl Session {
         let elem_json: Arc<str> = format!("{{{fields}}}").into();
         let wire_json: Arc<str> = format!(r#"{{"op":"set",{fields}}}"#).into();
 
-        let previous = self.elements.insert(id, StoredElement { json: elem_json, blob_ref });
+        let previous = self.elements.insert(id, StoredElement { json: elem_json, blob_ref, asset_ref });
         self.release_replaced(previous);
         self.publish_view(wire_json);
     }
@@ -409,14 +421,19 @@ impl Session {
         let mut seen = HashSet::new();
         let mut last_page = false;
         let mut last_query = false;
-        let mut retiring = HashSet::new();
+        let mut retiring = Retiring::default();
         let mut edits = Vec::new();
         for edit in batch.edits.into_iter().rev() {
             let keep = match &edit {
                 ViewEdit::Set(id, _, _, kind, _, props) => {
                     let keep = seen.insert(id.clone());
-                    if !keep && let Some(name) = extract_ref(kind, props) {
-                        retiring.insert(name);
+                    if !keep {
+                        if let Some(name) = extract_ref(kind, props) {
+                            retiring.tables.insert(name);
+                        }
+                        if let Some(name) = extract_asset_ref(kind, props) {
+                            retiring.assets.insert(name);
+                        }
                     }
                     keep
                 }
@@ -436,14 +453,22 @@ impl Session {
                 ViewEdit::Query(params) => self.set_query(params),
             }
         }
-        if let Some(mut names) = self.retiring.take() {
-            if names.is_empty() { return; }
-            for name in self.elements.values().filter_map(|e| e.blob_ref.as_ref()) {
-                names.remove(name);
+        if let Some(mut retiring) = self.retiring.take() {
+            if !retiring.tables.is_empty() {
+                for name in self.elements.values().filter_map(|e| e.blob_ref.as_ref()) {
+                    retiring.tables.remove(name);
+                }
+                for name in retiring.tables {
+                    self.tables.remove(&name);
+                }
             }
-            for name in names {
-                self.tables.remove(&name);
-                self.assets.remove(&name);
+            if !retiring.assets.is_empty() {
+                for name in self.elements.values().filter_map(|e| e.asset_ref.as_ref()) {
+                    retiring.assets.remove(name);
+                }
+                for name in retiring.assets {
+                    self.assets.remove(&name);
+                }
             }
         }
     }
@@ -554,14 +579,20 @@ impl Session {
     /// Only the replaced reference can have become unused. An unrelated blob
     /// may already be in the session while its first `set` is still in transit.
     fn release_replaced(&mut self, previous: Option<StoredElement>) {
-        let Some(name) = previous.and_then(|el| el.blob_ref) else { return };
-        if let Some(names) = self.retiring.as_mut() {
-            names.insert(name);
-            return;
+        let Some(previous) = previous else { return };
+        if let Some(name) = previous.blob_ref {
+            if let Some(retiring) = self.retiring.as_mut() {
+                retiring.tables.insert(name);
+            } else if !self.elements.values().any(|e| e.blob_ref.as_ref() == Some(&name)) {
+                self.tables.remove(&name);
+            }
         }
-        if !self.elements.values().any(|e| e.blob_ref.as_ref() == Some(&name)) {
-            self.tables.remove(&name);
-            self.assets.remove(&name);
+        if let Some(name) = previous.asset_ref {
+            if let Some(retiring) = self.retiring.as_mut() {
+                retiring.assets.insert(name);
+            } else if !self.elements.values().any(|e| e.asset_ref.as_ref() == Some(&name)) {
+                self.assets.remove(&name);
+            }
         }
     }
 
@@ -795,5 +826,105 @@ mod tests {
         session.add_upload_file("f42".into(), p.clone());
         assert_eq!(session.remove_upload_file("f42"), Some(p));
         assert_eq!(session.remove_upload_file("f42"), None);
+    }
+
+    #[test]
+    fn transient_spinner_and_error_retain_assets_until_last_owner_unmounts() {
+        let mut session = Session::new();
+        let event = |busy: bool, cancelled: bool| json!({"native":{"v":1},"busy":busy,"cancelled":cancelled})
+            .as_object().unwrap().clone();
+        let js = || Arc::new(Asset {
+            mime: "text/javascript".into(), filename: None, data: b"export function mount(){}".to_vec(),
+        });
+
+        // 1. Wait -> success -> wait -> success -> error -> success (single holder, native commits).
+        session.add_asset("m1".into(), js());
+        session.set_run(event(true, false));
+        session.set("k:a".into(), "main".into(), raw("[0]"), "spinner".into(), false,
+            raw(r#"{"body":"Loading","target":"component","asset_ref":"m1"}"#));
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set("k:a".into(), "main".into(), raw("[0]"), "component".into(), true,
+            raw(r#"{"ref":"m1","data":{"v":1}}"#));
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set("k:a".into(), "main".into(), raw("[0]"), "spinner".into(), false,
+            raw(r#"{"body":"Loading","target":"component","asset_ref":"m1"}"#));
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set("k:a".into(), "main".into(), raw("[0]"), "component".into(), true,
+            raw(r#"{"ref":"m1","data":{"v":2}}"#));
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.set("k:a".into(), "main".into(), raw("[0]"), "error".into(), false,
+            raw(r#"{"body":"Failed","asset_ref":"m1"}"#));
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        // 2. Shared asset: second holder arrives, first is deleted while second is pending/errored,
+        //    then last holder is deleted and the asset is freed.
+        session.set_run(event(true, false));
+        session.set("k:b".into(), "main".into(), raw("[1]"), "spinner".into(), false,
+            raw(r#"{"body":"Loading","target":"component","asset_ref":"m1"}"#));
+        session.delete("k:a");
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_some());
+
+        session.set_run(event(true, false));
+        session.delete("k:b");
+        session.set_run(event(false, false));
+        assert!(session.asset("m1").is_none());
+
+        // 3. Initial spinner unmounted before first success frees the asset (no leak).
+        session.add_asset("early".into(), js());
+        session.set_run(event(true, false));
+        session.set("k:early".into(), "main".into(), raw("[2]"), "spinner".into(), false,
+            raw(r#"{"body":"Loading","target":"plotly","asset_ref":"early"}"#));
+        session.set_run(event(false, false));
+        assert!(session.asset("early").is_some());
+        session.set_run(event(true, false));
+        session.delete("k:early");
+        session.set_run(event(false, false));
+        assert!(session.asset("early").is_none());
+
+        // 4. Cancelled pass followed by deletion frees the abandoned asset.
+        session.add_asset("abandoned".into(), js());
+        session.set_run(event(true, false));
+        session.set("k:tmp".into(), "main".into(), raw("[3]"), "spinner".into(), false,
+            raw(r#"{"body":"Loading","target":"plotly","asset_ref":"abandoned"}"#));
+        session.set_run(event(false, true));
+        session.set_run(event(true, false));
+        session.delete("k:tmp");
+        session.set_run(event(false, false));
+        assert!(session.asset("abandoned").is_none());
+
+        // 5. Tables (dataframe) do not acquire asset_ref and are not retained across spinner/error.
+        session.set("k:tbl".into(), "main".into(), raw("[4]"), "dataframe".into(), false,
+            raw(r#"{"ref":"tbl1"}"#));
+        assert_eq!(session.elements["k:tbl"].blob_ref.as_deref(), Some("tbl1"));
+        assert!(session.elements["k:tbl"].asset_ref.is_none());
+        session.set("k:tbl".into(), "main".into(), raw("[4]"), "spinner".into(), false,
+            raw(r#"{"body":"Loading","target":"dataframe"}"#));
+        assert!(session.elements["k:tbl"].blob_ref.is_none());
+        assert!(session.elements["k:tbl"].asset_ref.is_none());
+
+        // 6. Fallback: replacing an asset element with a plain spinner (no asset_ref field)
+        //    still keeps the asset until the element is deleted or replaced by another kind.
+        session.add_asset("fb".into(), js());
+        session.set("k:fb".into(), "main".into(), raw("[5]"), "plotly".into(), false,
+            raw(r#"{"ref":"fb"}"#));
+        session.set("k:fb".into(), "main".into(), raw("[5]"), "spinner".into(), false,
+            raw(r#"{"body":"Loading","target":"plotly"}"#));
+        assert!(session.asset("fb").is_some());
+        session.delete("k:fb");
+        assert!(session.asset("fb").is_none());
     }
 }

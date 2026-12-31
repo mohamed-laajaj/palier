@@ -542,3 +542,58 @@ def test_plotly_keep_alive_and_html_export_stays_single_page(tmp_path, mount, mo
     assert not stats["warnings"]
     assert "ONLY_B" in doc and "ONLY_A" not in doc
     assert doc.count('application/json" data-plotly-figure>') == 1
+
+
+def test_plotly_keep_alive_async_resume_and_parent_unmount_release_asset(mount):
+    pytest.importorskip("plotly")
+    app, ops = mount("""
+        import asyncio
+        import palier as p
+
+        show = p.toggle("Show", True, key="show")
+        zone = p.select("Zone", ["North", "South"], key="zone")
+
+        @p.view
+        def shell():
+            if show():
+                tab_a, tab_b = p.tabs(["A", "B"], lazy=True, keep_alive=True, key="tabs")
+
+                @tab_a
+                def page_a():
+                    @p.query(inputs={"zone": zone})
+                    async def load(zone):
+                        await asyncio.sleep(0.01)
+                        return 10 if zone == "North" else 20
+
+                    p.plotly(
+                        p.derived(lambda: {"data": [{"type": "bar", "x": [zone()], "y": [load()]}]}),
+                        key="plot_a",
+                    )
+
+                @tab_b
+                def page_b():
+                    p.text("Page B")
+    """)
+    asset_ops = [op for op in ops if op["op"] == "asset"]
+    assert len(asset_ops) == 1
+    ref = asset_ops[0]["ref"]
+    app.settle()
+    assert latest(ops, "plot_a")["ref"] == ref
+
+    # Leave A, change shared filter, return to A: transitions through spinner with asset_ref
+    # and never re-transfers the Plotly asset bundle.
+    ops.clear()
+    update(app, tabs=1)
+    update(app, zone="South")
+    update(app, tabs=0)
+    spinner = next(op for op in ops if op.get("id") == "k:plot_a" and op["kind"] == "spinner")
+    assert spinner["props"]["asset_ref"] == ref
+    app.settle()
+    assert latest(ops, "plot_a")["ref"] == ref
+    assert not any(op["op"] == "asset" for op in ops)
+
+    # Unmounting parent view removes the last owner cleanly.
+    ops.clear()
+    update(app, show=False)
+    assert any(op["op"] == "del" and op["id"] == "k:plot_a" for op in ops)
+    assert not app.screen._element_assets

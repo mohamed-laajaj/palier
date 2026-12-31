@@ -95,6 +95,7 @@ class Screen:
         self.submits: dict[str, tuple[str, Any]] = {}
         self.uploads: dict[str, Callable[[str, UploadedFile], None]] = {}
         self.assets: dict[str, bytes] = {}
+        self._element_assets: dict[str, str] = {}
         self.commands: dict[str, Callable[[str], Callable[[], None]]] = {}
         self.bindings: dict[State[Any], list[tuple[Owner, Callable[[Any], Any]]]] = {}
         self.bound_defaults: list[Control] = []
@@ -198,6 +199,7 @@ class Screen:
         self._retire(self._tables.pop(ident, ""))
         self.renew.pop(ident, None)
         self.table_roots.pop(ident, None)
+        self._element_assets.pop(ident, None)
         self.commands.pop(ident, None)
         self.forms.pop(ident, None)
         self.submits.pop(ident, None)
@@ -227,6 +229,7 @@ class Screen:
         action: bool = False,
         render: Callable[[Props], Props] | None = None,
         filter_inputs: frozenset[int] = frozenset(),
+        asset: str | None = None,
     ) -> str:
         order = self.reserve()
         if key is not None and (not isinstance(key, str) or not key.strip()):
@@ -244,6 +247,8 @@ class Screen:
         if ident in self.ids:
             raise ValueError(f"Duplicate key: {key!r}.")
         self.ids.add(ident)
+        if asset is not None:
+            self._element_assets[ident] = asset
         if owner is not None:
             self.owners[ident] = owner
         if self.prefix and owner is not None:
@@ -291,6 +296,8 @@ class Screen:
                     label = props.get("label", props.get("title"))
                     if isinstance(label, str):
                         result["label"] = label
+                    if asset is not None:
+                        result["asset_ref"] = asset
                     op = {**base, "kind": "spinner", "widget": False, "props": result}
                 else:
                     values = {**props, **{k: signal.peek() for k, signal in sources.items()}}
@@ -307,6 +314,8 @@ class Screen:
             except Exception as exc:  # noqa: BLE001 - a bad formula replaces only its own leaf
                 report(exc, ident, shown=place)
                 result = {"body": public_message(exc, french=self.french)}
+                if asset is not None:
+                    result["asset_ref"] = asset
                 op = {**base, "kind": "error", "widget": False, "props": result}
             if span is not None:
                 result["span"] = span
@@ -333,8 +342,10 @@ class Screen:
     def changes(self) -> Iterator[Props]:
         yield from self.notices
         self.notices.clear()
+        live_assets = set(self._element_assets.values())
         for name, content in self.assets.items():
-            yield {"op": "asset", "ref": name, "mime": "text/javascript", "blob": content}
+            if name in live_assets:
+                yield {"op": "asset", "ref": name, "mime": "text/javascript", "blob": content}
         self.assets.clear()
         for ident in self._removed:
             yield {"op": "del", "id": ident}
@@ -424,3 +435,5 @@ class Screen:
         self._published.clear()
         self._removed.clear()
         self.table_roots.clear()
+        self._element_assets.clear()
+        self.assets.clear()

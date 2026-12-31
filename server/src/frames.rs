@@ -249,16 +249,30 @@ fn parse_worker_frame(bytes: &[u8]) -> io::Result<FromWorker> {
 struct RefOnly<'a> {
     #[serde(rename = "ref")]
     r: Option<&'a str>,
+    asset_ref: Option<&'a str>,
 }
 
-/// Extract `props.ref` without parsing the rest of `props`.
+/// Extract a table reference without parsing unrelated element props.
 pub fn extract_ref(kind: &str, props: &RawValue) -> Option<String> {
-    if !matches!(kind, "dataframe" | "data_editor" | "component" | "plotly" | "chart" | "download_button" | "image" | "logo") {
+    if !matches!(kind, "dataframe" | "data_editor" | "chart") {
         return None;
     }
     serde_json::from_str::<RefOnly<'_>>(props.get())
         .ok()
         .and_then(|found| found.r.map(str::to_owned))
+}
+
+/// Extract the session asset reference owned by an element, including across
+/// transient `spinner` or `error` placeholders for that same element.
+pub fn extract_asset_ref(kind: &str, props: &RawValue) -> Option<String> {
+    if !matches!(kind, "component" | "plotly" | "download_button" | "image" | "logo" | "spinner" | "error") {
+        return None;
+    }
+    let found = serde_json::from_str::<RefOnly<'_>>(props.get()).ok()?;
+    match kind {
+        "spinner" | "error" => found.asset_ref.map(str::to_owned),
+        _ => found.r.or(found.asset_ref).map(str::to_owned),
+    }
 }
 
 pub async fn write<W: AsyncWrite + Unpin>(out: &mut W, message: &ToWorker<'_>) -> io::Result<()> {
@@ -513,5 +527,24 @@ mod tests {
             let err = read(&mut truncated.as_slice()).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
+    }
+
+    #[test]
+    fn extracts_asset_ref_for_assets_and_placeholders_only() {
+        let raw = |s: &str| RawValue::from_string(s.into()).unwrap();
+        assert_eq!(extract_asset_ref("component", &raw(r#"{"ref":"a1"}"#)).as_deref(), Some("a1"));
+        assert_eq!(extract_ref("plotly", &raw(r#"{"ref":"p1"}"#)), None);
+        assert_eq!(extract_asset_ref("plotly", &raw(r#"{"ref":"p1"}"#)).as_deref(), Some("p1"));
+        assert_eq!(
+            extract_asset_ref("spinner", &raw(r#"{"body":"Loading","target":"plotly","asset_ref":"p1"}"#)).as_deref(),
+            Some("p1"),
+        );
+        assert_eq!(
+            extract_asset_ref("error", &raw(r#"{"body":"Err","asset_ref":"a1"}"#)).as_deref(),
+            Some("a1"),
+        );
+        assert_eq!(extract_asset_ref("spinner", &raw(r#"{"body":"Loading","ref":"t1"}"#)), None);
+        assert_eq!(extract_asset_ref("error", &raw(r#"{"body":"Err","ref":"t1"}"#)), None);
+        assert_eq!(extract_asset_ref("dataframe", &raw(r#"{"ref":"t1","asset_ref":"a1"}"#)), None);
     }
 }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from decimal import Decimal, Inexact, localcontext
+from decimal import Decimal, DefaultContext, Inexact, Rounded, localcontext
 from typing import Any
 
 import palier as p
@@ -171,6 +171,26 @@ def test_numpy_object_mixed_fallback_preserves_nulls_and_non_scalars() -> None:
     assert col.null_count == 3
     assert col.is_null().to_pylist() == [False, False, True, True, True, False, False, False]
     assert col.to_pylist() == ["1", "A2", None, None, None, "None", "nan", "[1, 2]"]
+
+
+def test_pandas_markers_in_a_numpy_object_column_are_not_text() -> None:
+    np, pd = pytest.importorskip("numpy"), pytest.importorskip("pandas")
+    values = np.array([1, pd.NA, pd.NaT, "<NA>", "NaT"], dtype=object)
+    assert to_arrow(values, index=False)["0"].to_pylist() == ["1", None, None, "<NA>", "NaT"]
+
+
+def test_decimal_keys_are_independent_of_process_defaults(monkeypatch) -> None:
+    pl = pytest.importorskip("polars")
+    maximum = Decimal("9999999999.99")
+    df = pl.DataFrame({"id": [1, 2], "amount": [Decimal("2.00"), maximum]},
+                      schema_overrides={"amount": pl.Decimal(12, 2)})
+    with Runtime().mount():
+        ds = p.data(df)
+        monkeypatch.setattr(DefaultContext, "Emax", 8)
+        monkeypatch.setitem(DefaultContext.traps, Inexact, True)
+        monkeypatch.setitem(DefaultContext.traps, Rounded, True)
+        assert ds.where(amount=maximum).to_polars()["id"].to_list() == [2]
+        assert ds.where(amount=(Decimal("2.000"), Decimal("2.005"))).to_polars()["id"].to_list() == [1]
 
 
 @pytest.mark.parametrize("backend", ["polars", "duckdb"])

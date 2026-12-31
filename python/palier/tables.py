@@ -23,6 +23,11 @@ def _is_missing(value: Any, pd: Any = None) -> bool:
         return value.is_nan()
     if pd is not None:
         return bool(pd.api.types.is_scalar(value) and pd.isna(value))
+    if type(value).__module__.startswith("pandas."):
+        # A NumPy object column can carry pandas sentinels as well as text.
+        import pandas
+
+        return value is pandas.NA or value is pandas.NaT
     if type(value).__module__.startswith("numpy") and getattr(value, "ndim", 0) == 0:
         import numpy as np
 

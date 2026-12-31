@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from decimal import Context, Decimal, InvalidOperation
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, Context, Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -53,7 +53,9 @@ def _exact_decimal_choices(choices: list[Any], dtype: Any) -> list[Decimal]:
     """Filter and rescale numeric constants without rounding finer scales or overflowing Decimal128."""
     # Use the column's precision, not the caller's arithmetic context (which
     # can be narrower, or trap Inexact). Never round a key to another key.
-    ctx = Context(prec=dtype.precision or 38)
+    # Unspecified fields would inherit the process-wide DefaultContext.
+    ctx = Context(prec=dtype.precision or 38, rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX,
+                  capitals=1, clamp=0, flags=[], traps=[InvalidOperation])
     quantum = Decimal((0, (1,), -dtype.scale))
     exact: dict[Decimal, None] = {}
     for value in choices:

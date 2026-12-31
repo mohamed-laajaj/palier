@@ -33,7 +33,7 @@ def test_wheel_installs_with_binary_api_and_theme(tmp_path):
     source.mkdir()
     for path in ["python/palier", "server/web", "assets/studio", "brand"]:
         shutil.copytree(root / path, source / path, ignore=shutil.ignore_patterns("__pycache__"))
-    for path in ["LICENSE", "hatch_build.py"]:
+    for path in ["LICENSE", "hatch_build.py", "server/Cargo.lock"]:
         shutil.copyfile(root / path, source / path)
     # No package description is needed to exercise binary installation.
     metadata = (root / "pyproject.toml").read_text()

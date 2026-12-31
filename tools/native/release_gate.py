@@ -12,13 +12,16 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+PRECHECK_SCHEMA = "palier-release-precheck/v1"
 MANIFEST_SCHEMA = "palier-release-manifest/v1"
+PROMOTION_SCHEMA = "palier-release-promotion/v1"
 REQUIRED_RUNNERS = ("Linux", "macOS", "Windows")
 RUNNER_EXPECTED_SLOTS = {
     "Linux": ("manylinux", "source"),
     "macOS": ("macosx",),
     "Windows": ("win_amd64",),
 }
+ALL_SLOTS = frozenset({"manylinux", "macosx", "win_amd64", "source"})
 REQUIRED_WHEEL_CHECKS = ("minimal_install", "chat_restart", "numpy_reload", "studio")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -52,20 +55,41 @@ def assert_tag_matches_version(tag: str, root: Path = ROOT) -> str:
 
 
 def _validate_commit_sha(sha: str, label: str = "sha") -> str:
-    if not isinstance(sha, str) or not _SHA_RE.match(sha):
+    if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
         raise ReleaseGateError(f"Invalid 40-hex commit {label}: {sha!r}.")
     return sha
 
 
 def _validate_sha256(digest: str, label: str) -> str:
-    if not isinstance(digest, str) or not _SHA256_RE.match(digest):
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
         raise ReleaseGateError(f"Invalid SHA-256 digest for {label}: {digest!r}.")
     return digest
 
 
+def _validate_filename(name: object, label: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name.startswith(".")
+        or "/" in name
+        or "\\" in name
+        or any(ch.isspace() for ch in name)
+    ):
+        raise ReleaseGateError(f"Invalid filename for {label}: {name!r}.")
+    return name
+
+
+def _validate_positive_size(size: object, label: str) -> int:
+    if type(size) is not int or size <= 0:
+        raise ReleaseGateError(f"Invalid file size for {label}: {size!r}.")
+    return size
+
+
 def classify_distribution(filename: str, version: str) -> tuple[str, str] | None:
     """Classify one of the four publishable distributions; return None for anything else."""
-    if "/" in filename or "\\" in filename:
+    if not isinstance(filename, str) or not filename or filename.startswith("."):
+        return None
+    if "/" in filename or "\\" in filename or any(ch.isspace() for ch in filename):
         return None
     if filename == f"palier-{version}.tar.gz":
         return ("sdist", "source")
@@ -77,6 +101,169 @@ def classify_distribution(filename: str, version: str) -> tuple[str, str] | None
     if filename == f"palier-{version}-py3-none-win_amd64.whl":
         return ("wheel", "win_amd64")
     return None
+
+
+def _collect_runner_distributions(
+    dist_dir: Path,
+    *,
+    runner_os: str,
+    version: str,
+) -> tuple[list[dict], dict[str, dict], str]:
+    """Scan a runner's dist/ directory strictly and return records for its publishable slots."""
+    if runner_os not in RUNNER_EXPECTED_SLOTS:
+        raise ReleaseGateError(f"Unsupported runner OS: {runner_os!r}.")
+    if not dist_dir.is_dir():
+        raise ReleaseGateError(f"Distribution directory not found: {dist_dir}")
+
+    expected_slots = RUNNER_EXPECTED_SLOTS[runner_os]
+    wheel_slot = expected_slots[0]
+    found_by_slot: dict[str, Path] = {}
+    for entry in sorted(dist_dir.iterdir()):
+        if not entry.is_file() or entry.is_symlink():
+            raise ReleaseGateError(f"Unexpected non-regular entry in {dist_dir}: {entry.name}")
+        _validate_filename(entry.name, f"{dist_dir}:{entry.name}")
+        classified = classify_distribution(entry.name, version)
+        if classified is None:
+            raise ReleaseGateError(f"Unexpected distribution file in {dist_dir}: {entry.name}")
+        _, slot = classified
+        # Non-Linux runners also produce a local sdist via build_wheel.py, but only Linux publishes source.
+        if slot == "source" and "source" not in expected_slots:
+            continue
+        if slot not in expected_slots:
+            raise ReleaseGateError(
+                f"Distribution {entry.name!r} (slot {slot!r}) does not belong to runner {runner_os!r}."
+            )
+        if slot in found_by_slot:
+            raise ReleaseGateError(f"Duplicate {slot!r} distribution in {dist_dir}: {entry.name}")
+        found_by_slot[slot] = entry
+
+    missing = [slot for slot in expected_slots if slot not in found_by_slot]
+    if missing:
+        raise ReleaseGateError(f"Missing expected distribution slot(s) on {runner_os}: {missing}")
+
+    files: list[dict] = []
+    by_slot: dict[str, dict] = {}
+    wheel_sha256 = ""
+    for slot in expected_slots:
+        path = found_by_slot[slot]
+        size = _validate_positive_size(path.stat().st_size, path.name)
+        digest = sha256_file(path)
+        kind = "sdist" if slot == "source" else "wheel"
+        if slot == wheel_slot:
+            wheel_sha256 = digest
+        record = {
+            "name": path.name,
+            "kind": kind,
+            "slot": slot,
+            "size": size,
+            "sha256": digest,
+        }
+        files.append(record)
+        by_slot[slot] = record
+    return files, by_slot, wheel_sha256
+
+
+def _validate_file_entries(
+    files: object,
+    *,
+    expected_slots: tuple[str, ...],
+    version: str,
+    label: str,
+) -> dict[str, dict]:
+    if not isinstance(files, list):
+        raise ReleaseGateError(f"{label} has invalid files list.")
+    by_slot: dict[str, dict] = {}
+    seen_names: set[str] = set()
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise ReleaseGateError(f"Malformed file entry in {label}.")
+        name = _validate_filename(entry.get("name"), label)
+        slot = entry.get("slot")
+        kind = entry.get("kind")
+        size = _validate_positive_size(entry.get("size"), f"{label}:{name}")
+        digest = _validate_sha256(entry.get("sha256", ""), f"{label}:{name}")
+        classified = classify_distribution(name, version)
+        if classified is None or classified != (kind, slot):
+            raise ReleaseGateError(
+                f"{label} declares invalid distribution {name!r} ({kind}/{slot})."
+            )
+        if slot not in expected_slots:
+            raise ReleaseGateError(f"{label} declares wrong slot {slot!r} (expected {list(expected_slots)}).")
+        if slot in by_slot or name in seen_names:
+            raise ReleaseGateError(f"Duplicate distribution slot/name {name!r} ({slot!r}) in {label}.")
+        seen_names.add(name)
+        by_slot[slot] = {
+            "name": name,
+            "kind": kind,
+            "slot": slot,
+            "size": size,
+            "sha256": digest,
+        }
+    if set(by_slot) != set(expected_slots):
+        raise ReleaseGateError(
+            f"{label} missing slots: got {sorted(by_slot)}, expected {list(expected_slots)}."
+        )
+    return by_slot
+
+
+def _validate_precheck_payload(
+    payload: object,
+    *,
+    version: str,
+    tag: str,
+    sha: str,
+    runner_os: str,
+    label: str,
+) -> dict[str, dict]:
+    if not isinstance(payload, dict) or payload.get("schema") != PRECHECK_SCHEMA:
+        raise ReleaseGateError(f"Invalid pre-check snapshot schema in {label}.")
+    if payload.get("runner_os") != runner_os:
+        raise ReleaseGateError(
+            f"Pre-check snapshot {label} belongs to runner {payload.get('runner_os')!r}, expected {runner_os!r}."
+        )
+    if payload.get("sha") != sha:
+        raise ReleaseGateError(
+            f"Pre-check snapshot {label} belongs to SHA {payload.get('sha')!r}, expected {sha!r}."
+        )
+    if payload.get("version") != version or payload.get("tag") != tag:
+        raise ReleaseGateError(
+            f"Pre-check snapshot {label} version/tag mismatch: "
+            f"{payload.get('version')!r}/{payload.get('tag')!r} != {version!r}/{tag!r}."
+        )
+    return _validate_file_entries(
+        payload.get("files"),
+        expected_slots=RUNNER_EXPECTED_SLOTS[runner_os],
+        version=version,
+        label=label,
+    )
+
+
+def snapshot_distributions(
+    dist_dir: Path,
+    *,
+    runner_os: str,
+    sha: str,
+    tag: str,
+    out_path: Path,
+    root: Path = ROOT,
+) -> dict:
+    """Capture exact filenames, sizes, and SHA-256 digests immediately after build/auditwheel, before checks."""
+    if runner_os not in RUNNER_EXPECTED_SLOTS:
+        raise ReleaseGateError(f"Unsupported runner OS: {runner_os!r}.")
+    version = assert_tag_matches_version(tag, root)
+    _validate_commit_sha(sha)
+    files, _, _ = _collect_runner_distributions(dist_dir, runner_os=runner_os, version=version)
+    snapshot = {
+        "schema": PRECHECK_SCHEMA,
+        "version": version,
+        "tag": tag,
+        "sha": sha,
+        "runner_os": runner_os,
+        "files": files,
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    return snapshot
 
 
 def _validate_wheel_report(
@@ -149,64 +336,60 @@ def record_manifest(
     runner_os: str,
     sha: str,
     tag: str,
+    precheck_path: Path,
     wheel_report_path: Path,
     out_path: Path,
     root: Path = ROOT,
 ) -> dict:
-    """Record exact SHA-256 digests and wheel qualification proof for one build runner."""
+    """Record exact SHA-256 digests bound to the pre-check snapshot and wheel qualification report."""
     if runner_os not in RUNNER_EXPECTED_SLOTS:
         raise ReleaseGateError(f"Unsupported runner OS: {runner_os!r}.")
     version = assert_tag_matches_version(tag, root)
     _validate_commit_sha(sha)
-    if not dist_dir.is_dir():
-        raise ReleaseGateError(f"Distribution directory not found: {dist_dir}")
-    if not wheel_report_path.is_file():
+    if not precheck_path.is_file() or precheck_path.is_symlink():
+        raise ReleaseGateError(f"Pre-check snapshot not found: {precheck_path}")
+    if not wheel_report_path.is_file() or wheel_report_path.is_symlink():
         raise ReleaseGateError(f"Wheel qualification report not found: {wheel_report_path}")
 
-    expected_slots = RUNNER_EXPECTED_SLOTS[runner_os]
-    wheel_slot = expected_slots[0]
-    found_by_slot: dict[str, Path] = {}
-    for entry in sorted(dist_dir.iterdir()):
-        if not entry.is_file() or entry.is_symlink():
-            raise ReleaseGateError(f"Unexpected non-regular entry in {dist_dir}: {entry.name}")
-        classified = classify_distribution(entry.name, version)
-        if classified is None:
-            raise ReleaseGateError(f"Unexpected distribution file in {dist_dir}: {entry.name}")
-        _, slot = classified
-        # Non-Linux runners also produce a local sdist via build_wheel.py, but only Linux publishes source.
-        if slot == "source" and "source" not in expected_slots:
-            continue
-        if slot not in expected_slots:
+    try:
+        precheck_payload = json.loads(precheck_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReleaseGateError(f"Unreadable pre-check snapshot {precheck_path.name}: {exc}") from exc
+    precheck_by_slot = _validate_precheck_payload(
+        precheck_payload,
+        version=version,
+        tag=tag,
+        sha=sha,
+        runner_os=runner_os,
+        label=precheck_path.name,
+    )
+
+    files, current_by_slot, wheel_sha256 = _collect_runner_distributions(
+        dist_dir, runner_os=runner_os, version=version
+    )
+    for slot in RUNNER_EXPECTED_SLOTS[runner_os]:
+        pre = precheck_by_slot[slot]
+        cur = current_by_slot[slot]
+        if cur["name"] != pre["name"]:
             raise ReleaseGateError(
-                f"Distribution {entry.name!r} (slot {slot!r}) does not belong to runner {runner_os!r}."
+                f"Pre-check filename mismatch on {runner_os} ({slot}): "
+                f"before={pre['name']!r}, after={cur['name']!r}."
             )
-        if slot in found_by_slot:
-            raise ReleaseGateError(f"Duplicate {slot!r} distribution in {dist_dir}: {entry.name}")
-        found_by_slot[slot] = entry
+        if cur["size"] != pre["size"]:
+            raise ReleaseGateError(
+                f"Pre-check size mismatch for {cur['name']} on {runner_os}: "
+                f"before={pre['size']}, after={cur['size']}."
+            )
+        if cur["sha256"] != pre["sha256"]:
+            raise ReleaseGateError(
+                f"Pre-check SHA-256 mismatch for {cur['name']} on {runner_os}: "
+                f"before={pre['sha256']}, after={cur['sha256']}."
+            )
 
-    missing = [slot for slot in expected_slots if slot not in found_by_slot]
-    if missing:
-        raise ReleaseGateError(f"Missing expected distribution slot(s) on {runner_os}: {missing}")
-
-    files: list[dict] = []
-    wheel_sha256 = ""
-    for slot in expected_slots:
-        path = found_by_slot[slot]
-        digest = sha256_file(path)
-        kind = "sdist" if slot == "source" else "wheel"
-        if slot == wheel_slot:
-            wheel_sha256 = digest
-        files.append(
-            {
-                "name": path.name,
-                "kind": kind,
-                "slot": slot,
-                "size": path.stat().st_size,
-                "sha256": digest,
-            }
-        )
-
-    wheel_report = json.loads(wheel_report_path.read_text(encoding="utf-8"))
+    try:
+        wheel_report = json.loads(wheel_report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReleaseGateError(f"Unreadable wheel qualification report {wheel_report_path.name}: {exc}") from exc
     wheel_check = _validate_wheel_report(
         wheel_report,
         version=version,
@@ -222,12 +405,41 @@ def record_manifest(
         "sha": sha,
         "runner_os": runner_os,
         "files": files,
+        "precheck_file": _validate_filename(precheck_path.name, "precheck_file"),
+        "precheck_sha256": sha256_file(precheck_path),
         "wheel_check": wheel_check,
-        "wheel_report_file": wheel_report_path.name,
+        "wheel_report_file": _validate_filename(wheel_report_path.name, "wheel_report_file"),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return manifest
+
+
+def compute_bundle_seal(records: list[dict], *, prefix: str = "dist/") -> str:
+    """Derive the canonical bundle SHA-256 seal solely from the 4 approved distribution records."""
+    if not isinstance(records, list) or len(records) != 4:
+        raise ReleaseGateError(f"Expected 4 distribution records for bundle seal, got {len(records) if isinstance(records, list) else type(records).__name__}.")
+    seen_slots: set[str] = set()
+    seen_names: set[str] = set()
+    lines: list[tuple[bytes, str]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            raise ReleaseGateError("Malformed distribution record for bundle seal.")
+        name = _validate_filename(rec.get("name"), "bundle seal")
+        slot = rec.get("slot")
+        _validate_positive_size(rec.get("size"), f"bundle seal:{name}")
+        digest = _validate_sha256(rec.get("sha256", ""), f"bundle seal:{name}")
+        if slot not in ALL_SLOTS or slot in seen_slots or name in seen_names:
+            raise ReleaseGateError(f"Incomplete or duplicate distribution in bundle seal: {name!r} ({slot!r}).")
+        seen_slots.add(slot)
+        seen_names.add(name)
+        lines.append((name.encode("utf-8"), f"{digest}  {prefix}{name}\n"))
+    if seen_slots != ALL_SLOTS:
+        raise ReleaseGateError(f"Incomplete distribution set for bundle seal: {sorted(seen_slots)}.")
+    # Match LC_ALL=C glob order over dist/* on Linux runners.
+    lines.sort(key=lambda item: item[0])
+    payload = "".join(line for _, line in lines).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _require_success(name: str, result: str) -> None:
@@ -250,7 +462,7 @@ def verify_and_promote(
     dry_run: bool = False,
     root: Path = ROOT,
 ) -> dict:
-    """Verify upstream qualification, manifests, and exact bytes; optionally promote to out_dir."""
+    """Verify upstream qualification, pre-check snapshots, manifests, and exact bytes; emit approved seal."""
     _require_success("qualify", qualify_result)
     _require_success("build", build_result)
     version = assert_tag_matches_version(tag, root)
@@ -275,6 +487,8 @@ def verify_and_promote(
     seen_slots: set[str] = set()
 
     for path in manifest_paths:
+        if path.is_symlink() or not path.is_file():
+            raise ReleaseGateError(f"Invalid manifest entry {path.name}.")
         expected_manifest_files.add(path.name)
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -297,47 +511,54 @@ def verify_and_promote(
                 f"{manifest.get('version')!r}/{manifest.get('tag')!r} != {version!r}/{tag!r}."
             )
 
-        files = manifest.get("files")
-        if not isinstance(files, list):
-            raise ReleaseGateError(f"Manifest {path.name} has invalid files list.")
-        runner_slots = set()
-        wheel_sha_for_runner = None
-        for entry in files:
-            if not isinstance(entry, dict):
-                raise ReleaseGateError(f"Malformed file entry in {path.name}.")
-            name = entry.get("name")
-            slot = entry.get("slot")
-            kind = entry.get("kind")
-            size = entry.get("size")
-            digest = _validate_sha256(entry.get("sha256", ""), f"{path.name}:{name}")
-            if not isinstance(name, str) or not isinstance(size, int) or size <= 0:
-                raise ReleaseGateError(f"Invalid file metadata in {path.name}: {entry!r}")
-            classified = classify_distribution(name, version)
-            if classified is None or classified != (kind, slot):
-                raise ReleaseGateError(
-                    f"Manifest {path.name} declares invalid distribution {name!r} ({kind}/{slot})."
-                )
-            if slot not in RUNNER_EXPECTED_SLOTS[runner_os]:
-                raise ReleaseGateError(f"Manifest {path.name} declares wrong slot {slot!r} for {runner_os}.")
-            if slot in runner_slots or slot in seen_slots or name in expected_by_name:
-                raise ReleaseGateError(f"Duplicate distribution slot/name {name!r} ({slot!r}).")
-            runner_slots.add(slot)
-            seen_slots.add(slot)
-            if kind == "wheel":
-                wheel_sha_for_runner = digest
-            expected_by_name[name] = {
-                "name": name,
-                "kind": kind,
-                "slot": slot,
-                "size": size,
-                "sha256": digest,
-                "runner_os": runner_os,
-            }
+        runner_by_slot = _validate_file_entries(
+            manifest.get("files"),
+            expected_slots=RUNNER_EXPECTED_SLOTS[runner_os],
+            version=version,
+            label=path.name,
+        )
+        wheel_slot = RUNNER_EXPECTED_SLOTS[runner_os][0]
+        wheel_sha_for_runner = runner_by_slot[wheel_slot]["sha256"]
 
-        if runner_slots != set(RUNNER_EXPECTED_SLOTS[runner_os]):
+        for slot, rec in runner_by_slot.items():
+            name = rec["name"]
+            if slot in seen_slots or name in expected_by_name:
+                raise ReleaseGateError(f"Duplicate distribution slot/name {name!r} ({slot!r}).")
+            seen_slots.add(slot)
+            expected_by_name[name] = {**rec, "runner_os": runner_os}
+
+        # Require and cross-check the companion pre-check snapshot recorded before twine/check_wheel.
+        precheck_name = _validate_filename(manifest.get("precheck_file"), f"{path.name}:precheck_file")
+        precheck_path = manifests_dir / precheck_name
+        if not precheck_path.is_file() or precheck_path.is_symlink():
             raise ReleaseGateError(
-                f"Manifest {path.name} missing slots for {runner_os}: "
-                f"got {sorted(runner_slots)}, expected {list(RUNNER_EXPECTED_SLOTS[runner_os])}."
+                f"Missing companion pre-check snapshot {precheck_name!r} for {runner_os}."
+            )
+        expected_manifest_files.add(precheck_name)
+        recorded_precheck_sha = _validate_sha256(
+            manifest.get("precheck_sha256", ""), f"{path.name}:precheck_sha256"
+        )
+        actual_precheck_sha = sha256_file(precheck_path)
+        if actual_precheck_sha != recorded_precheck_sha:
+            raise ReleaseGateError(
+                f"Companion pre-check snapshot {precheck_name!r} digest mismatch on {runner_os}: "
+                f"actual={actual_precheck_sha}, manifest={recorded_precheck_sha}."
+            )
+        try:
+            raw_precheck = json.loads(precheck_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ReleaseGateError(f"Unreadable pre-check snapshot {precheck_name}: {exc}") from exc
+        precheck_by_slot = _validate_precheck_payload(
+            raw_precheck,
+            version=version,
+            tag=tag,
+            sha=sha,
+            runner_os=runner_os,
+            label=precheck_name,
+        )
+        if precheck_by_slot != runner_by_slot:
+            raise ReleaseGateError(
+                f"Pre-check snapshot {precheck_name!r} does not match manifest files on {runner_os}."
             )
 
         wheel_check = manifest.get("wheel_check")
@@ -349,9 +570,7 @@ def verify_and_promote(
                 f"!= recorded wheel digest {wheel_sha_for_runner!r}."
             )
         # Require and cross-check the companion wheel-check report uploaded by the same build runner.
-        report_name = manifest.get("wheel_report_file")
-        if not isinstance(report_name, str) or not report_name or "/" in report_name or "\\" in report_name:
-            raise ReleaseGateError(f"Manifest {path.name} has invalid wheel_report_file: {report_name!r}.")
+        report_name = _validate_filename(manifest.get("wheel_report_file"), f"{path.name}:wheel_report_file")
         report_path = manifests_dir / report_name
         if not report_path.is_file() or report_path.is_symlink():
             raise ReleaseGateError(
@@ -388,10 +607,9 @@ def verify_and_promote(
             f"Refusing promotion: unexpected file(s) in manifests directory: {manifest_intruders}."
         )
 
-    expected_slots_all = {"manylinux", "macosx", "win_amd64", "source"}
-    if seen_slots != expected_slots_all or len(expected_by_name) != 4:
+    if seen_slots != ALL_SLOTS or len(expected_by_name) != 4:
         raise ReleaseGateError(
-            f"Expected exactly 4 release distributions ({sorted(expected_slots_all)}), got {sorted(seen_slots)}."
+            f"Expected exactly 4 release distributions ({sorted(ALL_SLOTS)}), got {sorted(seen_slots)}."
         )
 
     # Scan staged_dir strictly: reject subdirectories, symlinks, intruders, or missing distributions.
@@ -415,7 +633,7 @@ def verify_and_promote(
 
     # Verify byte-for-byte size and SHA-256 of every staged distribution before writing out_dir.
     promoted_records: list[dict] = []
-    for name in sorted(expected_by_name):
+    for name in sorted(expected_by_name, key=lambda n: n.encode("utf-8")):
         expected = expected_by_name[name]
         path = staged_files[name]
         actual_size = path.stat().st_size
@@ -430,6 +648,9 @@ def verify_and_promote(
             )
         promoted_records.append(dict(expected))
 
+    # Derive the publication seal exclusively from the approved records (never from an unchecked rescan).
+    bundle_digest = compute_bundle_seal(promoted_records)
+
     if not dry_run and out_dir is not None:
         if out_dir.exists():
             existing = list(out_dir.iterdir())
@@ -443,16 +664,21 @@ def verify_and_promote(
             src = staged_files[record["name"]]
             dst = out_dir / record["name"]
             shutil.copyfile(src, dst)
+            if dst.stat().st_size != record["size"]:
+                raise ReleaseGateError(f"Post-copy size mismatch for {record['name']}.")
             if sha256_file(dst) != record["sha256"]:
                 raise ReleaseGateError(f"Post-copy SHA-256 mismatch for {record['name']}.")
-        final_names = {entry.name for entry in out_dir.iterdir()}
+        out_entries = list(out_dir.iterdir())
+        if any(entry.is_symlink() or not entry.is_file() for entry in out_entries):
+            raise ReleaseGateError(f"Unexpected non-regular entry in output directory {out_dir}.")
+        final_names = {entry.name for entry in out_entries}
         if final_names != set(expected_by_name):
             raise ReleaseGateError(
                 f"Output directory contents mismatch: {sorted(final_names)} != {sorted(expected_by_name)}."
             )
 
     return {
-        "schema": "palier-release-promotion/v1",
+        "schema": PROMOTION_SCHEMA,
         "version": version,
         "tag": tag,
         "sha": sha,
@@ -460,6 +686,7 @@ def verify_and_promote(
         "qualify_sha": qualify_sha,
         "build_result": build_result,
         "dry_run": dry_run,
+        "bundle_digest": bundle_digest,
         "distributions": promoted_records,
     }
 
@@ -472,16 +699,28 @@ def main(argv: list[str] | None = None) -> int:
     p_tag.add_argument("--tag", required=True)
     p_tag.add_argument("--root", type=Path, default=ROOT)
 
-    p_rec = sub.add_parser("record", help="Record a runner's release manifest from built files and wheel report.")
+    p_snap = sub.add_parser(
+        "snapshot",
+        help="Capture runner distribution names, sizes, and SHA-256 digests before checks run.",
+    )
+    p_snap.add_argument("--dist", type=Path, required=True)
+    p_snap.add_argument("--runner-os", required=True, choices=REQUIRED_RUNNERS)
+    p_snap.add_argument("--sha", required=True)
+    p_snap.add_argument("--tag", required=True)
+    p_snap.add_argument("--out", type=Path, required=True)
+    p_snap.add_argument("--root", type=Path, default=ROOT)
+
+    p_rec = sub.add_parser("record", help="Record a runner's release manifest bound to pre-check and wheel reports.")
     p_rec.add_argument("--dist", type=Path, required=True)
     p_rec.add_argument("--runner-os", required=True, choices=REQUIRED_RUNNERS)
     p_rec.add_argument("--sha", required=True)
     p_rec.add_argument("--tag", required=True)
+    p_rec.add_argument("--precheck", type=Path, required=True)
     p_rec.add_argument("--wheel-report", type=Path, required=True)
     p_rec.add_argument("--out", type=Path, required=True)
     p_rec.add_argument("--root", type=Path, default=ROOT)
 
-    p_pro = sub.add_parser("promote", help="Verify same-SHA qualification and promote exact bytes to dist/.")
+    p_pro = sub.add_parser("promote", help="Verify same-SHA qualification, promote exact bytes, and emit seal.")
     p_pro.add_argument("--staged", type=Path, required=True)
     p_pro.add_argument("--manifests", type=Path, required=True)
     p_pro.add_argument("--out", type=Path)
@@ -492,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pro.add_argument("--build-result", required=True)
     p_pro.add_argument("--dry-run", action="store_true")
     p_pro.add_argument("--report", type=Path)
+    p_pro.add_argument("--seal-out", type=Path)
     p_pro.add_argument("--root", type=Path, default=ROOT)
 
     args = parser.parse_args(argv)
@@ -499,12 +739,23 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "check-tag":
             version = assert_tag_matches_version(args.tag, args.root)
             print(f"OK: tag {args.tag} matches version {version}")
+        elif args.command == "snapshot":
+            snap = snapshot_distributions(
+                args.dist,
+                runner_os=args.runner_os,
+                sha=args.sha,
+                tag=args.tag,
+                out_path=args.out,
+                root=args.root,
+            )
+            print(f"OK: snapshotted {len(snap['files'])} file(s) for {args.runner_os} at {args.sha[:12]}")
         elif args.command == "record":
             manifest = record_manifest(
                 args.dist,
                 runner_os=args.runner_os,
                 sha=args.sha,
                 tag=args.tag,
+                precheck_path=args.precheck,
                 wheel_report_path=args.wheel_report,
                 out_path=args.out,
                 root=args.root,
@@ -527,7 +778,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.report:
                 args.report.parent.mkdir(parents=True, exist_ok=True)
-                args.report.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                args.report.write_text(
+                    json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
+                )
+            if args.seal_out:
+                args.seal_out.parent.mkdir(parents=True, exist_ok=True)
+                args.seal_out.write_text(summary["bundle_digest"] + "\n", encoding="utf-8", newline="\n")
             mode = "dry-run" if args.dry_run else str(args.out)
             print(f"OK: verified 4 distributions for {summary['tag']} ({args.sha[:12]}) -> {mode}")
     except ReleaseGateError as exc:

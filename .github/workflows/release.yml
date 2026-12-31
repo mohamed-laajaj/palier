@@ -60,6 +60,12 @@ jobs:
           set -euo pipefail
           meta_dir="${RUNNER_TEMP}/release-meta"
           mkdir -p "$meta_dir"
+          python tools/native/release_gate.py snapshot \
+            --dist dist \
+            --runner-os "$RUNNER_OS" \
+            --sha "$GITHUB_SHA" \
+            --tag "$GITHUB_REF_NAME" \
+            --out "${meta_dir}/precheck-${RUNNER_OS}.json"
           python -m pip install twine "websockets>=14"
           python -m twine check --strict dist/*.whl dist/*.tar.gz
           options=()
@@ -75,6 +81,7 @@ jobs:
             --runner-os "$RUNNER_OS" \
             --sha "$GITHUB_SHA" \
             --tag "$GITHUB_REF_NAME" \
+            --precheck "${meta_dir}/precheck-${RUNNER_OS}.json" \
             --wheel-report "${meta_dir}/wheel-check-${RUNNER_OS}.json" \
             --out "${meta_dir}/manifest-${RUNNER_OS}.json"
       - uses: actions/upload-artifact@v6
@@ -92,6 +99,7 @@ jobs:
         with:
           name: release-manifest-${{ runner.os }}
           path: |
+            ${{ runner.temp }}/release-meta/precheck-${{ runner.os }}.json
             ${{ runner.temp }}/release-meta/manifest-${{ runner.os }}.json
             ${{ runner.temp }}/release-meta/wheel-check-${{ runner.os }}.json
           if-no-files-found: error
@@ -104,8 +112,8 @@ jobs:
       && needs.qualify.outputs.tested_sha == github.sha }}
     runs-on: ubuntu-latest
     outputs:
-      digest: ${{ steps.seal.outputs.digest }}
-      bundle: ${{ steps.seal.outputs.bundle }}
+      digest: ${{ steps.promote.outputs.digest }}
+      bundle: ${{ steps.promote.outputs.bundle }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -131,12 +139,15 @@ jobs:
           path: ${{ runner.temp }}/release-staged/manifests
           merge-multiple: true
       - name: Verify same-SHA qualification and promote exact bytes to dist/
+        id: promote
         shell: bash
         env:
           QUALIFY_RESULT: ${{ needs.qualify.result }}
           QUALIFY_SHA: ${{ needs.qualify.outputs.tested_sha }}
           BUILD_RESULT: ${{ needs.build.result }}
         run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/release-seal.sha256"
           python tools/native/release_gate.py promote \
             --staged "${RUNNER_TEMP}/release-staged/distributions" \
             --manifests "${RUNNER_TEMP}/release-staged/manifests" \
@@ -146,26 +157,51 @@ jobs:
             --qualify-result "$QUALIFY_RESULT" \
             --qualify-sha "$QUALIFY_SHA" \
             --build-result "$BUILD_RESULT" \
-            --report "${RUNNER_TEMP}/release-promotion.json"
-      - name: Seal the verified distribution set
-        id: seal
+            --report "${RUNNER_TEMP}/release-promotion.json" \
+            --seal-out "${RUNNER_TEMP}/release-seal.sha256"
+          digest=$(tr -d '\r\n' < "${RUNNER_TEMP}/release-seal.sha256")
+          re_sha256='^[0-9a-f]{64}$'
+          [[ "$digest" =~ $re_sha256 ]]
+          test -n "$GITHUB_RUN_ID"
+          test -n "$GITHUB_RUN_ATTEMPT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "bundle=qualified-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - name: Verify dist/ against the approved promotion seal before upload
         shell: bash
+        env:
+          EXPECTED: ${{ steps.promote.outputs.digest }}
         run: |
           set -euo pipefail
           export LC_ALL=C
-          shopt -s dotglob
-          digest=$(sha256sum dist/* | sha256sum | cut -d' ' -f1)
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "bundle=qualified-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          shopt -s dotglob nullglob
+          re_sha256='^[0-9a-f]{64}$'
+          [[ "$EXPECTED" =~ $re_sha256 ]]
+          files=(dist/*)
+          linux=(dist/palier-*-py3-none-manylinux*.whl)
+          mac=(dist/palier-*-py3-none-macosx_*.whl)
+          win=(dist/palier-*-py3-none-win_amd64.whl)
+          source=(dist/palier-*.tar.gz)
+          test "${#files[@]}" -eq 4
+          for count in "${#linux[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
+            test "$count" -eq 1
+          done
+          for f in "${files[@]}"; do
+            test -f "$f" && test -s "$f" && test ! -L "$f" || exit 1
+          done
+          digest=$(sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1)
+          test "$digest" = "$EXPECTED"
       - uses: actions/upload-artifact@v6
         with:
-          name: ${{ steps.seal.outputs.bundle }}
+          name: ${{ steps.promote.outputs.bundle }}
           path: dist/
           if-no-files-found: error
 
   publish:
     needs: stage
-    if: ${{ needs.stage.result == 'success' && needs.stage.outputs.digest != '' }}
+    if: >-
+      ${{ needs.stage.result == 'success'
+      && needs.stage.outputs.digest != ''
+      && needs.stage.outputs.bundle != '' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -182,9 +218,21 @@ jobs:
         run: |
           set -euo pipefail
           export LC_ALL=C
-          shopt -s dotglob
+          shopt -s dotglob nullglob
+          re_sha256='^[0-9a-f]{64}$'
+          [[ "$EXPECTED" =~ $re_sha256 ]]
           files=(dist/*)
+          linux=(dist/palier-*-py3-none-manylinux*.whl)
+          mac=(dist/palier-*-py3-none-macosx_*.whl)
+          win=(dist/palier-*-py3-none-win_amd64.whl)
+          source=(dist/palier-*.tar.gz)
           test "${#files[@]}" -eq 4
-          digest=$(sha256sum dist/* | sha256sum | cut -d' ' -f1)
+          for count in "${#linux[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
+            test "$count" -eq 1
+          done
+          for f in "${files[@]}"; do
+            test -f "$f" && test -s "$f" && test ! -L "$f" || exit 1
+          done
+          digest=$(sha256sum "${files[@]}" | sha256sum | cut -d' ' -f1)
           test "$digest" = "$EXPECTED"
       - uses: pypa/gh-action-pypi-publish@release/v1

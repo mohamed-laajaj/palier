@@ -4,7 +4,7 @@ import { Conversations } from "./chat.js";
 import { Views, filterFeedback, inspectExecution } from "./native.js";
 import { plotAdapter } from "./plot_adapter.js";
 import { chart, sparkline } from "./chart.js";
-import { french, h, inline, markdown, metricNumber } from "./dom.js";
+import { french, h, inline, markdown, metricDelta, metricNumber } from "./dom.js";
 import { sidebarMode } from "./layout.js";
 import { table } from "./table.js";
 import { widgets } from "./widgets.js";
@@ -213,19 +213,9 @@ const plain = (create) => (props) => {
   };
 };
 
-const LEADING_DELTA = /^([-+−])?\s*(\d+(?:\s\d{3}(?!\d)|[.,]\d+)*)/;
-
 function deltaView(props, prefix = "") {
-  const text = props.delta == null ? "" : String(props.delta).trim();
-  if (!text) return null;
-  // Direction follows the leading displayed numeric token, whatever the unit or suffix.
-  const match = LEADING_DELTA.exec(text);
-  if (!match || !/[1-9]/.test(match[2])) {
-    return h("div", { class: `${prefix}delta neutral` }, text);
-  }
-  const falling = match[1] === "-" || match[1] === "−";
-  const good = props.delta_color === "off" ? "neutral" : falling === (props.delta_color === "inverse") ? "good" : "bad";
-  return h("div", { class: `${prefix}delta ${good}` }, `${falling ? "↓" : "↑"} ${text.replace(/^[-+−]\s*/, "")}`);
+  const { text, tone } = metricDelta(props);
+  return text ? h("div", { class: `${prefix}delta ${tone}` }, text) : null;
 }
 
 function metric(props, ctx) {

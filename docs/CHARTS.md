@@ -24,6 +24,10 @@ Pass signals or datasets, not a repeatedly reconstructed component tree. `select
 
 Missing values and gaps in a declared cadence break a line. Sampling preserves gap boundaries and extrema across series. A budget too small for mandatory points must not silently join segments. The inspector and strict export are useful when checking dense charts. A day without records may mean zero in a complete register, but the chart cannot infer that assumption; express it in the source.
 
+## Reading a metric change
+
+For `p.metric(delta=...)`, the arrow follows the sign of the first displayed amount or duration, both live and in HTML. A rounded zero (`−0.00 %`), `0:00` and text without a leading number stay neutral. `-0:15` points down and `+0h30` points up. Colons and the short units `d`, `j`, `h`, `min` can join duration components. A comparison such as `0 vs 120` does not change direction. `delta_color="inverse"` swaps the colors; `"off"` removes color, not the arrow.
+
 ## Link chart selections to a table
 
 `.selection` is a signal containing typed keys. `.filtered` is the original set of matching rows, not the bars or aggregate points. A heatmap selects a pair of dimension keys. A histogram selects a lower bound, upper bound and last-bin flag. Let the view apply the interval, including the final upper bound.

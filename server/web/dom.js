@@ -227,6 +227,18 @@ export function metricNumber({value, number_kind}, locale = numberLocale()) {
     (fraction ? (fr ? "," : ".") + fraction : "") + (euros ? " €" : "");
 }
 
+// Match _delta_html: a following comparison or exponent is not part of the change.
+const LEADING_DELTA = /^([-+−])?\s*(\d+(?:\s\d{3}(?!\d)|[.,:]\d+|\s*(?:d|j|h|min)\s*\d+)*)/;
+
+export function metricDelta({ delta, delta_color }) {
+  const text = delta == null ? "" : String(delta).trim();
+  const match = LEADING_DELTA.exec(text);
+  if (!match || !/[1-9]/.test(match[2])) return { text, tone: "neutral" };
+  const falling = match[1] === "-" || match[1] === "−";
+  const tone = delta_color === "off" ? "neutral" : falling === (delta_color === "inverse") ? "good" : "bad";
+  return { text: `${falling ? "↓" : "↑"} ${text.replace(/^[-+−]\s*/, "")}`, tone };
+}
+
 export const number = (value, digits = 2) =>
   new Intl.NumberFormat(numberLocale(),
     { maximumFractionDigits: digits }).format(value).replace(/\u202f/g, "\u00a0");

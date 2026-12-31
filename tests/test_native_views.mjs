@@ -2,6 +2,14 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 import { Views, reactiveSteps, reactiveLayout } from "../server/web/native.js";
+import { metricDelta } from "../server/web/dom.js";
+
+for (const delta of ["0", "−0,00 %", "0:00 vs 7", "0E-10", "Stable over 7 days"]) {
+  assert.deepEqual(metricDelta({delta}), {text:delta, tone:"neutral"});
+}
+assert.deepEqual(metricDelta({delta:"-0:15"}), {text:"↓ 0:15", tone:"bad"});
+assert.deepEqual(metricDelta({delta:"+0h30", delta_color:"inverse"}), {text:"↑ 0h30", tone:"bad"});
+assert.deepEqual(metricDelta({delta:"−0 h 45", delta_color:"off"}), {text:"↓ 0 h 45", tone:"neutral"});
 
 const live = {
   nodes: [{id:1,kind:"state"}, {id:2,kind:"derived",inputs:[1],last_ns:50},

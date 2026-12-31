@@ -20,6 +20,10 @@ Pour essayer une charte sans la partager avec les autres exemples, copiez le seu
 3. **Factures.** Sélectionnez une classe de l’histogramme, puis une bulle. Le tableau montre la pièce correspondante. Deux clients de même ancienneté restent distincts. La taille représente le nombre d’unités. Ce jeu de 120 factures est indépendant du bilan mensuel.
 4. **Limites.** Six noms en bout de courbe, deux jours absents, une cascade qui traverse zéro, des cellules vides et des zéros, des contributions signées et des aires non empilées.
 
+## Lire la variation d’un indicateur
+
+Avec `p.metric(delta=...)`, la flèche suit le signe du premier montant ou de la première durée affichée, en direct et en HTML. Un zéro arrondi (`−0,00 %`), `0:00` et un texte sans nombre initial restent neutres. La flèche descend pour `-0:15` et monte pour `+0h30`. Les deux-points et les unités courtes `d`, `j`, `h`, `min` peuvent séparer les parties d’une durée. Une comparaison comme `0 contre 120` ne change pas le sens. `delta_color="inverse"` inverse les couleurs ; `"off"` supprime la couleur, pas la flèche.
+
 ## Choisir une représentation
 
 | Question | Appel | Clé d’un filtre facultatif |

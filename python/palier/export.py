@@ -1086,9 +1086,9 @@ def _render_table_html(
     )
 
 
-# Match deltaView in app.js: use the displayed mantissa, not its exponent or units.
+# Match metricDelta in dom.js: ignore comparisons and exponents, but include duration components.
 _LEADING_DELTA = re.compile(
-    r"^([-+−])?\s*([0-9]+(?:\s[0-9]{3}(?![0-9])|[.,][0-9]+)*)"
+    r"^([-+−])?\s*([0-9]+(?:\s[0-9]{3}(?![0-9])|[.,:][0-9]+|\s*(?:d|j|h|min)\s*[0-9]+)*)"
 )
 
 

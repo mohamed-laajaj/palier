@@ -16,14 +16,24 @@ def _body(fields: Props) -> Props:
 
 
 def title(body: Any, *, level: int = 1, span: int | None = None) -> None:
+    """Heading with inline Markdown; level=1 is the largest. Pass a signal to keep it live."""
     current().element("title", {"body": body, "level": level}, render=_body, span=span)
 
 
 def text(body: Any, *, span: int | None = None) -> None:
+    """Literal monospaced text: line breaks are kept and Markdown is not interpreted.
+
+    Pass a signal, p.text(n), or a p.derived formula to follow changes. Reading n() at the
+    top level raises.
+    """
     current().element("text", {"body": body}, render=_body, span=span)
 
 
 def markdown(body: Any, *, span: int | None = None) -> None:
+    """Markdown block: headings, lists, tables, code, quotes and links.
+
+    Raw HTML is shown as text. Pass a signal to keep it live.
+    """
     current().element("markdown", {"body": body}, render=_body, span=span)
 
 
@@ -93,6 +103,7 @@ def metric(
 
 
 def callout(body: Any, *, tone: str = "info", span: int | None = None) -> None:
+    """Message box. tone is info, success, warning or error; the body accepts inline Markdown."""
     if tone not in ("info", "success", "warning", "error"):
         raise ValueError("Expected info, success, warning or error.")
     current().element("callout", {"body": body, "tone": tone}, render=_body, span=span)

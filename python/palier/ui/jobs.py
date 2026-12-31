@@ -29,6 +29,11 @@ CACHE_BYTES = 64 * 1024**2
 
 
 class CancelToken:
+    """Cooperative cancellation of a query or stream: the cancel_token of its p.Context.
+
+    Check .cancelled, call .raise_if_cancelled(), or use .wait(seconds) between polls in a
+    thread: it returns True once cancellation is requested. A blocking call is not interrupted.
+    """
     def __init__(self) -> None:
         self._event = threading.Event()
 
@@ -50,6 +55,12 @@ class CancelToken:
 
 @dataclass(frozen=True)
 class Context:
+    """What a query, stream or command receives in a parameter named ctx.
+
+    user is the session's identity (authenticated, id, email, name, roles), cancel_token a
+    p.CancelToken, and intent_id identifies one command click: store it in your transaction
+    to make a write idempotent. intent_id is None outside commands.
+    """
     user: UserContext
     cancel_token: CancelToken
     intent_id: str | None = None

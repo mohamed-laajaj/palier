@@ -62,7 +62,12 @@ def data(source: object) -> Dataset | Warehouse: ...
 
 
 def data(source: Any, **cache: Unpack[CacheOptions]) -> Dataset | Warehouse:
-    """Declare a local table or a remote, SQL-backed source."""
+    """Declare a local table or a remote, SQL-backed source.
+
+    source is a file path relative to the app folder, a [sources] or [warehouses.name] name
+    from palier.toml, a Polars, pandas or Arrow table, a signal returning one, or a p.sql
+    source.
+    """
     if island := current_owner().island:
         from ._chat_run import ChatSnapshot
         if not isinstance(source, ChatSnapshot) or cache:
@@ -164,7 +169,18 @@ def table(
     highlight: Chart | None = None,
     remember_columns: str | None = None,
 ) -> Table:
-    """Optionally link previews to a horizontal bar and remember visible columns in this browser."""
+    """Scrollable table with search and sorting. Returns a Table: give .filtered to p.download.
+
+    With row_key= (unique integers or strings, no null) rows can be checked and .selection
+    holds their keys; without it, reading .selection raises. highlight= links previews to a
+    horizontal bar, remember_columns= keeps the visible columns in this browser and
+    remote=True pages a SQL dataset.
+
+    Example:
+
+        orders = p.table({"id": [1, 2], "city": ["Lyon", "Paris"]}, row_key="id")
+        p.text(p.derived(lambda: f"{len(orders.selection())} checked"))
+    """
     screen = current()
     display: Props = {"border": border, "height": height, "searchable": searchable}
     filters = data.filter_inputs if isinstance(data, (Dataset, Warehouse)) else frozenset()
@@ -266,6 +282,16 @@ def table(
 
 
 def download(label: str, *, data: Filtered, format: str = "xlsx", span: int | None = None) -> None:
+    """Button that downloads a table's rows as CSV or XLSX.
+
+    data is the .filtered cursor of a p.table of this screen, not a frame. The file follows the
+    table's search and sort, not its checked rows.
+
+    Example:
+
+        table = p.table({"city": ["Lyon", "Paris"]})
+        p.download("Export", data=table.filtered, format="csv")
+    """
     if format not in ("csv", "xlsx"):
         raise ValueError("Expected format='csv' or 'xlsx'.")
     if not isinstance(data, Filtered) or data.screen is not current():
@@ -507,6 +533,20 @@ def bar(
     label: str | None = None,
     stacked: bool | Literal["percent"] = True,
 ) -> Chart | None:
+    """Bar chart of y by x.
+
+    On a p.data dataset, rows are grouped by x (and color) and y is combined with agg, a sum
+    by default; agg="count" without y counts rows. order="value" puts the largest first. With
+    select=x it returns a Chart: .selection holds at most one clicked x value and .filtered
+    the matching source rows, or all of them while nothing is selected. Without select it
+    returns None. agg= and select= need p.data.
+
+    Example:
+
+        sales = p.data({"region": ["North", "South"], "amount": [3, 4]})
+        chart = p.bar(sales, x="region", y="amount", select="region")
+        p.table(chart.filtered)
+    """
     return _chart(
         "bar",
         data,
@@ -600,7 +640,12 @@ def line(
     label: str | None = None,
     points: bool = False,
 ) -> Chart | None:
-    """Use zero=True for a common origin, False for a tight axis, None for automatic limits."""
+    """Line chart of y by x.
+
+    A p.data dataset is grouped by x, and select= works, as in p.bar. cadence="day" leaves a
+    gap for each missing day. Use zero=True for a common origin, False for a tight axis, None
+    for automatic limits.
+    """
     return _chart(
         "line",
         data,
@@ -656,6 +701,9 @@ def area(
     stacked: bool | Literal["percent"] = True,
     cadence: Literal["day"] | None = None,
 ) -> Chart | None:
+    """Like p.line with the surface filled from zero. Series are stacked unless stacked=False
+    or "percent".
+    """
     return _chart("area", data, x=x, y=y, color=color, agg=agg, title=title, height=height,
                   key=key, zoom_group=zoom_group, span=span, select=select, bind=bind, order="x",
                   stacked=stacked, format=format, unit=unit, y_ref=y_ref, label=label, cadence=cadence)

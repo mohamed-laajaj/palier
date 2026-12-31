@@ -11,6 +11,7 @@ T = TypeVar("T")
 
 
 class _Predicate(Enum):
+    """Filter markers: p.ALL keeps every row, p.NULL keeps the rows whose value is null."""
     ALL = "all"
     NULL = "null"
 

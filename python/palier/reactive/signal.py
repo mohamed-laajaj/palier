@@ -179,6 +179,10 @@ class Signal(Generic[T]):
 
 
 class State(Signal[T]):
+    """A signal you can write: read it with x(), write x.set(value) in a command.
+
+    p.state and the controls return one.
+    """
     def __init__(self, value: T) -> None:
         super().__init__(value)
         self._guards: list[tuple[Owner, Callable[[T], T]]] = []

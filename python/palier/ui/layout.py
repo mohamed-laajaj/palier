@@ -24,6 +24,11 @@ def locale() -> str:
 def page(
     *, title: str = "Palier", layout: str = "centered", theme: Theme | str | None = None, locale: str | None = None
 ) -> None:
+    """Set the window title, width, theme and language of the app.
+
+    layout is "centered" or "wide". theme and locale override [ui] in palier.toml; with
+    neither, the language is English.
+    """
     if layout not in ("centered", "wide"):
         raise ValueError("layout must be 'centered' or 'wide'.")
     screen = current()
@@ -39,6 +44,15 @@ def page(
 
 
 class _Sidebar:
+    """The side panel of the page.
+
+    Use it without parentheses.
+
+    Example:
+
+        with p.sidebar:
+            p.toggle("Details")
+    """
     def __enter__(self) -> None:
         if current_owner().island:
             raise ValueError("A chat block cannot mount outside its slot.")
@@ -127,6 +141,15 @@ def analysis(*, span: int | None = None) -> AbstractContextManager[None]:
 def card(
     title: str | None = None, *, subtitle: str | None = None, span: int | None = None
 ) -> AbstractContextManager[None]:
+    """Group content in a card, with an optional title and subtitle.
+
+    Use it as a context manager; span counts columns of the enclosing p.grid.
+
+    Example:
+
+        with p.card("Revenue"):
+            p.metric("Total", 1200, format="EUR")
+    """
     return _container("card", {"title": title, "subtitle": subtitle}, span)
 
 

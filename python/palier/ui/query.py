@@ -321,6 +321,24 @@ def query(
     ttl: float | str = 0,
     stale_while_revalidate: float | str = 0,
 ) -> Any:
+    """Run a slow or blocking read in the background; the result is a signal.
+
+    Only the signals listed in inputs= are tracked, and they arrive as arguments: do not read
+    signals inside the function. def runs on a thread, async def on the event loop. A
+    parameter named ctx receives the p.Context. .loading, .stale and .error are signals, and
+    .refresh() runs it again. ttl= and scope= control reuse; a scope="global" result is shared
+    by everyone and its ctx.user is anonymous.
+
+    Example:
+
+        n = p.number("Units", 1, min=1)
+
+        @p.query(inputs={"n": n})
+        def price(n):
+            return n * 25
+
+        p.metric("Price", price)
+    """
     def decorate(fn: Callable[..., Any]) -> Query[Any]:
         return Query(
             fn,
@@ -343,6 +361,19 @@ def stream(*, inputs: Inputs | None = None) -> _StreamDecorator: ...
 
 
 def stream(func: Callable[..., Any] | None = None, /, *, inputs: Inputs | None = None) -> Any:
+    """Like p.query for an async generator: each value it yields replaces the previous one.
+
+    Yield complete snapshots, not increments. An HTML export keeps the first value only.
+
+    Example:
+
+        @p.stream
+        async def progress():
+            yield "Reading"
+            yield "Done"
+
+        p.text(progress)
+    """
     def decorate(fn: Callable[..., Any]) -> Query[Any]:
         return Query(fn, inputs=inputs, stream=True)
 

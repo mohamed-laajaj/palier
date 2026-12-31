@@ -22,6 +22,11 @@ Outcome = Literal["done", "failed", "unknown"]
 
 
 class Command:
+    """What @p.command returns: give it to p.button or p.form, then read its signals.
+
+    .pending is True while an async command runs, .error holds a public message and .result
+    the value returned by the last success.
+    """
     def __init__(self, func: Callable[..., Any], invalidates: Sequence[Target]) -> None:
         self.screen = current()
         self.jobs = self.screen.jobs
@@ -165,6 +170,23 @@ def command(*, invalidates: Sequence[Target] = ()) -> Callable[[Callable[..., An
 def command(
     func: Callable[..., Any] | None = None, /, *, invalidates: Sequence[Target] = ()
 ) -> Command | Callable[[Callable[..., Any]], Command]:
+    """Turn a function into a write that the reader triggers with p.button or p.form.
+
+    The returned p.Command is not called directly. The function may be def or async def; a
+    parameter named ctx receives the p.Context. invalidates= refreshes those queries or SQL
+    datasets after a success. A failed command, or one with an unknown outcome, is not
+    replayed.
+
+    Example:
+
+        @p.command
+        def save(quantity):
+            return f"Saved {quantity}"
+
+        n = p.number("Quantity", 1)
+        p.button("Save", command=save, args=(n,))
+        p.text(p.derived(lambda: save.result() or "Not saved"))
+    """
     def decorate(fn: Callable[..., Any]) -> Command:
         return Command(fn, invalidates)
 
@@ -181,6 +203,13 @@ def button(
     variant: Literal["primary", "secondary", "tertiary"] = "secondary",
     span: int | None = None,
 ) -> None:
+    """Button that runs a @p.command.
+
+    args is a tuple, or a function returning one; a signal in it is replaced by its value.
+    The command receives the values the button was showing, kept on the server: the browser
+    never sends them. The button is disabled while the command is pending or an argument is
+    still loading.
+    """
     screen = current()
     if not isinstance(command, Command) or command.jobs is not screen.jobs:
         raise TypeError("button requires a @p.command declared in this session.")

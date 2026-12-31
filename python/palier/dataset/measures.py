@@ -28,32 +28,40 @@ class Measure:
 
 
 def count() -> Measure:
+    """Measure counting rows, nulls included: d.aggregate(rows=p.count())."""
     return Measure("count", None)
 
 
 def sum(column: str) -> Measure:
+    """Measure adding up a column: d.aggregate(total=p.sum("amount"))."""
     return Measure("sum", column)
 
 
 def mean(column: str) -> Measure:
+    """Measure averaging a column, for d.aggregate."""
     return Measure("mean", column)
 
 
 def min(column: str) -> Measure:
+    """Measure of the smallest value of a column, for d.aggregate."""
     return Measure("min", column)
 
 
 def max(column: str) -> Measure:
+    """Measure of the largest value of a column, for d.aggregate."""
     return Measure("max", column)
 
 
 def count_distinct(column: str) -> Measure:
+    """Measure counting the distinct non-null values of a column."""
     return Measure("count_distinct", column)
 
 
 def median(column: str) -> Measure:
+    """Measure of the median of a column, for d.aggregate."""
     return Measure("median", column)
 
 
 def quantile(column: str, q: float) -> Measure:
+    """Measure of the q quantile of a column, q in [0, 1], interpolated linearly."""
     return Measure("quantile", column, q)

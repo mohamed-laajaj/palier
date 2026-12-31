@@ -145,6 +145,17 @@ def slider(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[Number]:
+    """Numeric slider. Returns a state: pass it to outputs, or read n() in p.derived.
+
+    Without value it starts at min. It holds a float if value, min, max or step is a float,
+    otherwise an int. A value outside the bounds, or off the step grid counted from min, is
+    refused. With bind=, the bound state supplies the value.
+
+    Example:
+
+        n = p.slider("Quantity", 1, 100, 4)
+        p.metric("Total", p.derived(lambda: n() * 25))
+    """
     return _numeric(
         "slider", label, min, max, min if value is None else value, step, bind, key, span, disabled, url
     )
@@ -163,6 +174,12 @@ def number(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[Number]:
+    """Numeric field for a typed value. Returns a state.
+
+    Without value it starts at min, else at 0 (at max when max is negative). The int or float
+    rule is the one of p.slider. A typed value need not fall on step, the field's increment,
+    but one outside min and max is refused.
+    """
     if value is None:
         value = min if min is not None else (max if max is not None and max < 0 else 0)
     return _numeric("number_input", label, min, max, value, step, bind, key, span, disabled, url)
@@ -178,6 +195,19 @@ def toggle(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[bool]:
+    """On/off switch. Returns a boolean state.
+
+    To show or hide content, read it inside @p.view: reading it at the top level raises.
+
+    Example:
+
+        details = p.toggle("Details")
+
+        @p.view
+        def panel():
+            if details():
+                p.text("Shown while the switch is on.")
+    """
     def decode(raw: Any) -> bool:
         if type(raw) is not bool:
             raise ValueError("Expected a boolean.")
@@ -198,6 +228,11 @@ def input(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[str]:
+    """Single-line text field. Returns a string state.
+
+    Text longer than max_chars is refused. url= copies the value into the page address,
+    so never use it for private data.
+    """
     return _control(
         "text_input",
         label,
@@ -653,6 +688,10 @@ def select(
 def textarea(label: str, value: str = "", *, placeholder: str | None = None, height: int = 120,
              max_chars: int | None = None, bind: State[str] | None = None, key: str | None = None,
              span: int | None = None, disabled: bool = False, url: str | None = None) -> State[str]:
+    """Multi-line text field, height in pixels. Returns a string state.
+
+    max_chars and url= behave as in p.input.
+    """
     return _control("text_area", label, value, lambda raw: _string(raw, max_chars),
                     {"placeholder": placeholder, "max_chars": max_chars, "height": height},
                     bind=bind, key=key, span=span, disabled=disabled, url=url)
@@ -662,6 +701,17 @@ def date(label: str, value: Date | tuple[Date, Date] | None = None, *, min: Date
          max: Date | None = None, range: bool = False, bind: State[Any] | None = None,
          key: str | None = None, span: int | None = None, disabled: bool = False,
          url: str | None = None) -> State[Any]:
+    """Date picker; range=True or a pair of dates makes it a range. Returns a state.
+
+    It holds a datetime.date, or a (start, end) tuple for a range. Without value it starts at
+    the server's current date, moved inside min and max. Give a range to p.between to filter
+    a date column.
+
+    Example:
+
+        period = p.date("Period", range=True)
+        p.text(p.derived(lambda: f"{period()[0]} to {period()[1]}"))
+    """
     initial: Any = bind.peek() if bind is not None else value
     ranged = range or isinstance(initial, (tuple, list))
     if initial is None:

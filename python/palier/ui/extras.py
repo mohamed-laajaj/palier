@@ -79,6 +79,10 @@ def form(
 
 @dataclass(frozen=True)
 class UploadedFile:
+    """A file received by p.upload, held in memory.
+
+    name and type are declared by the browser; size is in bytes and read() returns the content.
+    """
     name: str
     type: str
     data: bytes
@@ -99,6 +103,16 @@ def upload(
     span: int | None = None,
     disabled: bool = False,
 ) -> State[UploadedFile | None]:
+    """File picker. Returns a state holding None, then a p.UploadedFile.
+
+    max_bytes can be set from 1 byte to 100 MiB. The name and type are what the browser
+    declares: check the content before using it.
+
+    Example:
+
+        file = p.upload("Receipt", max_bytes=2 * 1024**2)
+        p.text(p.derived(lambda: file().name if file() else "No file"))
+    """
     if type(max_bytes) is not int or not 1 <= max_bytes <= 100 << 20:
         raise ValueError("Upload size must be between 1 byte and 100 MiB.")
     screen = current()

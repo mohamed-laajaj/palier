@@ -49,6 +49,8 @@ Le projet ne déclare ni liste d’API stables ou expérimentales, ni règle de 
 
 ### Ce que couvrirait la promesse
 
+Certains éléments provisoires passent aussi par un nom stable. Quand les deux lignes s’appliqueraient, la ligne provisoire aurait la priorité : les méthodes qu’un adaptateur `p.ChatStore` doit fournir, le côté navigateur de `p.component`, les champs servis par `/metrics` et le comportement propre à BigQuery seraient tous provisoires.
+
 | Niveau | Contenu | Règle proposée |
 |---|---|---|
 | Stable | `import palier as p` ; les noms de `palier.__all__` avec leurs paramètres, méthodes et attributs documentés ; les commandes `init`, `run`, `docs`, `theme` et `export html` avec leurs options documentées ; les clés `[ui]`, `[sources]` et `[warehouses]` de `palier.toml` ; les réglages d’exploitation du [guide d’exploitation](OPERATIONS.md#réglages) ; les routes `/health`, `/ready` et `/metrics` | Changement incompatible uniquement dans une version majeure |
@@ -112,7 +114,7 @@ for name in sorted(old.keys() | new.keys()):
 python3 compare_api.py current.json candidate.json
 ```
 
-Aucune sortie signifie que les signatures listées concordent. Cela ne dit rien du comportement, des attributs des classes, des commandes ni des réglages.
+Aucune sortie signifie que les signatures listées concordent. Cela ne dit rien du comportement, des attributs des classes, des commandes ni des réglages. Elle ne liste pas non plus les méthodes du protocole `p.ChatStore` : si vous avez écrit un adaptateur, lancez ses tests sur la nouvelle version.
 
 4. Lancez vos propres tests. Exportez votre application depuis les deux environnements avec les mêmes paramètres et `--strict`, puis comparez les chiffres.
 5. Gardez l’environnement précédent tant que vous pourriez devoir [revenir en arrière](OPERATIONS.md#revenir-en-arrière).

@@ -49,6 +49,8 @@ The project declares no stable or experimental API list, no deprecation rule, no
 
 ### What the promise would cover
 
+Some provisional items are also reached through a stable name. Where both rows would apply, the provisional one would take precedence: the methods a `p.ChatStore` adapter must provide, the browser side of `p.component`, the fields served by `/metrics` and behaviour specific to BigQuery would all be provisional.
+
 | Level | Contents | Proposed rule |
 |---|---|---|
 | Stable | `import palier as p`; the names in `palier.__all__` with their documented parameters, methods and attributes; the commands `init`, `run`, `docs`, `theme` and `export html` with their documented options; the `[ui]`, `[sources]` and `[warehouses]` keys of `palier.toml`; the operator settings in [operations](OPERATIONS.md#settings); the `/health`, `/ready` and `/metrics` routes | Incompatible changes only in a major version |
@@ -112,7 +114,7 @@ for name in sorted(old.keys() | new.keys()):
 python3 compare_api.py current.json candidate.json
 ```
 
-No output means the listed signatures match. It says nothing about behaviour, class attributes, commands or settings.
+No output means the listed signatures match. It says nothing about behaviour, class attributes, commands or settings. Nor does it list the methods of the `p.ChatStore` protocol: if you wrote an adapter, run its tests against the new release.
 
 4. Run your own tests. Export your app from both environments with the same parameters and `--strict`, and compare the figures.
 5. Keep the previous environment until you no longer need to [roll back](OPERATIONS.md#roll-back).

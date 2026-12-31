@@ -335,3 +335,138 @@ def test_data_change_does_not_restart_the_worker_on_every_poll(tmp_path: Path, m
     worker.watch_file(data)
     steps = [lambda: data.write_text("a\n12\n"), None, None, lambda: data.write_text("a\n123\n"), None]
     assert _drive_watch(worker, monkeypatch, steps) == 2
+
+
+@pytest.mark.parametrize("source_kind", ["entry", "import"])
+@pytest.mark.parametrize("after_load", ["revert_to_a", "keep_b"])
+def test_watch_reconciles_save_around_compilation_without_spurious_remount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source_kind: str, after_load: str
+) -> None:
+    entry = tmp_path / "app.py"
+    if source_kind == "entry":
+        target = entry
+        pattern = 'import palier as p\np.text("{}")\n'
+        loader, method = Path, "read_bytes"
+    else:
+        target = tmp_path / "o2_save_around_import.py"
+        pattern = 'value = "{}"\n'
+        entry.write_text("import palier as p\nfrom o2_save_around_import import value\np.text(value)\n", encoding="utf-8")
+        loader, method = worker_module._LiveSource, "get_data"
+        monkeypatch.syspath_prepend(str(tmp_path))
+    target.write_text(pattern.format("A"), encoding="utf-8")
+    stamp = target.stat()
+
+    def atomic_save(value: str) -> None:
+        staged = tmp_path / "replacement.py"
+        staged.write_text(pattern.format(value), encoding="utf-8")
+        os.utime(staged, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        staged.replace(target)
+
+    original = getattr(loader, method)
+    saved_b = False
+
+    def save_before_read(receiver, *args, **kwargs):
+        nonlocal saved_b
+        path = receiver if source_kind == "entry" else Path(args[0])
+        if path == target and not saved_b:
+            saved_b = True
+            atomic_save("B")
+        return original(receiver, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(loader, method, save_before_read)
+    with _running(entry) as (worker, app, ops):
+        app.run()
+        assert saved_b and _body(ops) == "B"
+        reads = _track_source_reads(monkeypatch, tmp_path)
+        if after_load == "revert_to_a":
+            atomic_save("A")
+        restarts = _drive_watch(worker, monkeypatch, [None, None, None])
+        expected = "A" if after_load == "revert_to_a" else "B"
+        assert _body(ops) == expected
+        assert restarts == int(after_load == "revert_to_a")
+        assert reads == [target.name]
+        if source_kind == "import":
+            assert not (tmp_path / "__pycache__").exists()
+
+
+@pytest.mark.parametrize("zero_inode", [False, True])
+def test_real_chmod_and_zero_inode_preserve_idle_silence_and_detect_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zero_inode: bool
+) -> None:
+    helper = tmp_path / "o2_chmod_helper.py"
+    helper.write_text('val = "v1"\n', encoding="utf-8")
+    entry = tmp_path / "app.py"
+    entry.write_text("import palier as p, o2_chmod_helper\np.text(o2_chmod_helper.val)\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    initial = helper.stat()
+    if zero_inode:
+        real_meta = worker_module._source_meta
+
+        def without_inode(path: Path):
+            meta = real_meta(path)
+            return None if meta is None else (meta[0], 0, meta[2], meta[3], meta[4])
+
+        monkeypatch.setattr(worker_module, "_source_meta", without_inode)
+
+    with _running(entry) as (worker, app, ops):
+        app.run()
+        assert _body(ops) == "v1"
+        reads = _track_source_reads(monkeypatch, tmp_path)
+        seen_after_chmod: list[str] = []
+
+        def do_chmod() -> None:
+            assert reads == []
+            for path in (entry, helper):
+                path.chmod((path.stat().st_mode & 0o777) ^ 0o100)
+
+        def do_edit() -> None:
+            seen_after_chmod.extend(reads)
+            staged = tmp_path / "next_helper.py"
+            staged.write_text('val = "v2"\n', encoding="utf-8")
+            os.utime(staged, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            staged.replace(helper)
+
+        restarts = _drive_watch(worker, monkeypatch, [None, None, do_chmod, None, None, do_edit, None, None])
+        assert sorted(seen_after_chmod) == ["app.py", "o2_chmod_helper.py"]
+        assert restarts == 1
+        assert _body(ops) == "v2"
+        assert reads.count("o2_chmod_helper.py") == 2
+
+
+def test_digest_bound_reads_at_most_limit_plus_one_byte(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    limit = worker_module._DIGEST_MAX_BYTES
+    path = tmp_path / "bounded.py"
+    chunks: list[tuple[int, int]] = []
+    real_open = Path.open
+
+    def counted_open(self, mode="r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        if self != path or mode != "rb":
+            return handle
+
+        class _Tracked:
+            def __enter__(self):
+                handle.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                return handle.__exit__(*exc)
+
+            def read(self, n=-1):
+                data = handle.read(n)
+                chunks.append((n, len(data)))
+                return data
+
+        return _Tracked()
+
+    monkeypatch.setattr(Path, "open", counted_open)
+    path.write_bytes(b"x" * limit)
+    assert worker_module._source_digest(path, limit) is not None
+    assert chunks == [(limit + 1, limit)]
+    chunks.clear()
+    path.write_bytes(b"x" * (limit + 64))
+    assert worker_module._source_digest(path, limit + 64) is None
+    assert chunks == []
+    assert worker_module._source_digest(path, limit) is None
+    assert chunks == [(limit + 1, limit + 1)]

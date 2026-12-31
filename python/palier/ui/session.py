@@ -62,10 +62,14 @@ class Program:
     broker: Broker = field(default_factory=Broker, compare=False, repr=False)
 
     @classmethod
-    def load(cls, path: Path, project: Project | None = None, *, worker: WorkerLoop | None = None) -> Program:
+    def load(
+        cls, path: Path, project: Project | None = None, *, worker: WorkerLoop | None = None,
+        read_source: Callable[[Path], str] | None = None,
+    ) -> Program:
         project = project or load_project(path)
         try:
-            code = compile(path.read_text(encoding="utf-8"), str(path), "exec", dont_inherit=True)
+            source = read_source(path) if read_source else path.read_text(encoding="utf-8")
+            code = compile(source, str(path), "exec", dont_inherit=True)
         except (OSError, UnicodeError, SyntaxError) as exc:
             return cls(path, project, None, without_frames(exc), Broker(worker))
         return cls(path, project, code, broker=Broker(worker))

@@ -19,6 +19,7 @@ from types import CodeType
 from typing import Any, BinaryIO
 from weakref import WeakSet
 
+from .config import load_project
 from .dataset.parquet import source_revision as _file_revision
 from .diagnostics import Journal, claim, observing, report, without_frames
 from .errors import PalierError
@@ -394,6 +395,7 @@ def is_local_project_file(path: Path, project_root: Path) -> bool:
 _DIGEST_MAX_BYTES = 256 * 1024
 _Meta = tuple[int, int, int, int, int]
 _Revision = tuple[_Meta, bytes | None] | None
+_UNSTABLE_META: _Meta = (-1, -1, -1, -1, -1)
 
 
 def _is_local_py(path: Path, project_root: Path) -> bool:
@@ -408,6 +410,12 @@ def _source_meta(path: Path) -> _Meta | None:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def _bytes_digest(data: bytes) -> bytes | None:
+    if len(data) > _DIGEST_MAX_BYTES:
+        return None
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
 def _source_digest(path: Path, size: int) -> bytes | None:
     if size > _DIGEST_MAX_BYTES:
         return None
@@ -416,9 +424,20 @@ def _source_digest(path: Path, size: int) -> bytes | None:
             data = source.read(_DIGEST_MAX_BYTES + 1)
     except OSError:
         return None
-    if len(data) > _DIGEST_MAX_BYTES:
-        return None
-    return hashlib.blake2b(data, digest_size=16).digest()
+    return _bytes_digest(data)
+
+
+def _compiled_revision(
+    size: int,
+    digest: bytes | None,
+    meta_before: _Meta | None,
+    meta_after: _Meta | None,
+) -> _Revision:
+    """Bind the watch baseline to the bytes actually compiled, even across a concurrent save."""
+    if meta_before is not None and meta_before == meta_after:
+        return meta_before, digest
+    meta: _Meta = (-1, -1, size, -1, -1) if digest is not None else _UNSTABLE_META
+    return meta, digest
 
 
 def _source_revision(path: Path) -> _Revision:
@@ -433,11 +452,21 @@ class _LiveSource(importlib.machinery.SourceFileLoader):
     """Load watched source even when size and mtime match a stale .pyc."""
 
     def get_code(self, fullname: str) -> CodeType:
-        return self.source_to_code(self.get_data(self.path), self.path)
+        abs_path = Path(os.path.abspath(self.path))
+        meta_before = _source_meta(abs_path)
+        try:
+            data = self.get_data(self.path)
+        except OSError:
+            _IMPORT_WATCHER.record_missing(abs_path)
+            raise
+        meta_after = _source_meta(abs_path)
+        rev = _compiled_revision(len(data), _bytes_digest(data), meta_before, meta_after)
+        _IMPORT_WATCHER.record_compiled(abs_path, rev)
+        return self.source_to_code(data, self.path)
 
 
 class _ImportWatcher:
-    """Record on-disk revisions of local project modules at import time, before the first poll."""
+    """Record revisions of the exact local module bytes compiled, before the first poll."""
 
     def __init__(self) -> None:
         self._workers: WeakSet[Worker] = WeakSet()
@@ -454,6 +483,20 @@ class _ImportWatcher:
                     idx = len(sys.meta_path)
                 sys.meta_path.insert(idx, self)
 
+    def record_compiled(self, abs_path: Path, revision: _Revision) -> None:
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            if worker.watching and _is_local_py(abs_path, worker._watch_root):
+                worker._record_import(abs_path, revision)
+
+    def record_missing(self, abs_path: Path) -> None:
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            if worker.watching and _is_local_py(abs_path, worker._watch_root):
+                worker._record_missing_import(abs_path)
+
     def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
         if getattr(self._local, "active", False):
             return None
@@ -469,16 +512,15 @@ class _ImportWatcher:
         if spec is None or not spec.has_location or not spec.origin or not spec.origin.endswith(".py"):
             return spec
         abs_path = Path(os.path.abspath(spec.origin))
-        rev: _Revision = None
-        loaded = False
-        for worker in workers:
-            if worker.watching and is_local_project_file(abs_path, worker._watch_root):
-                if not loaded:
-                    rev = _source_revision(abs_path)
-                    loaded = True
-                worker._record_import(abs_path, rev)
-        if loaded and type(spec.loader) is importlib.machinery.SourceFileLoader:
+        matched = [w for w in workers if w.watching and is_local_project_file(abs_path, w._watch_root)]
+        if not matched:
+            return spec
+        if type(spec.loader) is importlib.machinery.SourceFileLoader:
             spec.loader = _LiveSource(fullname, spec.origin)
+        else:
+            rev = _source_revision(abs_path)
+            for worker in matched:
+                worker._record_import(abs_path, rev)
         return spec
 
 
@@ -501,15 +543,33 @@ class Worker:
         self._stopping = threading.Event()
         self._restarting = threading.Lock()
         self._async_worker = WorkerLoop()
-        self._entry_revision = _source_revision(self.path) if self.watching else None
-        self.program = Program.load(path, worker=self._async_worker)
+        self.program, self._entry_revision = self._load_program()
         if self.watching:
             _IMPORT_WATCHER.register(self)
+
+    def _load_program(self) -> tuple[Program, _Revision]:
+        """Compile the entry script once and bind the watch revision to those exact bytes."""
+        revision: _Revision = None
+
+        def read_source(path: Path) -> str:
+            nonlocal revision
+            before = _source_meta(path)
+            raw = path.read_bytes()
+            # Use the exact bytes, including CRLF, not a second disk read.
+            revision = _compiled_revision(len(raw), _bytes_digest(raw), before, _source_meta(path))
+            return raw.decode("utf-8")
+
+        program = Program.load(self.path, worker=self._async_worker, read_source=read_source if self.watching else None)
+        return program, revision
 
     def _record_import(self, path: Path, revision: _Revision) -> None:
         with self._watch_lock:
             self._imported_revisions[path] = revision
             self._absent_modules.discard(path)
+
+    def _record_missing_import(self, path: Path) -> None:
+        with self._watch_lock:
+            self._absent_modules.add(path)
 
     def _snapshot_imported(self) -> list[tuple[Path, _Revision]]:
         with self._watch_lock:
@@ -536,16 +596,16 @@ class Worker:
                 self._absent_modules.update(self._imported_revisions)
                 self._absent_modules = {p for p in self._absent_modules if not p.is_file()}
                 self._imported_revisions.clear()
-            self._entry_revision = _source_revision(self.path) if self.watching else None
             # Adopt the current inputs before remounting. Otherwise an edit
             # to a watched data file would keep triggering the same reload.
             for path in list(self._extra_watched):
                 self._extra_watched[path] = _file_revision(path)
             try:
-                self.program = Program.load(self.path, worker=self._async_worker)
+                self.program, self._entry_revision = self._load_program()
             except (ValueError, OSError) as exc:
                 # A bad edit must stop serving the old data, not the watcher.
                 self.program = Program(self.path, self.program.project, None, without_frames(exc))
+                self._entry_revision = _source_revision(self.path) if self.watching else None
             self.pipe.send({"op": "invalidate", "sid": "*"})
             for runner in list(self.runners.values()):
                 runner.inbox.put(("reload", self.program))
@@ -655,7 +715,6 @@ class Worker:
                 # The Studio frame previews the saved CSS itself. A theme
                 # change must not re-run the script or discard its selection.
                 # Still reload on data changes and invalid configurations.
-                from .config import load_project
                 try:
                     project = load_project(self.path)
                     files[config] = hash((project.sources, project.warehouses))
@@ -719,22 +778,30 @@ class Worker:
             project = self.program.project
             return tuple(_file_revision(Path(project.root) / file) for _, file in project.sources)
 
-        def baseline() -> tuple[dict[Path, int | tuple[int, ...] | None], dict[Path, bytes]]:
+        def baseline() -> tuple[
+            dict[Path, int | tuple[int, ...] | None],
+            dict[Path, bytes],
+            dict[Path, _Revision],
+        ]:
             snap = self._watched_snapshot()
             digests: dict[Path, bytes] = {}
+            adopted: dict[Path, _Revision] = {}
             if self._entry_revision is not None:
                 snap[self.path] = self._entry_revision[0]
                 if self._entry_revision[1] is not None:
                     digests[self.path] = self._entry_revision[1]
+            else:
+                snap.setdefault(self.path, None)
             snap.update(self._extra_watched)
             for path, revision in self._snapshot_imported():
                 if path in snap and revision is not None:
+                    adopted[path] = revision
                     snap[path] = revision[0]
                     if revision[1] is not None:
                         digests[path] = revision[1]
-            return snap, digests
+            return snap, digests, adopted
 
-        seen, digests = baseline()
+        seen, digests, adopted = baseline()
         inputs = revisions()
         while True:
             time.sleep(WATCH_EVERY)
@@ -750,10 +817,13 @@ class Worker:
                     if path in now:
                         seen.setdefault(path, revision)
                 for path, imported_rev in self._snapshot_imported():
-                    if path in now and path not in seen and imported_rev is not None:
+                    if path in now and imported_rev is not None and adopted.get(path) != imported_rev:
+                        adopted[path] = imported_rev
                         seen[path] = imported_rev[0]
                         if imported_rev[1] is not None:
                             digests[path] = imported_rev[1]
+                        else:
+                            digests.pop(path, None)
                 changed = False
                 for path, rev in list(seen.items()):
                     if path not in now:
@@ -776,7 +846,7 @@ class Worker:
                 latest = revisions()
                 if changed or inputs != latest:
                     self._restart()
-                    seen, digests = baseline()
+                    seen, digests, adopted = baseline()
                     inputs = revisions()
                 else:
                     seen = now

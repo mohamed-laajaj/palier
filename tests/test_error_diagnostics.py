@@ -502,3 +502,53 @@ def test_wakeups_contain_application_exit(visit, journal, monkeypatch, route):
     [line], [incident] = journal(), incidents(frames)
     assert "SystemExit" in line and told(frames) == {incident["reference"]}
     assert PRIVATE not in repr(frames)
+
+
+def test_reused_exception_keeps_the_cause_of_the_committed_signal():
+    import palier as p
+    from palier.reactive import Runtime
+
+    runtime, issue = Runtime(), ValueError(PRIVATE)
+    with runtime.mount():
+        level, bound = p.state(0), p.state(0)
+
+        @p.derived
+        def quote():
+            if level():
+                raise issue from TimeoutError()
+            raise issue from LookupError()
+
+        @p.derived
+        def domain():
+            with pytest.raises(ValueError):
+                quote()
+            return level()
+
+        def validate(value, old):
+            if value:
+                raise RuntimeError("rejected revision")
+            return value
+
+        runtime.constrain(bound, domain, validate)
+    try:
+        with pytest.raises(RuntimeError, match="rejected revision"):
+            level.set(1)
+        with pytest.raises(ValueError) as failed:
+            quote.peek()
+        assert level.peek() == 0 and isinstance(failed.value.__cause__, LookupError)
+    finally:
+        runtime.close()
+
+
+def test_sync_queries_capture_their_failure_before_thread_handoff(visit, journal):
+    _, frames = visit("""
+issue = ValueError("private")
+@p.query
+def first(): raise issue
+@p.query
+def second(): raise issue
+p.text(first)
+p.text(second)""")
+    lines = journal()
+    assert len(incidents(frames)) == len(told(frames)) == len(lines) == 2
+    assert {line.split()[-1] for line in lines} == {"first", "second"}

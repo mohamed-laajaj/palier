@@ -85,6 +85,8 @@ class Screen:
         self.controls: dict[str, Control] = {}
         self.owners: dict[str, Owner] = {}
         self.chart_filters: dict[str, tuple[int, int]] = {}
+        self._filter_views: dict[str, tuple[frozenset[int], Props | None]] = {}
+        self._links_changed = False
         self.kinds: dict[str, str] = {}
         self.urls = UrlBindings(self)
         self.recovery = Recovery()
@@ -177,6 +179,16 @@ class Screen:
         owner = self.owners.get(ident)
         return owner is not None and owner.suspended
 
+    def _invalidate_links(self) -> None:
+        self._links_changed = True
+
+    def _filter_sources(self, ident: str, inputs: frozenset[int]) -> list[str]:
+        # A shared dimension offers one active chart, never the state itself.
+        links = {state: chart for chart, (state, selection) in self.chart_filters.items()
+                 if chart != ident and not self.is_suspended(chart)
+                 and (state in inputs or selection in inputs)}
+        return list(links.values())
+
     def active_bindings(self, state: State[Any]) -> list[Callable[[Any], Any]]:
         return [encode for owner, encode in self.bindings.get(state, ()) if not owner.suspended]
 
@@ -190,7 +202,9 @@ class Screen:
         self.forms.pop(ident, None)
         self.submits.pop(ident, None)
         self.kinds.pop(ident, None)
-        self.chart_filters.pop(ident, None)
+        if self.chart_filters.pop(ident, None) is not None:
+            self._invalidate_links()
+        self._filter_views.pop(ident, None)
         owner = self.owners.pop(ident, None)
         control = self.controls.pop(ident, None)
         if control is not None and owner is not None:
@@ -234,6 +248,13 @@ class Screen:
             self.owners[ident] = owner
         if self.prefix and owner is not None:
             owner._bindings.callback(self._remove, ident)
+        if not self.exporting and (filter_inputs or (kind == "chart" and control is not None)):
+            self._invalidate_links()
+            if filter_inputs:
+                self._filter_views[ident] = (filter_inputs, None)
+            if self.prefix and owner is not None:
+                owner.on_suspend(self._invalidate_links)
+                owner.on_resume(self._invalidate_links)
         if control is not None and owner is not None:
             if self.form is not None:
                 if "menu" in props or kind not in ("selectbox", "multiselect", "toggle", "text_input", "text_area", "date_input", "date_range", "number_input", "slider"):
@@ -277,13 +298,9 @@ class Screen:
                     if island and kind == "chart" and result.get("zoom_group"):
                         result = {**result, "zoom_group": f"b:{island}:{result['zoom_group']}"}
                     if filter_inputs and self.chart_filters and not self.exporting:
-                        # A bound state can drive several charts. Offer only
-                        # one control per dimension, never the state itself.
-                        links = {state: chart for chart, (state, selection) in self.chart_filters.items()
-                                 if chart != ident and not self.is_suspended(chart)
-                                 and (state in filter_inputs or selection in filter_inputs)}
+                        links = self._filter_sources(ident, filter_inputs)
                         if links:
-                            result["filter_sources"] = list(links.values())
+                            result["filter_sources"] = links
                     if any(source._stale for source in sources.values()):
                         result["_stale"] = True
                     op = {**base, "props": result}
@@ -364,7 +381,28 @@ class Screen:
                     self.table_roots[ident] = root
             else:
                 self._tables.pop(ident, None)
+            if ident in self._filter_views:
+                # Cache only the emitted envelope, after removing any table IPC or handle.
+                self._filter_views[ident] = (self._filter_views[ident][0], op)
             yield op
+        if self._links_changed:
+            self._links_changed = False
+            for ident, (inputs, previous_op) in self._filter_views.items():
+                if ident in self._dirty or previous_op is None or self.is_suspended(ident):
+                    continue
+                if previous_op["kind"] in ("error", "spinner"):
+                    continue
+                links = self._filter_sources(ident, inputs)
+                props = previous_op["props"]
+                if links != props.get("filter_sources", []):
+                    props = props.copy()
+                    if links:
+                        props["filter_sources"] = links
+                    else:
+                        props.pop("filter_sources")
+                    op = {**previous_op, "props": props}
+                    self._filter_views[ident] = (inputs, op)
+                    yield op
         self._dirty.clear()
 
     def close(self) -> None:
@@ -378,6 +416,7 @@ class Screen:
         self.owners.clear()
         self.commands.clear()
         self.bindings.clear()
+        self._filter_views.clear()
         self._dirty.clear()
         self._tables.clear()
         self.results.clear()

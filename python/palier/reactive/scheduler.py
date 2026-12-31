@@ -36,6 +36,12 @@ class _Turn:
     structural: bool = False
     publishing: bool = False
 
+    def record_origin(self, key: int) -> None:
+        # A remounted nested view gets a new ID, but shares its outer guard's
+        # feedback budget. Its own key still decides its lifetime.
+        if self.rendering is not None:
+            self.origins[key] = self.origins.get(self.rendering, self.rendering)
+
     def remember(self, node: Signal[Any]) -> None:
         if node in self.undo or self.publishing:
             return
@@ -63,6 +69,7 @@ class Runtime:
         self._thread = get_ident()
         self._ids = count(1)
         self._owners: dict[int, Owner] = {}
+        self._view_keys: dict[Owner, int] = {}
         self._nodes: dict[int, Signal[Any]] = {}
         self._path: dict[Derived[Any], None] = {}
         self._staged: _Writes | None = None
@@ -101,6 +108,9 @@ class Runtime:
                 raise ReactiveError("Owners cannot cross sessions.")
             parent._check_live()
         owner = Owner(self, parent)
+        if self._turn is not None and self._turn.rendering is not None:
+            self._view_keys[owner] = self._turn.rendering
+            owner._bindings.callback(self._view_keys.pop, owner)
         token = mounting.set(owner)
         try:
             yield owner
@@ -134,10 +144,7 @@ class Runtime:
         if turn is None:
             raise ReactiveError("Declare views inside a screen mount.")
         turn.mounts[key] = render
-        if turn.rendering is not None:
-            # A nested view gets a new ID if its enclosing guard remounts.
-            # Keep the original guard as the feedback boundary for this turn.
-            turn.origins[key] = turn.rendering
+        turn.record_origin(key)
 
     def unsettled(self) -> set[Signal[Any]]:
         """Return states whose current value is not yet a binding default."""
@@ -210,8 +217,7 @@ class Runtime:
             # Wait for sibling menus and for failed mounts to detach. A new
             # domain may already have been pulled by a structural read.
             self._turn.domains.add(key)
-            if self._turn.rendering is not None:
-                self._turn.origins[key] = self._turn.rendering
+            self._turn.record_origin(key)
             return
         initial = proposed()
         if initial is not target.peek():
@@ -253,6 +259,48 @@ class Runtime:
                         self.failure = "A view could not be committed. Open a new session."
                 raise
 
+    def _domain_phase(self, targets: set[State[Any]], structures: Container[int]) -> tuple[set[State[Any]], set[int]]:
+        """Settle a guard's inputs, decide its owner's lifetime, then normalize its controls."""
+        if not targets or not self._view_keys or (not structures and len(targets) == 1):
+            return targets, set()
+        owners = {target: {owner for owner, _ in target._guards if not owner.suspended} for target in targets}
+        normalizes: dict[Signal[Any], set[State[Any]]] = {}
+        for owner, target, domain, _ in self._domains.values():
+            if not owner.suspended:
+                normalizes.setdefault(domain, set()).add(target)
+                if target in owners:
+                    owners[target].add(owner)
+        guarded: dict[int, set[State[Any]]] = {}
+        for target, scopes in owners.items():
+            for scope in scopes:
+                ancestor: Owner | None = scope
+                while ancestor is not None:
+                    key = self._view_keys.get(ancestor)
+                    if key is not None:
+                        guarded.setdefault(key, set()).add(target)
+                    ancestor = ancestor.parent
+
+        ready = targets.copy()
+        if guarded and len(targets) > 1:
+            # A correction on one selection may close a sibling's menu, even
+            # when its guard has not yet been notified. Follow metadata only.
+            for target in targets:
+                pending: set[Signal[Any]] = {target}
+                seen = pending.copy()
+                while pending:
+                    source = pending.pop()
+                    for key in source._structures.keys() & guarded.keys():
+                        ready.difference_update(guarded[key] - {target})
+                    readers = (source._users | normalizes.get(source, set())) - seen
+                    pending.update(readers)
+                    seen.update(readers)
+        # Cyclic constraints use the existing bounded correction policy.
+        ready = ready or targets.copy()
+        decide = {key for key, bound in guarded.items() if key in structures and not ready.isdisjoint(bound)}
+        for key in decide:
+            ready.difference_update(guarded[key])
+        return ready, decide
+
     def _stabilize(self, stack: list[Signal[Any]], turn: _Turn) -> None:
         tick = self._tick
         bindings: dict[int, _Binding] = {}
@@ -260,7 +308,7 @@ class Runtime:
         corrected: dict[tuple[int, int], set[int]] = {}
         # Finish the entire push before pulling any leaf, including diamonds
         # reached by more than one source. Unobserved computations stay lazy.
-        while stack or turn.domains or turn.writes or turn.mounts or turn.deferred_structures:
+        while stack or turn.domains or turn.writes or turn.mounts or turn.deferred_structures or structures:
             for node, (value, error) in turn.writes.items():
                 turn.remember(node)
                 if not node.owner.disposed and node._replace(value, error):
@@ -287,8 +335,9 @@ class Runtime:
                         user._dirty = True
                         tick.invalidated.add(user.id)
                         stack.append(user)
-            # A correction is another source of this tick, never a second
-            # publication of a transient, out-of-domain value.
+            structures.update(turn.deferred_structures)
+            turn.deferred_structures.clear()
+            due: dict[int, _Rule] = {}
             for rule, (downer, target, domain, propose) in self._domains.items():
                 if downer.suspended:
                     continue
@@ -301,22 +350,27 @@ class Runtime:
                 previous = corrected.get(slot)
                 if previous and (rule in previous or any(old not in self._domains for old in previous)):
                     continue
+                due[rule] = self._domains[rule]
+            ready, decide = self._domain_phase({target for _, target, _, _ in due.values()}, structures)
+            turn.domains.clear()
+            for rule, (_, target, _, propose) in due.items():
+                if target not in ready:
+                    turn.domains.add(rule)
+                    continue
                 turn.remember(target)
                 value = propose()
                 if value is not target.peek() and target._replace(value):
+                    slot = (turn.origins.get(rule, rule), target.id)
                     corrected.setdefault(slot, set()).add(rule)
                     tick.changed.add(target.id)
                     stack.append(target)
-            turn.domains.clear()
-            if stack:
+            if stack or (turn.domains and not decide):
                 continue
-            if turn.deferred_structures:
-                structures.update(turn.deferred_structures)
-                turn.deferred_structures.clear()
             # Release *all* old keys first: sibling branches can exchange a
-            # control. Remounts can introduce constraints on other guards.
-            for key in sorted(structures):
-                sowner, sfn = structures[key]
+            # control. Decide a constraint's lifetime before applying it, but
+            # leave unrelated guards and new mounts behind stable domains.
+            for key in sorted(decide or structures):
+                sowner, sfn = structures.pop(key)
                 if sowner.disposed:
                     continue
                 if sowner.suspended:
@@ -325,7 +379,6 @@ class Runtime:
                 mount = sfn()
                 if mount is not None:
                     turn.mounts[key] = mount
-            structures.clear()
             # A dispose or resume hook may enqueue writes or domain checks.
             # Propagate them before mounting newly active views.
             if turn.writes or turn.domains:
@@ -333,7 +386,7 @@ class Runtime:
             # Children declared by this wave wait for their own parent domains.
             mounts, turn.mounts = turn.mounts, {}
             for key, render in sorted(mounts.items()):
-                turn.rendering = turn.origins.get(key, key)
+                turn.rendering = key
                 render()
             turn.rendering = None
 

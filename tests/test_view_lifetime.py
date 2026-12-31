@@ -1,0 +1,86 @@
+"""Bindings and filter actions belong to the visible, committed view."""
+
+import sys
+
+import pytest
+from test_keep_alive import latest, update
+
+
+@pytest.mark.parametrize("retained_domain", [False, True])
+def test_leaving_a_nested_view_does_not_normalize_its_parent(mount, retained_domain):
+    root_menu = 'p.select("Root", lambda: ["North", "South"], bind=chosen, key="root")'
+    app, ops = mount(f"""
+        import palier as p
+        opened = p.toggle("Open", True, key="open")
+        chosen = p.state("North")
+        p.metric("Choice", chosen, key="choice")
+        {root_menu if retained_domain else ""}
+        @p.view
+        def panel():
+            @p.view
+            def details():
+                if opened():
+                    p.select("Territory", lambda: ["North"] if opened() else ["South"],
+                             bind=chosen, key="territory")
+    """)
+    assert latest(ops, "choice")["value"] == "North"
+    ops.clear()
+    update(app, open=False)
+    assert "k:territory" not in app.screen.controls
+    assert len(app.screen.runtime.inspect()["domains"]) == int(retained_domain)
+    assert [op["props"]["value"] for op in ops if op.get("id") == "k:choice"] == []
+    update(app, open=True)
+    assert latest(ops, "territory")["value"] == "North"
+
+
+def test_surviving_domains_settle_before_a_siblings_structural_read(mount, monkeypatch):
+    seen = []
+    monkeypatch.setitem(sys.modules, "_lifetime_reads", seen)
+    app, _ = mount("""
+        import palier as p, _lifetime_reads as seen
+        step = p.slider("Step", 1, 3, 1, key="step")
+        choice, other = p.state("North"), p.state("x")
+        @p.derived
+        def display():
+            pair = step(), choice()
+            seen.append(pair)
+            return pair
+        eligible = p.derived(lambda: step() > 0)
+        @p.view
+        def reader():
+            display()
+            p.select("Other", lambda: ["x"] if step() == 1 else ["y"], bind=other)
+        @p.view
+        def choices():
+            if eligible():
+                p.select("Choice", lambda: ["North"] if step() == 1 else ["South"], bind=choice)
+    """)
+    seen.clear()
+    update(app, step=2)
+    assert seen == [(2, "South")]
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_root_metric_retargets_its_filter_without_a_value_change(mount, keep):
+    app, ops = mount(f"""
+        import palier as p
+        data = p.data([{{"r": "North", "v": 1}}, {{"r": "South", "v": 5}}])
+        chosen = p.state(p.Selection(("North",)))
+        p.metric("Sales", data.where(r=chosen).sum("v"), key="total")
+        def chart(key):
+            p.bar(data, x="r", y="v", select="r", bind=chosen, key=key)
+        p.navigation({{"A": lambda: chart("a"), "B": lambda: chart("b"), "Empty": lambda: None}},
+                     keep_alive={keep!r})
+    """)
+    assert latest(ops, "total")["filter_sources"] == ["k:a"]
+    versions = {"k:a": latest(ops, "a")["data_version"]}
+    for page, expected in [(1, ["k:b"]), (2, []), (0, ["k:a"])]:
+        ops.clear()
+        update(app, page=page)
+        sets = [op["props"] for op in ops if op.get("id") == "k:total"]
+        assert [(props["value"], props.get("filter_sources", [])) for props in sets] == [("1", expected)]
+        versions.update({op["id"]: op["props"]["data_version"] for op in ops if op.get("kind") == "chart"})
+    source = latest(ops, "total")["filter_sources"][0]
+    # This is the versioned payload issued by the visible clear-filter chip.
+    app.update(app.prepare({source: {"data_version": versions[source], "selection": {"rows": []}}}))
+    assert latest(ops, "total")["value"] == "6"

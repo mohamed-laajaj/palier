@@ -37,6 +37,8 @@ python -m pip install ".[data,duckdb,plotly]"
 
 Arrow est fourni avec le paquet de base. Ajoutez `data` pour Polars, `duckdb` pour le SQL local, `postgres` ou `bigquery` pour l’entrepôt correspondant, `bigquery-storage` pour Storage Read et `plotly` pour les figures Plotly. `remote` reste un alias des dépendances DuckDB.
 
+Consultez les [dépendances des modèles et de Plotly](EXAMPLES.md) pour lancer `palier init --template sales`, créer des figures ou utiliser Plotly Express.
+
 ## Langue et présentation
 
 Par défaut, Palier s’ouvre en anglais, même avec un navigateur français. Pour lancer les exemples en français, créez un fichier `palier.toml` à côté des scripts :

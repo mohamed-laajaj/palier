@@ -37,6 +37,8 @@ python -m pip install ".[data,duckdb,plotly]"
 
 The base install includes Arrow. Add `data` for Polars, `duckdb` for local SQL, `postgres` or `bigquery` for the corresponding warehouse, `bigquery-storage` for optional Storage Read, and `plotly` for Plotly figures. `remote` remains an alias for the DuckDB dependencies. The import is always `import palier as p`.
 
+The [template and Plotly guide](https://github.com/mohamed-laajaj/palier/blob/main/docs/EXAMPLES.md) lists the dependencies for `palier init --template sales`, figures and Plotly Express.
+
 ## Build an app
 
 - Pass a signal directly to an output. Read it with `value()` inside `@p.derived` for calculations or `@p.view` for structure. A top-level Python `if` runs at mount, not on every click.

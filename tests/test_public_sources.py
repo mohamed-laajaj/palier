@@ -153,5 +153,15 @@ def test_guide_example_mounts(path, code, tmp_path, mount):
     (tmp_path / "sales.csv").write_bytes((ROOT / "examples/reactive/sales.csv").read_bytes())
     app, ops = mount(code)
     app.settle()
+    if path.name == "EXAMPLES.md" and "plotly.express" in code:
+        from test_template_extras import express_error
+
+        if expected := express_error():
+            from palier.export import ExportScriptError, export_html
+
+            assert [op for op in ops if op.get("kind") == "error"]
+            with pytest.raises(ExportScriptError, match=expected):
+                export_html(code, str(tmp_path / "express.py"), strict=True)
+            return
     assert not [op for op in ops if op.get("kind") == "error"]
     assert any(op["op"] == "set" for op in ops)

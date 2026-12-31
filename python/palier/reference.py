@@ -119,6 +119,12 @@ p.button("Accept", command=accept, args=(quote,))
 p.text(p.derived(lambda: accept.result() or "Not accepted"))""",
 }
 
+TEMPLATE_EXTRAS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "quote": (),
+    "sales": (("data", "polars", 'python -m pip install "palier[data]"'),),
+    "async": (),
+}
+
 
 def _signature(fn: Callable[..., Any]) -> str:
     signature = inspect.signature(fn)

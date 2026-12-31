@@ -343,12 +343,20 @@ def theme(args: argparse.Namespace) -> int:
 
 
 def init(args: argparse.Namespace) -> int:
-    from .reference import EXAMPLES
+    import importlib.util
+
+    from .reference import EXAMPLES, TEMPLATE_EXTRAS
 
     path = args.directory / "app.py"
     args.directory.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as app:
         app.write(EXAMPLES[args.template].rstrip() + "\n")
+    for extra, module, install_cmd in TEMPLATE_EXTRAS.get(args.template, ()):
+        if importlib.util.find_spec(module) is None:
+            print(
+                f"Template {args.template!r} requires extra {extra!r} "
+                f"({module} is not installed): {install_cmd}"
+            )
     print(f"palier run {path}")
     return EXIT_OK
 
@@ -362,7 +370,12 @@ def main(argv: list[str] | None = None) -> None:
 
     command = commands.add_parser("init", help="create a working app without overwriting existing code")
     command.add_argument("directory", nargs="?", type=Path, default=Path("."))
-    command.add_argument("--template", choices=tuple(EXAMPLES), default="quote")
+    command.add_argument(
+        "--template",
+        choices=tuple(EXAMPLES),
+        default="quote",
+        help="starter template: quote (base), sales (requires palier[data]), async (base)",
+    )
     command.set_defaults(action=init)
 
     command = commands.add_parser("run", help="serve a reactive app")

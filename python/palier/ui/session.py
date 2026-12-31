@@ -140,7 +140,8 @@ class ReactiveSession:
             self.screen = self._mount()
             self._previous_work.clear()
         elif self.screen.jobs.paused:
-            self.screen.jobs.resume()
+            with _view_commit(self.screen):
+                self.screen.jobs.resume()
         elif self.ready:
             if self.pump_chat():
                 self.mount_blocks()
@@ -349,14 +350,15 @@ class ReactiveSession:
             return  # resume publishes the dirty leaves without re-executing the app
         # A file may change before the watcher notices, or even during a
         # scan. Reconcile the entire graph before emitting the first leaf.
-        if not screen.runtime.failure and (changed := screen.changed_files()):
-            if screen._published:
-                with screen.runtime.batch():
-                    for version, stamp in changed.items():
-                        version.set(stamp)
-                changed = screen.changed_files()
-            if changed:
-                screen.runtime.failure = "Source file changed during read. Reload the application."
+        with _view_commit(screen):
+            if not screen.runtime.failure and (changed := screen.changed_files()):
+                if screen._published:
+                    with screen.runtime.batch():
+                        for version, stamp in changed.items():
+                            version.set(stamp)
+                    changed = screen.changed_files()
+                if changed:
+                    screen.runtime.failure = "Source file changed during read. Reload the application."
         if screen.chat:
             screen.chat.journal.settle(failed=bool(screen.runtime.failure))
         if screen.runtime.failure:

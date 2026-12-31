@@ -1573,6 +1573,21 @@ def export_html(
     return html_doc, stats
 
 
+def _ensure_distinct_output(script_path: Path, out_path: Path) -> None:
+    """Check physical identity, including through links and missing/../ aliases."""
+    try:
+        # The parent directory may not exist until after the app runs.
+        target = out_path.resolve(strict=False)
+    except RuntimeError as err:  # symlink loop on Python 3.11 and 3.12
+        raise ValueError(f"Cannot resolve output path {out_path}.") from err
+    try:
+        same = script_path.samefile(target)
+    except FileNotFoundError:
+        return
+    if same:
+        raise ValueError(f"Output path {out_path} must not overwrite the input script {script_path}.")
+
+
 def export_script_to_html(
     script_path: Path,
     out_path: Path,
@@ -1584,6 +1599,10 @@ def export_script_to_html(
     timeout: float = 15,
 ) -> dict[str, Any]:
     """Read `script_path`, export to standalone HTML, write UTF-8 to `out_path`, and return stats."""
+    output = str(out_path)
+    script_path = Path(script_path).absolute()
+    out_path = Path(out_path).absolute()
+    _ensure_distinct_output(script_path, out_path)
     source = script_path.read_text(encoding="utf-8")
     html_doc, stats = export_html(
         source,
@@ -1595,8 +1614,9 @@ def export_script_to_html(
         timeout=timeout,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_distinct_output(script_path, out_path)
     out_path.write_text(html_doc, encoding="utf-8")
-    return {**stats, "output": str(out_path)}
+    return {**stats, "output": output}
 
 
 __all__ = ["ExportScriptError", "export_html", "export_script_to_html"]

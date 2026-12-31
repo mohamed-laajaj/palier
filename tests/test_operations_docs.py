@@ -110,7 +110,7 @@ def _server_lines() -> list[str]:
             # Never copy the free-form suffix, even for known auth modes.
             modes = re.findall(r'"(PALIER_AUTH_MODE=(?:none on|jwt with) [^"]+)"', shipped)
             assert len(modes) == 2
-            lines.extend(line.format(warning=mode + " S3CRET") for mode in modes)
+            lines.extend(line.format(warning=mode.splitlines()[0] + " S3CRET") for mode in modes)
             continue
         assert "{" not in line, f"decide what the guide may copy from: {template}"
         lines.append(line)

@@ -70,12 +70,14 @@ Local materialized tables and remote paged tables do not share every quota. See 
 
 - Local materialized table exports (`/export`, `/arrow`) do not consume the `4`-instance / `2`-session remote export semaphore; they are bounded by the materialized projection (`max_rows` or `max_local_bytes`), `PALIER_MAX_CONNECTIONS`, and `PALIER_RATE_LIMIT_RPS`. Because `PALIER_RATE_LIMIT_RPS` is `0` by default, enable it in shared deployments when exposing large local tables.
 - The Rust server sets no HTTP header or body read timeout itself; enforce request timeouts and slow-client limits at the reverse proxy.
-- For PostgreSQL, remote streaming and keyed direct reads run inside `REPEATABLE READ READ ONLY`, whereas simple materialized reads (`remote=False` or small `remote="auto"`) run outside a read-only transaction and without a client `command_timeout`. Use a read-only database role and configure server-side `statement_timeout`.
+- For PostgreSQL, remote streaming, keyed direct reads, and the `remote="auto"` data cursor run inside `REPEATABLE READ READ ONLY`: a small `remote="auto"` result still reads through that read-only cursor (after an `EXPLAIN` estimate outside an explicit transaction) and only its destination is local Arrow. Simple materialized reads (`remote=False`) run outside a read-only transaction. No PostgreSQL path sets a client `command_timeout`; use a read-only database role and configure server-side `statement_timeout`.
 - For BigQuery, `maximum_bytes_billed` is unset by default and applies per job; set it explicitly on billed sources.
 
 ### DuckDB
 
 Automatic mode estimates with `EXPLAIN`. An unusable estimate takes the remote path. If the estimate is too low, the reader preserves the rows already fetched and spills rather than rerunning the query. A private Parquet result supplies subsequent reads and variants.
+
+For DuckDB `TIMESTAMP_NS`, handle infinite values in SQL **before** conversion to Arrow. Otherwise a grid or export can show a finite date instead. Use `CAST(ts AS VARCHAR)` to retain the literal or `WHERE isfinite(ts)` when excluding those rows is intended.
 
 ### PostgreSQL
 
@@ -83,7 +85,7 @@ With a row key, the driver deliberately keeps one dedicated `REPEATABLE READ REA
 
 Plan PostgreSQL `max_connections` for **one extra snapshot connection per live keyed direct result** in addition to each Python process's reader pool (up to 8 connections per DSN and worker, multiplied by `PALIER_WORKERS` or active sessions under `--isolate-sessions`). Keep `result_ttl` short (300 s by default) on write-heavy databases because open snapshots delay MVCC vacuum cleanup. Palier closes the snapshot connection after expiration, replacement or session close and release of the last reader. Cancelling an export releases its reader, not the snapshot still in use by the table. The snapshot transaction has a local `idle_in_transaction_session_timeout` backstop (~`result_ttl + 5 s`, never loosening a stricter database setting) on servers with this setting. This limits idle time, not query time. If the database closes the snapshot early, subsequent page or export requests fail closed as expired (HTTP 410) instead of silently mixing snapshots.
 
-Simple materialized queries (`remote=False` or small `remote="auto"`) run outside a read-only transaction and without a client `command_timeout`; enforce a read-only database role and server-side `statement_timeout`.
+In `remote="auto"`, after an `EXPLAIN` estimate outside an explicit transaction, a result estimated within `max_local_bytes` is still read through a `REPEATABLE READ READ ONLY` cursor and materialized as local Arrow only if the serialized IPC also fits that budget (otherwise the same cursor spills to private Parquet). Simple materialized queries (`remote=False`) run outside a read-only transaction. No PostgreSQL path sets a client `command_timeout`; enforce a read-only database role and server-side `statement_timeout`.
 
 When the cursor does not supply a fixed precision and scale for `NUMERIC`, the worker sends the digits as text with a logical decimal type. Comparisons and ordering stay decimal in the Arrow and Parquet paths; text identifiers such as `00123` remain text. Search case sensitivity depends on database collation. A separate KPI is not part of this snapshot. MVCC cannot freeze a random generator or another external system.
 

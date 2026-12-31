@@ -391,27 +391,42 @@ def is_local_project_file(path: Path, project_root: Path) -> bool:
     return path.suffix == ".py" and path.is_file() and _project_path(path, project_root)
 
 
-_Revision = tuple[int, ...] | tuple[int, int, bytes] | None
+_DIGEST_MAX_BYTES = 256 * 1024
+_Meta = tuple[int, int, int, int, int]
+_Revision = tuple[_Meta, bytes | None] | None
 
 
 def _is_local_py(path: Path, project_root: Path) -> bool:
     return path.suffix == ".py" and _project_path(path, project_root)
 
 
-def _source_revision(path: Path) -> _Revision:
-    """Stat-based revision for watched Python sources; uses a bounded digest if st_ino == 0."""
+def _source_meta(path: Path) -> _Meta | None:
     try:
         st = path.stat()
     except OSError:
         return None
-    if st.st_ino != 0:
-        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-    if st.st_size <= 256 * 1024:
-        try:
-            return st.st_size, st.st_mtime_ns, hashlib.blake2b(path.read_bytes(), digest_size=16).digest()
-        except OSError:
-            return None
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _source_digest(path: Path, size: int) -> bytes | None:
+    if size > _DIGEST_MAX_BYTES:
+        return None
+    try:
+        with path.open("rb") as source:
+            data = source.read(_DIGEST_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > _DIGEST_MAX_BYTES:
+        return None
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def _source_revision(path: Path) -> _Revision:
+    """Stat metadata plus a bounded initial digest for lazy content checks."""
+    meta = _source_meta(path)
+    if meta is None:
+        return None
+    return meta, _source_digest(path, meta[2])
 
 
 class _LiveSource(importlib.machinery.SourceFileLoader):
@@ -486,7 +501,7 @@ class Worker:
         self._stopping = threading.Event()
         self._restarting = threading.Lock()
         self._async_worker = WorkerLoop()
-        self._entry_revision = _source_revision(self.path)
+        self._entry_revision = _source_revision(self.path) if self.watching else None
         self.program = Program.load(path, worker=self._async_worker)
         if self.watching:
             _IMPORT_WATCHER.register(self)
@@ -521,7 +536,7 @@ class Worker:
                 self._absent_modules.update(self._imported_revisions)
                 self._absent_modules = {p for p in self._absent_modules if not p.is_file()}
                 self._imported_revisions.clear()
-            self._entry_revision = _source_revision(self.path)
+            self._entry_revision = _source_revision(self.path) if self.watching else None
             # Adopt the current inputs before remounting. Otherwise an edit
             # to a watched data file would keep triggering the same reload.
             for path in list(self._extra_watched):
@@ -618,16 +633,16 @@ class Worker:
                 })
                 runner.pipe.send({"op": "run", "sid": sid, "busy": False, "rejected": "queue_full"})
 
-    def _watched_snapshot(self) -> dict[Path, int | _Revision]:
+    def _watched_snapshot(self) -> dict[Path, int | tuple[int, ...] | None]:
         """Track the project config, script, themes and local imports."""
         # Cache negative lookups too: almost all modules live in the venv.
         # Do not keep module objects alive, or accumulate unloaded names.
         root = self._watch_root
         config = root / "palier.toml"
-        files: dict[Path, int | _Revision] = {}
-        entry_rev = _source_revision(self.path)
-        if entry_rev is not None:
-            files[self.path] = entry_rev
+        files: dict[Path, int | tuple[int, ...] | None] = {}
+        entry_meta = _source_meta(self.path)
+        if entry_meta is not None:
+            files[self.path] = entry_meta
         for candidate in list(self._extra_watched):
             # Same replacement detection as named sources, including a file
             # created after the first unsuccessful mount.
@@ -668,12 +683,12 @@ class Worker:
             else:
                 path = cached[1]
             if path is not None:
-                files[path] = _source_revision(path)
+                files[path] = _source_meta(path)
         # Failed imports are removed from sys.modules, including syntax errors.
         with self._watch_lock:
             missing = (self._absent_modules | self._imported_revisions.keys()) - files.keys()
         for path in missing:
-            files[path] = _source_revision(path)
+            files[path] = _source_meta(path)
         return files
 
     def _evict_local_modules(self) -> None:
@@ -704,17 +719,22 @@ class Worker:
             project = self.program.project
             return tuple(_file_revision(Path(project.root) / file) for _, file in project.sources)
 
-        def baseline() -> dict[Path, int | _Revision]:
+        def baseline() -> tuple[dict[Path, int | tuple[int, ...] | None], dict[Path, bytes]]:
             snap = self._watched_snapshot()
+            digests: dict[Path, bytes] = {}
             if self._entry_revision is not None:
-                snap[self.path] = self._entry_revision
+                snap[self.path] = self._entry_revision[0]
+                if self._entry_revision[1] is not None:
+                    digests[self.path] = self._entry_revision[1]
             snap.update(self._extra_watched)
             for path, revision in self._snapshot_imported():
-                if path in snap:
-                    snap[path] = revision
-            return snap
+                if path in snap and revision is not None:
+                    snap[path] = revision[0]
+                    if revision[1] is not None:
+                        digests[path] = revision[1]
+            return snap, digests
 
-        seen = baseline()
+        seen, digests = baseline()
         inputs = revisions()
         while True:
             time.sleep(WATCH_EVERY)
@@ -730,13 +750,33 @@ class Worker:
                     if path in now:
                         seen.setdefault(path, revision)
                 for path, imported_rev in self._snapshot_imported():
-                    if path in now:
-                        seen.setdefault(path, imported_rev)
-                changed = any(p not in now or now[p] != rev for p, rev in seen.items())
+                    if path in now and path not in seen and imported_rev is not None:
+                        seen[path] = imported_rev[0]
+                        if imported_rev[1] is not None:
+                            digests[path] = imported_rev[1]
+                changed = False
+                for path, rev in list(seen.items()):
+                    if path not in now:
+                        changed = True
+                        break
+                    cur = now[path]
+                    if cur == rev:
+                        continue
+                    old_digest = digests.get(path)
+                    if old_digest is not None and isinstance(cur, tuple) and len(cur) == 5:
+                        if isinstance(rev, tuple) and len(rev) == 5 and cur[2] != rev[2]:
+                            changed = True
+                            break
+                        new_digest = _source_digest(path, cur[2])
+                        if new_digest == old_digest:
+                            seen[path] = cur
+                            continue
+                    changed = True
+                    break
                 latest = revisions()
                 if changed or inputs != latest:
                     self._restart()
-                    seen = baseline()
+                    seen, digests = baseline()
                     inputs = revisions()
                 else:
                     seen = now

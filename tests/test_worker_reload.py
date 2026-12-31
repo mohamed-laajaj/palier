@@ -95,24 +95,91 @@ def test_entry_replacement_with_preserved_mtime_and_absent_return(tmp_path: Path
         assert _body(ops) == ("new!" if "new!" in new_text else "much longer")
 
 
-def test_source_revision_falls_back_to_digest_without_inodes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_in_place_overwrite_with_restored_mtime_triggers_single_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     entry = tmp_path / "app.py"
-    entry.write_text('import palier as p\np.text("v1")\n', encoding="utf-8")
-    real_stat = Path.stat
+    entry.write_text('import palier as p\np.text("old!")\n', encoding="utf-8")
+    st = entry.stat()
 
-    def stat_no_inode(self: Path, *args, **kwargs):
-        st = real_stat(self, *args, **kwargs)
-        if self == entry:
-            return SimpleNamespace(
-                st_dev=0, st_ino=0, st_size=st.st_size, st_mtime_ns=1_000, st_ctime_ns=1_000, st_mode=st.st_mode
-            )
-        return st
+    def overwrite_restoring_mtime() -> None:
+        with entry.open("r+", encoding="utf-8") as handle:
+            handle.write('import palier as p\np.text("new!")\n')
+        os.utime(entry, ns=(st.st_atime_ns, st.st_mtime_ns))
 
-    monkeypatch.setattr(Path, "stat", stat_no_inode)
-    worker = Worker(entry, SimpleNamespace(send=lambda _: None))
-    before = worker._watched_snapshot()
-    entry.write_text('import palier as p\np.text("v2")\n', encoding="utf-8")
-    assert worker._watched_snapshot() != before
+    with _running(entry) as (worker, app, ops):
+        app.run()
+        assert _body(ops) == "old!"
+        restarts = _drive_watch(worker, monkeypatch, [None, overwrite_restoring_mtime, None, None])
+        assert restarts == 1
+        assert _body(ops) == "new!"
+
+
+def _track_source_reads(monkeypatch, root):
+    reads, original = [], Path.open
+
+    def counted(path, mode="r", *args, **kwargs):
+        if mode == "rb" and path.parent == root and path.suffix == ".py":
+            reads.append(path.name)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    return reads
+
+
+@pytest.mark.parametrize("has_inode", [True, False])
+def test_idle_cost_metadata_change_and_same_size_edit(tmp_path, monkeypatch, has_inode):
+    helper = tmp_path / "o2_helper.py"
+    helper.write_text('val = "v1"\n', encoding="utf-8")
+    entry = tmp_path / "app.py"
+    entry.write_text("import palier as p, o2_helper\np.text(o2_helper.val)\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    # Make the ctime-only transitions deterministic even on a coarse file system.
+    ctime = {entry: 1, helper: 1}
+    original = worker_module._source_meta
+
+    def metadata(path):
+        actual = original(path)
+        if path not in ctime or actual is None:
+            return actual
+        dev, inode, size, _, _ = actual
+        return dev, inode if has_inode else 0, size, 1, ctime[path]
+
+    monkeypatch.setattr(worker_module, "_source_meta", metadata)
+    with _running(entry) as (worker, app, ops):
+        app.run()
+        reads = _track_source_reads(monkeypatch, tmp_path)
+
+        def metadata_only():
+            assert not reads
+            ctime.update({entry: 2, helper: 2})
+
+        def edit():
+            # One content check per metadata change, not per polling interval.
+            assert sorted(reads) == ["app.py", "o2_helper.py"]
+            helper.write_text('val = "v2"\n', encoding="utf-8")
+            ctime[helper] += 1
+
+        assert _drive_watch(worker, monkeypatch, [None, None, metadata_only, None, None, edit, None]) == 1
+        assert _body(ops) == "v2"
+
+
+def test_oversized_source_skips_hashing_and_reloads_on_stat_change(tmp_path, monkeypatch):
+    entry = tmp_path / "app.py"
+    pad = "#" * (worker_module._DIGEST_MAX_BYTES + 128)
+    entry.write_text(f'import palier as p\np.text("big1")\n{pad}\n', encoding="utf-8")
+    reads = _track_source_reads(monkeypatch, tmp_path)
+    with _running(entry) as (worker, app, ops):
+        app.run()
+        assert worker._entry_revision is not None and worker._entry_revision[1] is None
+        assert _drive_watch(worker, monkeypatch, [None, None]) == 0
+        assert reads == []
+        assert _drive_watch(
+            worker,
+            monkeypatch,
+            [lambda: entry.write_text(f'import palier as p\np.text("big2")\n{pad}\n', encoding="utf-8"), None],
+        ) == 1
+        assert _body(ops) == "big2" and reads == []
 
 
 def test_first_edit_and_late_view_import_detected_without_spurious_remount(

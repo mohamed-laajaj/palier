@@ -17,6 +17,7 @@ from typing import Any
 from . import __version__
 from .config import load_project
 from .export import ExportScriptError, export_script_to_html
+from .knobs import MAX_CANCEL_GRACE_MS, env_bool, validate_runtime_env
 from .pep723 import build_uv_command, parse_pep723, uv_launcher
 
 SERVER = "palier-server.exe" if os.name == "nt" else "palier-server"
@@ -106,16 +107,27 @@ def run(args: argparse.Namespace) -> int:
     package_root = str(Path(__file__).resolve().parents[1])
     paths = [package_root, *filter(None, [os.environ.get("PYTHONPATH")])]
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths)}
+    env.pop("PALIER_ISOLATED_CHILD", None)
     if origin := getattr(args, "studio_origin", None):
         env.pop("PALIER_BASE_PATH", None)
         env.update(PALIER_STUDIO_ORIGIN=origin, PALIER_FRAME_ANCESTORS=origin,
                    PALIER_STUDIO_ORIGINAL=load_project(args.script).theme or "default")
+    try:
+        if not getattr(args, "inspect", False):
+            env_bool("PALIER_INSPECT", default=False, environ=env)
+    except ValueError as err:
+        print(f"palier run: {err}", file=sys.stderr)
+        return EXIT_USAGE
     env.pop("PALIER_INSPECT", None)
     if getattr(args, "inspect", False):
         if args.host not in ("127.0.0.1", "::1"):
             print("palier run: --inspect requires loopback.", file=sys.stderr)
             return EXIT_USAGE
         env["PALIER_INSPECT"] = "1"
+    port = getattr(args, "port", 8600)
+    if not isinstance(port, int) or isinstance(port, bool) or port < 0 or port > 65535:
+        print(f"palier run: --port must be between 0 and 65535 (got {port}).", file=sys.stderr)
+        return EXIT_USAGE
     workers = getattr(args, "workers", None)
     if workers is not None:
         if workers < 1 or workers > 32:
@@ -124,13 +136,32 @@ def run(args: argparse.Namespace) -> int:
         env["PALIER_WORKERS"] = str(workers)
     if getattr(args, "isolate_sessions", False):
         env["PALIER_ISOLATE_SESSIONS"] = "1"
-    for name, variable in (("run_timeout", "PALIER_RUN_TIMEOUT_S"), ("cancel_grace_ms", "PALIER_CANCEL_GRACE_MS")):
-        value = getattr(args, name, None)
-        if value is not None:
-            if value < 0:
-                print(f"palier run: --{name.replace('_', '-')} must be non-negative.", file=sys.stderr)
-                return EXIT_USAGE
-            env[variable] = str(value)
+    run_timeout = getattr(args, "run_timeout", None)
+    if run_timeout is not None:
+        if run_timeout < 0:
+            print("palier run: --run-timeout must be non-negative.", file=sys.stderr)
+            return EXIT_USAGE
+        env["PALIER_RUN_TIMEOUT_S"] = str(run_timeout)
+    cancel_grace_ms = getattr(args, "cancel_grace_ms", None)
+    if cancel_grace_ms is not None:
+        if cancel_grace_ms < 0 or cancel_grace_ms > MAX_CANCEL_GRACE_MS:
+            print(
+                f"palier run: --cancel-grace-ms must be between 0 and {MAX_CANCEL_GRACE_MS} (got {cancel_grace_ms}).",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        env["PALIER_CANCEL_GRACE_MS"] = str(cancel_grace_ms)
+    try:
+        _, unknown_vars = validate_runtime_env(env)
+    except ValueError as err:
+        print(f"palier run: {err}", file=sys.stderr)
+        return EXIT_USAGE
+    if unknown_vars:
+        print(
+            "palier: warning: unrecognized environment variable(s) (ignored by Palier): "
+            + ", ".join(unknown_vars),
+            file=sys.stderr,
+        )
     if not getattr(args, "no_uv", False):
         try:
             source = args.script.read_text(encoding="utf-8")
@@ -311,9 +342,9 @@ def main(argv: list[str] | None = None) -> None:
     command.add_argument("--host", default="127.0.0.1")
     command.add_argument("--port", type=int, default=8600)
     command.add_argument("--workers", type=int, default=None, help="number of Python worker processes (breaks GIL)")
-    command.add_argument("--run-timeout", type=int, help="seconds per run (0 disables, enables process isolation)")
+    command.add_argument("--run-timeout", type=int, help="seconds per run (0 disables; positive values require process isolation)")
     command.add_argument("--isolate-sessions", action="store_true", help="use a separate interpreter per session; no cross-process cache reuse")
-    command.add_argument("--cancel-grace-ms", type=int, help="milliseconds before terminating a blocked isolated interpreter")
+    command.add_argument("--cancel-grace-ms", type=int, help="milliseconds (0..60000) before terminating a blocked isolated interpreter")
     command.add_argument("--no-uv", action="store_true", help="skip PEP 723 uv environment delegation")
     command.add_argument("script", type=Path)
     command.set_defaults(action=run)

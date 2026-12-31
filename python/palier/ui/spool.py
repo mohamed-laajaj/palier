@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import BinaryIO
 from weakref import WeakValueDictionary, finalize
 
+from ..knobs import DEFAULT_RESULT_MAX_BYTES, env_int
+
 
 class Snapshot:
     """The last handle or reader releases both the file and its reservation."""
@@ -57,7 +59,7 @@ class _Writer:
 
     def __init__(self, pool: Spool, candidate: Snapshot | None) -> None:
         self.pool = pool
-        self.limit = int(os.environ.get("PALIER_RESULT_MAX_BYTES", str(2 << 30)))
+        self.limit = env_int("PALIER_RESULT_MAX_BYTES", default=DEFAULT_RESULT_MAX_BYTES, minimum=1)
         self.digest = hashlib.sha256()
         self.offset = self.reserved = 0
         self.directory: tempfile.TemporaryDirectory[str] | None = None

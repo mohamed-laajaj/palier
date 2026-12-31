@@ -16,7 +16,7 @@ from typing import Any, BinaryIO
 
 from .dataset.parquet import source_revision as _file_revision
 from .errors import PalierError
-from .knobs import env_bool, env_int, env_str
+from .knobs import env_bool, env_str, resolve_isolation, validate_worker_env
 from .ui.jobs import WorkerLoop
 from .ui.screen import error_props
 from .ui.session import Program, ReactiveSession
@@ -342,7 +342,7 @@ def is_local_project_file(path: Path, project_root: Path) -> bool:
 class Worker:
     def __init__(self, path: Path, pipe: Pipe):
         self.path, self.pipe = path, pipe
-        self.watching = "PALIER_WATCH" not in os.environ or env_bool("PALIER_WATCH")
+        self.watching = env_bool("PALIER_WATCH", default=True)
         self.telemetry_log = env_str("PALIER_TELEMETRY_LOG")
         self._extra_watched: dict[Path, tuple[int, ...] | None] = {}
         self.runners: dict[str, Runner] = {}
@@ -597,9 +597,7 @@ def read_frame(source: BinaryIO) -> tuple[dict, bytes] | None:
 
 
 def _isolate_sessions() -> bool:
-    if os.environ.get("PALIER_ISOLATE_SESSIONS", "").strip():
-        return env_bool("PALIER_ISOLATE_SESSIONS")
-    return env_int("PALIER_RUN_TIMEOUT_S") > 0
+    return resolve_isolation()
 
 
 def main() -> None:
@@ -621,8 +619,13 @@ def main() -> None:
 
 
 def _serve(path: Path, source: BinaryIO, pipe: Pipe) -> None:
+    try:
+        isolated = validate_worker_env()
+    except ValueError as err:
+        print(f"palier worker: {err}", file=sys.stderr, flush=True)
+        sys.exit(2)
     sys.path.insert(0, str(path.parent))
-    if _isolate_sessions():
+    if isolated:
         from .isolation import Supervisor
 
         supervisor = Supervisor(path, pipe)

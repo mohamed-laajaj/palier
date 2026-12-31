@@ -13,7 +13,7 @@ import threading
 from collections import deque
 from pathlib import Path
 
-from .knobs import env_bool, env_int
+from .knobs import DEFAULT_CANCEL_GRACE_MS, MAX_CANCEL_GRACE_MS, env_bool, env_int
 from .worker import Pipe, read_frame
 
 
@@ -23,7 +23,15 @@ class Supervisor:
     def __init__(self, path: Path, pipe: Pipe):
         self.path, self.pipe = path, pipe
         self.checkpointing = env_bool("PALIER_WORKER_CHECKPOINT")
-        self.grace = min(60_000, max(0, env_int("PALIER_CANCEL_GRACE_MS"))) / 1000
+        self.grace = (
+            env_int(
+                "PALIER_CANCEL_GRACE_MS",
+                default=DEFAULT_CANCEL_GRACE_MS,
+                minimum=0,
+                maximum=MAX_CANCEL_GRACE_MS,
+            )
+            / 1000
+        )
         self.children: dict[str, _Child] = {}
         self.lock = threading.Lock()
         atexit.register(self.close)
@@ -136,8 +144,13 @@ class _Child:
         with self.lock:
             if self.closed:
                 return
-            env = dict(os.environ, PALIER_ISOLATE_SESSIONS="0", PALIER_WORKER_HELLO="0",
-                       PALIER_WORKER_CHECKPOINT="1" if self.parent.checkpointing else "0")
+            env = dict(
+                os.environ,
+                PALIER_ISOLATE_SESSIONS="0",
+                PALIER_ISOLATED_CHILD="1",
+                PALIER_WORKER_HELLO="0",
+                PALIER_WORKER_CHECKPOINT="1" if self.parent.checkpointing else "0",
+            )
             results = None
             try:
                 # Own the child's result files outside the killable process.

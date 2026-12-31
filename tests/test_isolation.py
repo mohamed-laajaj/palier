@@ -17,15 +17,29 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_isolation_policy(monkeypatch):
+    monkeypatch.delenv("PALIER_ISOLATED_CHILD", raising=False)
     monkeypatch.delenv("PALIER_ISOLATE_SESSIONS", raising=False)
     monkeypatch.setenv("PALIER_RUN_TIMEOUT_S", "0")
     assert not _isolate_sessions()
     monkeypatch.setenv("PALIER_RUN_TIMEOUT_S", "3")
     assert _isolate_sessions()
+    # Conflicting top-level policy must fail rather than silently disabling isolation.
     monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "0")
+    with pytest.raises(ValueError, match="conflicting configuration"):
+        _isolate_sessions()
+    # Supervised isolated children rely on the internal anti-recursion marker,
+    # never on disabling top-level timeout/isolation conflict validation.
+    monkeypatch.setenv("PALIER_ISOLATED_CHILD", "1")
     assert not _isolate_sessions()
+    monkeypatch.delenv("PALIER_ISOLATED_CHILD", raising=False)
     monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "1")
     assert _isolate_sessions()
+    monkeypatch.setenv("PALIER_RUN_TIMEOUT_S", "0")
+    monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "0")
+    assert not _isolate_sessions()
+    monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "enabled")
+    with pytest.raises(ValueError, match="PALIER_ISOLATE_SESSIONS"):
+        _isolate_sessions()
 
 
 class Client:

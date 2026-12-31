@@ -165,9 +165,9 @@ def test_cli_run_warns_on_unknown_palier_var_without_blocking_or_leaking_value(
 ) -> None:
     script = tmp_path / "app.py"
     script.write_text(PID_APP, encoding="utf-8")
-    seen_env: list[dict[str, str]] = []
+    seen_token: list[str | None] = []
     monkeypatch.setattr(cli, "_find_server", lambda: "palier-server")
-    monkeypatch.setattr(cli, "_run_managed", lambda cmd, env: seen_env.append(env) or 0)
+    monkeypatch.setattr(cli, "_run_managed", lambda cmd, env: seen_token.append(env.get("PALIER_PRIVATE_APP_TOKEN")) or 0)
     for key in list(os.environ):
         if key.startswith("PALIER_"):
             monkeypatch.delenv(key, raising=False)
@@ -177,12 +177,33 @@ def test_cli_run_warns_on_unknown_palier_var_without_blocking_or_leaking_value(
     with pytest.raises(SystemExit) as result:
         cli.main(["run", "--no-uv", str(script)])
     assert result.value.code == cli.EXIT_OK
-    assert len(seen_env) == 1
-    assert seen_env[0]["PALIER_PRIVATE_APP_TOKEN"] == secret_value
+    assert seen_token == [secret_value]
     err = capsys.readouterr().err
     assert "PALIER_MAX_SESSION" in err
     assert "PALIER_PRIVATE_APP_TOKEN" in err
     assert secret_value not in err
+
+
+@pytest.mark.skipif(not SERVER.is_file(), reason="build palier-server first")
+@pytest.mark.parametrize(("config", "expected"), [
+    ({"PALIER_WATCH": "enabled"}, "invalid PALIER_WATCH"),
+    ({"PALIER_ISOLATE_SESSIONS": "disabled"}, "invalid PALIER_ISOLATE_SESSIONS"),
+    ({"PALIER_CANCEL_GRACE_MS": "60001"}, "invalid PALIER_CANCEL_GRACE_MS"),
+    ({"PALIER_RESULT_MAX_BYTES": "0"}, "invalid PALIER_RESULT_MAX_BYTES"),
+    ({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATE_SESSIONS": "0"}, "conflicting configuration"),
+    ({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATED_CHILD": "1"}, "AddrInUse"),
+])
+def test_direct_server_validates_config_before_binding(tmp_path, config, expected):
+    # A valid configuration reaches bind; neither path needs to spawn workers.
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        result = subprocess.run(
+            [str(SERVER), "127.0.0.1", str(busy.getsockname()[1]), sys.executable, os.devnull],
+            env=_clean_env(tmp_path, config), capture_output=True, timeout=10, check=False,
+        )
+    assert result.returncode != 0
+    assert expected in result.stderr.decode(errors="replace")
 
 
 def test_cli_run_strips_inherited_anti_recursion_flag(
@@ -190,9 +211,9 @@ def test_cli_run_strips_inherited_anti_recursion_flag(
 ) -> None:
     script = tmp_path / "app.py"
     script.write_text(PID_APP, encoding="utf-8")
-    seen_env: list[dict[str, str]] = []
+    seen_marker: list[str | None] = []
     monkeypatch.setattr(cli, "_find_server", lambda: "palier-server")
-    monkeypatch.setattr(cli, "_run_managed", lambda cmd, env: seen_env.append(env) or 0)
+    monkeypatch.setattr(cli, "_run_managed", lambda cmd, env: seen_marker.append(env.get("PALIER_ISOLATED_CHILD")) or 0)
     for key in list(os.environ):
         if key.startswith("PALIER_"):
             monkeypatch.delenv(key, raising=False)
@@ -200,7 +221,7 @@ def test_cli_run_strips_inherited_anti_recursion_flag(
     with pytest.raises(SystemExit) as result:
         cli.main(["run", "--no-uv", "--run-timeout", "5", str(script)])
     assert result.value.code == cli.EXIT_OK
-    assert "PALIER_ISOLATED_CHILD" not in seen_env[0]
+    assert seen_marker == [None]
 
 
 # ---------------------------------------------------------------------------
@@ -223,7 +244,13 @@ def test_cli_isolation_timeout_precedence_matrix(
     script.write_text(PID_APP, encoding="utf-8")
     seen_env: list[dict[str, str]] = []
     monkeypatch.setattr(cli, "_find_server", lambda: "palier-server")
-    monkeypatch.setattr(cli, "_run_managed", lambda cmd, env: seen_env.append(env) or 0)
+
+    def record_policy(cmd, env):
+        names = ("PALIER_ISOLATE_SESSIONS", "PALIER_RUN_TIMEOUT_S")
+        seen_env.append({key: env[key] for key in names if key in env})
+        return 0
+
+    monkeypatch.setattr(cli, "_run_managed", record_policy)
     for key in list(os.environ):
         if key.startswith("PALIER_"):
             monkeypatch.delenv(key, raising=False)

@@ -146,7 +146,6 @@ class _Child:
                 return
             env = dict(
                 os.environ,
-                PALIER_ISOLATE_SESSIONS="0",
                 PALIER_ISOLATED_CHILD="1",
                 PALIER_WORKER_HELLO="0",
                 PALIER_WORKER_CHECKPOINT="1" if self.parent.checkpointing else "0",
@@ -161,7 +160,7 @@ class _Child:
                     env["PALIER_RESULT_DIR"] = results.name
                 # A clean interpreter: never fork a live multithreaded worker.
                 proc = subprocess.Popen(
-                    [sys.executable, "-m", "palier.worker", str(self.parent.path)],
+                    [sys.executable, "-m", "palier.worker", str(self.parent.path), "--isolated-child"],
                     env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     start_new_session=(os.name == "posix"),
                 )

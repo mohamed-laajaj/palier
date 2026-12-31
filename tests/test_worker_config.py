@@ -50,6 +50,8 @@ def test_env_bool_uses_default_when_unset_or_blank() -> None:
         ("PALIER_ISOLATE_SESSIONS", "enabled"),
         ("PALIER_ISOLATE_SESSIONS", "disabled"),
         ("PALIER_ISOLATE_SESSIONS", "beaucoup"),
+        ("PALIER_ISOLATE_SESSIONS", "\x1ctrue"),
+        ("PALIER_CANCEL_GRACE_MS", "\x1c3"),
         ("PALIER_ISOLATE_SESSIONS", "2"),
         ("PALIER_CANCEL_ON_DISCONNECT", "disabled"),
         ("PALIER_CANCEL_ON_DISCONNECT", "beaucoup"),
@@ -103,6 +105,7 @@ def test_empty_values_use_defaults_in_runtime_and_spool(tmp_path: Path, monkeypa
     assert isolated is False
     assert unknown == []
     assert env_int("PALIER_CANCEL_GRACE_MS", environ={"PALIER_CANCEL_GRACE_MS": ""}) == DEFAULT_CANCEL_GRACE_MS
+    assert env_int("PALIER_CANCEL_GRACE_MS", environ={"PALIER_CANCEL_GRACE_MS": "+" + "0" * 5000 + "1"}) == 1
 
     monkeypatch.setenv("PALIER_RESULT_DIR", str(tmp_path))
     monkeypatch.setenv("PALIER_RESULT_MAX_BYTES", "")
@@ -150,7 +153,7 @@ def test_sensitive_var_error_redacts_value() -> None:
         ({"PALIER_RUN_TIMEOUT_S": "5"}, True),
         ({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATE_SESSIONS": ""}, True),
         ({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATE_SESSIONS": "1"}, True),
-        ({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATE_SESSIONS": "0", "PALIER_ISOLATED_CHILD": "1"}, False),
+        ({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATED_CHILD": "1"}, True),
     ],
 )
 def test_resolve_isolation_truth_table(env: dict[str, str], expected: bool) -> None:
@@ -173,6 +176,9 @@ def test_supervisor_rejects_invalid_cancel_grace_ms(tmp_path: Path, monkeypatch:
     ("extra_env", "expected_fragment"),
     [
         ({"PALIER_ISOLATE_SESSIONS": "enabled"}, "PALIER_ISOLATE_SESSIONS"),
+        ({"PALIER_ISOLATED_CHILD": "1", "PALIER_ISOLATE_SESSIONS": "enabled"}, "PALIER_ISOLATE_SESSIONS"),
+        ({"PALIER_ISOLATED_CHILD": "1", "PALIER_RUN_TIMEOUT_S": "1", "PALIER_ISOLATE_SESSIONS": "0"},
+         "conflicting configuration"),
         ({"PALIER_WATCH": "enabled"}, "PALIER_WATCH"),
         ({"PALIER_CANCEL_GRACE_MS": "beaucoup"}, "PALIER_CANCEL_GRACE_MS"),
         ({"PALIER_RESULT_MAX_BYTES": "0"}, "PALIER_RESULT_MAX_BYTES"),
@@ -204,12 +210,13 @@ def test_standalone_worker_process_fails_fast_on_invalid_config(
     assert expected_fragment in res.stderr.decode("utf-8", errors="replace")
 
 
-def test_isolated_worker_sets_anti_recursion_child_marker_without_spawning_grandchildren(tmp_path: Path) -> None:
+def test_inherited_child_marker_cannot_prevent_two_isolated_sessions(tmp_path: Path) -> None:
     app = tmp_path / "app.py"
     app.write_text(
         "import os, palier as p\n"
         'p.text(f"pid={os.getpid()}")\n'
         'p.text(f"child={os.environ.get(\'PALIER_ISOLATED_CHILD\')}")\n'
+        'p.text(f"isolation={os.environ.get(\'PALIER_ISOLATE_SESSIONS\')}")\n'
         'p.text(f"timeout={os.environ.get(\'PALIER_RUN_TIMEOUT_S\')}")\n',
         encoding="utf-8",
     )
@@ -222,6 +229,7 @@ def test_isolated_worker_sets_anti_recursion_child_marker_without_spawning_grand
         PYTHONPATH=str(ROOT / "python"),
         PALIER_WORKER_HELLO="0",
         PALIER_RUN_TIMEOUT_S="5",
+        PALIER_ISOLATED_CHILD="1",
         PALIER_WATCH="0",
     )
     with subprocess.Popen(
@@ -242,7 +250,9 @@ def test_isolated_worker_sets_anti_recursion_child_marker_without_spawning_grand
             assert b1["pid"] != b2["pid"]
             assert b1["child"] == b2["child"] == "1"
             assert b1["timeout"] == b2["timeout"] == "5"
-            assert validate_worker_env({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATE_SESSIONS": "0", "PALIER_ISOLATED_CHILD": "1"}) is False
+            # A fresh Palier launch must not inherit a fabricated opt-out.
+            assert b1["isolation"] == b2["isolation"] == "None"
+            assert validate_worker_env({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATED_CHILD": "1"}) is True
         finally:
             assert proc.stdin is not None
             proc.stdin.close()

@@ -38,7 +38,7 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 2. Passer `--isolate-sessions` (ou `PALIER_ISOLATE_SESSIONS=1`) pour confirmer l’exécution isolée.
 3. Passer `--run-timeout 0` (ou retirer `PALIER_RUN_TIMEOUT_S`) si vous souhaitez explicitement un worker partagé sans délai forcé.
 
-**Protection anti-récursion** : en mode isolé, le superviseur crée un interpréteur enfant par session active avec le marqueur interne `PALIER_ISOLATED_CHILD=1`. Les lancements de premier niveau retirent `PALIER_ISOLATED_CHILD` : un environnement externe ne peut donc pas contourner l’isolation, et les enfants isolés ne créent jamais de superviseur imbriqué même lorsque `PALIER_RUN_TIMEOUT_S > 0`.
+**Protection anti-récursion** : le superviseur transmet son rôle à chaque enfant de session par un argument interne, sans modifier la politique d’isolation. Hériter de `PALIER_ISOLATED_CHILD=1` ne désactive ni la validation ni l’isolation lors d’un nouveau lancement.
 
 ## Référence des variables d’environnement
 
@@ -88,7 +88,7 @@ Ces variables sont reconnues par Palier (elles ne déclenchent aucun avertisseme
 - `PALIER_RESULT_DIR` : répertoire temporaire de résultats géré par `palier-server` ou le superviseur d’isolation.
 - `PALIER_WORKER_HELLO` : drapeau interne de salutation (`1` pour un worker principal, `0` pour un enfant isolé).
 - `PALIER_TABLE_SLICES` : drapeau interne de capacité IPC positionné par `palier-server`.
-- `PALIER_ISOLATED_CHILD` : marqueur interne anti-récursion posé exclusivement par le superviseur d’isolation pour ses enfants de session ; retiré sur les lancements de premier niveau.
+- `PALIER_ISOLATED_CHILD` : indicateur de diagnostic posé par le superviseur pour ses enfants de session ; retiré au premier niveau.
 - `PALIER_STUDIO_ORIGIN`, `PALIER_STUDIO_ORIGINAL` : coordination interne de cadre et de thème posée par `palier theme <script>`.
 
 ## Migration
@@ -98,3 +98,4 @@ Lors de la mise à jour depuis une version 1.0.x antérieure, vérifiez vos prof
 1. **Les valeurs invalides auparavant ignorées bloquent désormais le démarrage** : remplacez les valeurs telles que `PALIER_ISOLATE_SESSIONS=enabled`, `PALIER_WATCH=enabled`, `PALIER_CANCEL_ON_DISCONNECT=disabled`, `PALIER_WORKER_CHECKPOINT=disabled`, les `PALIER_CANCEL_GRACE_MS` négatifs ou supérieurs à `60000`, et les `PALIER_RESULT_MAX_BYTES` non numériques ou `<= 0` par des valeurs valides des tableaux ci-dessus.
 2. **Les chaînes vides appliquent uniformément les valeurs par défaut** : `PALIER_WATCH=""` laisse la surveillance active (au lieu de la désactiver) et `PALIER_RESULT_MAX_BYTES=""` applique le défaut de 2 Gio (au lieu de provoquer une erreur lors de l’écriture d’une table distante).
 3. **Un conflit entre délai positif et isolation désactivée bloque désormais le démarrage** : si un environnement hérité pose `PALIER_ISOLATE_SESSIONS=0` avec `--run-timeout > 0` ou `PALIER_RUN_TIMEOUT_S > 0`, retirez `PALIER_ISOLATE_SESSIONS=0`, ajoutez `--isolate-sessions`, ou passez `--run-timeout 0`.
+4. **Scripts de lancement** : une erreur de configuration détectée par `palier run` renvoie le code 2, même si les versions antérieures laissaient le serveur la refuser avec le code 1.

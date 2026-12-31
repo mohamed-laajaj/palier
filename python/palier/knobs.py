@@ -7,6 +7,8 @@ import os
 import re
 from collections.abc import Mapping
 
+# Match Rust str::trim (Unicode White_Space). Python also strips U+001C–001F.
+_SPACE = " \t\n\r\v\f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 _INT_RE = re.compile(r"^[+]?[0-9]+$")
@@ -77,7 +79,7 @@ def env_optional_bool(name: str, *, environ: Mapping[str, str] | None = None) ->
     raw = _env_map(environ).get(name)
     if raw is None:
         return None
-    normalized = raw.strip().lower()
+    normalized = raw.strip(_SPACE).lower()
     if not normalized:
         return None
     if normalized in _TRUE_VALUES:
@@ -114,15 +116,16 @@ def env_int(
     raw = _env_map(environ).get(name)
     if raw is None:
         return resolved_default
-    trimmed = raw.strip()
+    trimmed = raw.strip(_SPACE)
     if not trimmed:
         return resolved_default
     if not _INT_RE.match(trimmed):
         raise ValueError(_int_error(name, raw, minimum, maximum))
-    try:
-        parsed = int(trimmed)
-    except ValueError:
-        raise ValueError(_int_error(name, raw, minimum, maximum)) from None
+    # Strip insignificant zeros before applying Python's decimal digit limit.
+    digits = trimmed.removeprefix("+").lstrip("0") or "0"
+    if len(digits) > 20:
+        raise ValueError(_int_error(name, raw, minimum, 2**64 - 1))
+    parsed = int(digits)
     if parsed > 2**64 - 1:
         raise ValueError(_int_error(name, raw, minimum, 2**64 - 1))
     if (minimum is not None and parsed < minimum) or (maximum is not None and parsed > maximum):
@@ -152,7 +155,7 @@ def env_float(
     raw = _env_map(environ).get(name)
     if raw is None:
         return default
-    trimmed = raw.strip()
+    trimmed = raw.strip(_SPACE)
     if not trimmed:
         return default
     try:
@@ -170,16 +173,8 @@ def env_str(name: str, *, environ: Mapping[str, str] | None = None) -> str:
 
 
 def resolve_isolation(environ: Mapping[str, str] | None = None) -> bool:
-    """Resolve effective session isolation while preserving child anti-recursion.
-
-    A supervised isolated child carries ``PALIER_ISOLATED_CHILD=1`` and never
-    spawns a nested supervisor even when ``PALIER_RUN_TIMEOUT_S`` is positive.
-    For top-level launches, a positive timeout paired with an explicit opt-out
-    (``PALIER_ISOLATE_SESSIONS=0``/``false``/``no``/``off``) is rejected.
-    """
+    """Resolve operator policy independently of any inherited child marker."""
     env = _env_map(environ)
-    if env_bool("PALIER_ISOLATED_CHILD", default=False, environ=env):
-        return False
     timeout = env_int("PALIER_RUN_TIMEOUT_S", default=0, minimum=0, environ=env)
     explicit = env_optional_bool("PALIER_ISOLATE_SESSIONS", environ=env)
     if timeout > 0 and explicit is False:

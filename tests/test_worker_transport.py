@@ -6,7 +6,7 @@ import sys
 import time
 
 import pytest
-from palier.worker import Pipe, read_frame
+from palier.worker import HEADER, Pipe
 from test_isolation import ROOT, _worker
 from test_server_boundaries import SERVER, _app, _text, _wait_workers
 from websockets.sync.client import connect
@@ -115,7 +115,7 @@ def test_control_eof_with_a_running_session_leaves_clean_logs(tmp_path, capfd):
 def test_control_eof_does_not_wait_for_a_peer_that_stopped_reading(tmp_path):
     app = tmp_path / "main.py"
     app.write_text(
-        "import palier as p\nfor i in range(3000): p.text(str(i) * 200)\n",
+        'import palier as p\np.text("x" * 4_000_000)\n',
         encoding="utf-8",
     )
     env = dict(
@@ -133,10 +133,15 @@ def test_control_eof_does_not_wait_for_a_peer_that_stopped_reading(tmp_path):
     ) as process:
         Pipe(process.stdin).send({"type": "open", "sid": "a"})
         try:
-            # Stop draining only once output is actually flowing, not on the busy frame.
-            while (frame := read_frame(process.stdout)) is not None and frame[0]["op"] != "set":
-                pass
-            assert frame is not None
+            # Stop inside one frame larger than any pipe buffer. Its writer is then
+            # certainly blocked; stopping between small frames would be a race.
+            size = 0
+            while size < 1_000_000:
+                process.stdout.read(size)
+                header = process.stdout.read(HEADER.size)
+                assert len(header) == HEADER.size, "worker ended before the large frame"
+                size, blob = HEADER.unpack(header)
+                assert blob == 0
             process.stdin.close()
             assert process.wait(timeout=5) == 0
         finally:

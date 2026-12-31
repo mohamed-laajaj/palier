@@ -84,3 +84,5 @@ Dans le dépôt, lancez `palier run examples/reactive/<fichier>`. La roue n’in
 | `chat_analytics.py`, `chat_integrations.py`, `chat_sales.py` | Tableaux, flux simulés et calcul SQL | `data` ; `duckdb` pour les ventes |
 
 Pour contribuer, installez `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` puis lancez `bash scripts/devloop.sh --full`. Pour construire les distributions : `uv run --no-project tools/native/build_wheel.py`. Les tests de navigateur nécessitent Playwright, Chromium et WebKit.
+
+[Configuration d’exécution](CONFIGURATION.md)

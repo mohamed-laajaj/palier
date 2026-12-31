@@ -608,6 +608,13 @@ def _isolate_sessions() -> bool:
 def main() -> None:
     os.environ.setdefault("MPLBACKEND", "Agg")
     path = Path(sys.argv[1]).resolve()
+    # Only this invocation belongs to a supervisor. An app may launch another
+    # Palier process with the very same environment; it needs its own policy.
+    supervised = sys.argv[2:] == ["--isolated-child"]
+    if supervised:
+        sys.argv.pop()
+    else:
+        os.environ.pop("PALIER_ISOLATED_CHILD", None)
     # Keep both frame streams private before loading any application code.
     # Redirect fd 0 itself so input() gets EOF and subprocesses do too.
     # Daemon session threads can still own the writer when control ends. Closing
@@ -620,17 +627,17 @@ def main() -> None:
         with open(os.devnull, "rb") as empty:
             os.dup2(empty.fileno(), 0)
         os.dup2(2, 1)  # Whatever the app prints goes to the console.
-        _serve(path, source, Pipe(target))
+        _serve(path, source, Pipe(target), supervised=supervised)
 
 
-def _serve(path: Path, source: BinaryIO, pipe: Pipe) -> None:
+def _serve(path: Path, source: BinaryIO, pipe: Pipe, *, supervised: bool) -> None:
     try:
         isolated = validate_worker_env()
     except ValueError as err:
         print(f"palier worker: {err}", file=sys.stderr, flush=True)
         sys.exit(2)
     sys.path.insert(0, str(path.parent))
-    if isolated:
+    if isolated and not supervised:
         from .isolation import Supervisor
 
         supervisor = Supervisor(path, pipe)

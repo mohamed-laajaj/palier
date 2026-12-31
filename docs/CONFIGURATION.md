@@ -38,7 +38,7 @@ To resolve a timeout/isolation conflict, choose one of:
 2. Pass `--isolate-sessions` (or set `PALIER_ISOLATE_SESSIONS=1`) to confirm isolated execution.
 3. Pass `--run-timeout 0` (or unset `PALIER_RUN_TIMEOUT_S`) if you explicitly want shared workers without hard run timeouts.
 
-**Anti-recursion guarantee**: in isolated mode, the routing supervisor spawns one child interpreter per live session with the internal flag `PALIER_ISOLATED_CHILD=1`. Top-level launches strip `PALIER_ISOLATED_CHILD`, so external environment inheritance cannot bypass isolation and isolated children never spawn nested supervisors even when `PALIER_RUN_TIMEOUT_S > 0`.
+**Recursion prevention**: the supervisor identifies each session child by a private command-line argument, without changing isolation policy. An inherited `PALIER_ISOLATED_CHILD=1` marker never disables validation or isolation on a fresh launch.
 
 ## Environment variables reference
 
@@ -88,7 +88,7 @@ These variables are recognized by Palier (they do not trigger unrecognized-varia
 - `PALIER_RESULT_DIR`: per-worker temporary directory owned by `palier-server` or the isolation supervisor.
 - `PALIER_WORKER_HELLO`: internal handshake flag (`1` for top-level workers, `0` for isolated children).
 - `PALIER_TABLE_SLICES`: internal IPC capability flag set by `palier-server`.
-- `PALIER_ISOLATED_CHILD`: internal anti-recursion marker set exclusively by the isolation supervisor for session child processes; stripped on top-level launches.
+- `PALIER_ISOLATED_CHILD`: diagnostic marker set by the supervisor for session children and stripped on top-level launches.
 - `PALIER_STUDIO_ORIGIN`, `PALIER_STUDIO_ORIGINAL`: internal frame/theme coordination set by `palier theme <script>`.
 
 ## Migration notes
@@ -98,3 +98,4 @@ Deployments upgrading from earlier 1.0.x builds should review existing shell pro
 1. **Previously ignored invalid values now stop startup**: replace values such as `PALIER_ISOLATE_SESSIONS=enabled`, `PALIER_WATCH=enabled`, `PALIER_CANCEL_ON_DISCONNECT=disabled`, `PALIER_WORKER_CHECKPOINT=disabled`, negative `PALIER_CANCEL_GRACE_MS`, values above `60000`, or non-positive/non-numeric `PALIER_RESULT_MAX_BYTES` with valid values from the tables above.
 2. **Empty values use defaults consistently**: `PALIER_WATCH=""` now keeps watching enabled (instead of disabling it), and `PALIER_RESULT_MAX_BYTES=""` now uses the 2 GiB default (instead of failing when a remote table spools).
 3. **Conflicting timeout and isolation opt-out now stops startup**: if an inherited environment sets `PALIER_ISOLATE_SESSIONS=0` alongside `--run-timeout > 0` or `PALIER_RUN_TIMEOUT_S > 0`, remove `PALIER_ISOLATE_SESSIONS=0`, pass `--isolate-sessions`, or set `--run-timeout 0`.
+4. **Launch scripts**: a configuration error caught by `palier run` returns exit status 2, even where an earlier release let the server reject it with status 1.

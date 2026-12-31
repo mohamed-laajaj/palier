@@ -27,10 +27,10 @@ def test_isolation_policy(monkeypatch):
     monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "0")
     with pytest.raises(ValueError, match="conflicting configuration"):
         _isolate_sessions()
-    # Supervised isolated children rely on the internal anti-recursion marker,
-    # never on disabling top-level timeout/isolation conflict validation.
+    # A nested launch may inherit a marker, but not the supervisor's role.
     monkeypatch.setenv("PALIER_ISOLATED_CHILD", "1")
-    assert not _isolate_sessions()
+    with pytest.raises(ValueError, match="conflicting configuration"):
+        _isolate_sessions()
     monkeypatch.delenv("PALIER_ISOLATED_CHILD", raising=False)
     monkeypatch.setenv("PALIER_ISOLATE_SESSIONS", "1")
     assert _isolate_sessions()

@@ -120,10 +120,16 @@ tableau montre les deux ventes de bureaux dans North.
   la branche pour décider de sa structure lève ReactiveError : au clic, le
   remontage aurait réinitialisé ce contrôle. Lire l’état parent de bind=
   ou placer le contrôle dans le parent ; p.text(controle) reste valide.
-• p.select accepte aussi une fonction sans argument ou un signal d’options.
-  Il renvoie alors un signal de lecture : utiliser ce résultat dans where.
-  Pendant une attente initiale, le menu est désactivé et les calculs en aval
-  attendent. Une liste vide désactive le menu et donne None en choix simple.
+• Dans un p.select simple, omettre value ou passer value=None présélectionne
+  la première option disponible (une séquence fixe vide lève ValueError). Pour
+  démarrer sur le total sans filtrer en choix unique, placer p.ALL en tête des
+  options (par exemple [p.ALL, ...]) ou utiliser multiple=True (vide = tous par
+  défaut). p.select accepte aussi une fonction sans argument ou un signal
+  d’options. Il renvoie alors un signal de lecture : utiliser ce résultat dans
+  where. Pendant une attente initiale, le menu est désactivé et les calculs en
+  aval attendent. Une liste dynamique vide désactive le menu et donne None en
+  choix simple ; dès que des options arrivent, le premier élément est choisi
+  sauf si une valeur explicite value= est présente.
   Dans where, None signifie IS NULL et non « aucun résultat ». Pour ne rien
   afficher, transmettre explicitement [] tant qu’aucun choix n’est disponible.
   Si un choix disparaît, le premier disponible est affiché ; en mode multiple,
@@ -140,7 +146,9 @@ tableau montre les deux ventes de bureaux dans North.
   ne contraignent pas le parent, y compris au premier montage. Si les options
   dépendent du choix lui-même, prévoir un choix stable : un menu qui exclut
   sans cesse sa propre valeur affiche une erreur locale au lieu de boucler.
-  La valeur nulle a son propre libellé, distinct des chaînes « None » et
+  p.ALL s’affiche « All » en anglais et « Tous » en français (entre parenthèses
+  si ce texte existe déjà dans les données) tout en décodant la sentinelle p.ALL.
+  None et p.NULL ont leurs propres libellés, distincts des chaînes « None » et
   « NULL ». Le filtre s’applique à la valeur typée et non au libellé.
 • Par défaut, les panneaux sont montés ensemble et le navigateur change
   d’onglet sans requête :

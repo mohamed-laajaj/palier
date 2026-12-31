@@ -133,10 +133,18 @@ Within a derived calculation use to_polars() for custom work.
     p.download("Export XLSX", data=table.filtered, format="xlsx")
 
 An option list may be a sequence, a signal or a zero-argument function.
+In a single-choice p.select, omitting value or passing value=None preselects
+the first available option (an empty fixed sequence raises ValueError; a live
+select stays disabled with None while empty, then selects the first option
+once values arrive unless an explicit value= is present). To start unfiltered
+in a single select, put p.ALL first (for example [p.ALL, ...]) or use
+multiple=True. p.select displays p.ALL as "All" in English and "Tous" in
+French, adding parentheses if that literal exists in the data, while decoding
+back to p.ALL; None and p.NULL remain distinct from literal "None" and "NULL".
 A live select returns the effective signal. Loading or an empty domain
-disables only that control. A single empty choice represents None. A multiple
-selection stores keys; empty means all by default, or none with empty="none".
-p.ALL passes all, p.NULL matches null and a Python [] matches no rows.
+disables only that control. A multiple selection stores keys; empty means all
+by default, or none with empty="none". p.ALL passes all, p.NULL matches null
+and a Python [] matches no rows.
 Lists and tuples are membership filters. Use p.between for inclusive bounds
 and p.gt, p.gte, p.lt, p.lte or p.ne for comparisons. In one with_columns
 call, all expressions read the same original input.

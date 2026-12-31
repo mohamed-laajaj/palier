@@ -14,6 +14,12 @@ class _Predicate(Enum):
     ALL = "all"
     NULL = "null"
 
+    def __repr__(self) -> str:
+        return f"palier.{self.name}"
+
+    def __str__(self) -> str:
+        return "All" if self is _Predicate.ALL else "NULL"
+
 
 ALL = _Predicate.ALL
 NULL = _Predicate.NULL

@@ -7,7 +7,7 @@ from datetime import date as Date
 from math import isclose, isfinite
 from typing import Any, Literal, TypeVar, overload
 
-from ..dataset import Selection
+from ..dataset import ALL, NULL, Selection
 from ..reactive import Derived, Signal, State
 from ..reactive.signal import _Pending
 from ..validation import _between, _number, _options, _string
@@ -227,17 +227,46 @@ def _multiple_choice(value: Any, empty: Literal["all", "none"]) -> Selection[Any
 
 
 class _Choices:
-    def __init__(self, options: Iterable[Any], multiple: bool, empty: Literal["all", "none"]) -> None:
-        # Keep the literal "None" selectable alongside SQL NULL. The internal
-        # prefix is stripped before sending labels to the browser.
-        self.items, encoded = _options(options, lambda item: "-" if item is None else "+" + str(item))
+    def __init__(
+        self,
+        options: Iterable[Any],
+        multiple: bool,
+        empty: Literal["all", "none"],
+        *,
+        french: bool = False,
+    ) -> None:
+        # Keep literal "None", "All"/"Tous" and "NULL" selectable alongside
+        # None, p.ALL and p.NULL. Internal prefix markers never reach the browser.
+        def tag(item: Any) -> str:
+            if item is None:
+                return "-"
+            if item is ALL:
+                return "*"
+            if item is NULL:
+                return "~"
+            return "+" + str(item)
+
+        self.items, encoded = _options(options, tag)
         self.labels = [raw[1:] for raw in encoded]
+        taken = {raw[1:] for raw in encoded if raw.startswith("+")}
         self.null_label = "None"
         if "-" in encoded:
-            taken = set(self.labels)
             while self.null_label in taken:
                 self.null_label = "NULL" if self.null_label == "None" else f"({self.null_label})"
             self.labels[encoded.index("-")] = self.null_label
+            taken.add(self.null_label)
+        self.all_label = "Tous" if french else "All"
+        if "*" in encoded:
+            while self.all_label in taken:
+                self.all_label = f"({self.all_label})"
+            self.labels[encoded.index("*")] = self.all_label
+            taken.add(self.all_label)
+        self.null_predicate_label = "NULL"
+        if "~" in encoded:
+            while self.null_predicate_label in taken:
+                self.null_predicate_label = f"({self.null_predicate_label})"
+            self.labels[encoded.index("~")] = self.null_predicate_label
+            taken.add(self.null_predicate_label)
         self.values = dict(zip(self.labels, self.items, strict=True))
         self.multiple, self.empty = multiple, empty
 
@@ -247,7 +276,14 @@ class _Choices:
         return self.values[raw]
 
     def _encode(self, chosen: Any) -> str:
-        raw = self.null_label if chosen is None else str(chosen)
+        if chosen is None:
+            raw = self.null_label
+        elif chosen is ALL:
+            raw = self.all_label
+        elif chosen is NULL:
+            raw = self.null_predicate_label
+        else:
+            raw = str(chosen)
         candidate = self._decode(raw)
         if candidate is not chosen and (type(candidate) is not type(chosen) or candidate != chosen):
             raise ValueError("Invalid default selection.")
@@ -307,7 +343,7 @@ def _live_select(
     requested = bind if bind is not None else State(initial)
     if multiple:
         requested._guard(lambda v: _reset_choice(v, empty))
-    domain = Derived(lambda: _Choices(options(), multiple, empty))
+    domain = Derived(lambda: _Choices(options(), multiple, empty, french=screen.french))
     domain.kind = "options"
     default = unset
 
@@ -523,6 +559,12 @@ def select(
     disabled: bool = False,
     url: str | None = None,
 ) -> State[T] | State[Selection[T]] | Derived[Any]:
+    """Single or multiple selection control.
+
+    In single-choice mode, omitting ``value`` or passing ``value=None`` selects
+    the first available option (or ``None`` while a live option source is empty).
+    Include ``p.ALL`` first or use ``multiple=True`` to start unfiltered.
+    """
     if bind is not None and not isinstance(bind, State):
         raise TypeError("bind requires a writable state.")
     if not multiple and empty != "all":
@@ -553,7 +595,7 @@ def select(
             disabled=disabled,
             url=url,
         )
-    menu = _Choices(options, multiple, empty)
+    menu = _Choices(options, multiple, empty, french=current().french)
     if not menu.items and not multiple:
         raise ValueError("select requires at least one option.")
     return _control(

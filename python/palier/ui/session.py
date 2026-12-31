@@ -21,6 +21,10 @@ from .screen import Props, Screen
 Changes = dict[State[Any], Any] | Callable[[], None]
 
 
+class _Navigation(dict[State[Any], Any]):
+    """The browser has changed address even if the final values match the last commit."""
+
+
 @contextmanager
 def _view_commit(screen: Screen, *, delivering: bool = False) -> Iterator[None]:
     """Any entry point can wake an application formula, not just an input."""
@@ -320,7 +324,9 @@ class ReactiveSession:
             for encode in self.screen.active_bindings(state):
                 encode(value)
         # A filter edited just after Back may have been coalesced with it.
-        return {**navigation, **changes}
+        if "__palier_popstate__" in values:
+            return _Navigation({**navigation, **changes})
+        return changes
 
     def update(self, changes: Changes) -> None:
         if self.screen is None:
@@ -335,7 +341,7 @@ class ReactiveSession:
                         screen.jobs.resume()
                     for state, value in {**screen.changed_files(), **changes}.items():
                         state.set(value)
-        self._flush()
+        self._flush(sync_url=isinstance(changes, _Navigation))
 
     def _flush(self, *, sync_url: bool = False) -> None:
         screen = self.screen

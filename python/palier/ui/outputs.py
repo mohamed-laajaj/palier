@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from numbers import Integral
 from typing import Any, Literal
 
 from ..dataset import MeasureValue
@@ -42,7 +43,9 @@ def _formatted(value: Any, spec: str | None) -> str:
     if value is None:
         return "—"
     if spec == "EUR":
-        # Send a decimal literal; presentation belongs to the active renderer.
+        # The fixed-point format on int otherwise goes through a float.
+        if isinstance(value, Integral):
+            value = Decimal(int(value))
         return format(value, ".2f") + " €"
     return format(value, spec) if spec else str(value)
 
@@ -92,7 +95,7 @@ def metric(
             fields["chart_data"] = [v if v is not None and math.isfinite(v) else None for v in points]
         if "choice" in fields:
             fields["active"] = fields.pop("choice") == key
-        if (format in (None, "EUR") and isinstance(fields["value"], (int, float, Decimal))
+        if (format in (None, "EUR") and isinstance(fields["value"], (Integral, float, Decimal))
                 and not isinstance(fields["value"], bool)):
             fields["number_kind"] = format or "plain"
         fields["value"] = _formatted(fields["value"], format)

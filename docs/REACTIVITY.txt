@@ -28,8 +28,15 @@ address. Pass the signal directly to an output, format signal() inside
 
 A command can write to a state. Derived calculations are pure, synchronous
 and take no arguments. A batch publishes the settled state, not the sequence
-of intermediate writes. Dependencies follow the branch actually read. Equal
-results stop propagation to their consumers.
+of intermediate writes. Dependencies follow the branch actually read.
+
+An unchanged result stops propagation only for these exact types: None,
+bool, int, str, bytes, date, float (same bits), Decimal (same digits, sign
+and exponent) and datetime (same local time, fold and tzinfo object).
+Tuples of these values are compared up to 8 levels and 256 items in total.
+Other results, including lists, larger tuples and data frames, propagate
+even when the same object is returned. Palier does not call their equality
+operators or scan their contents.
 
 Language, widgets and identity
 ------------------------------
@@ -361,6 +368,10 @@ belongs in the command. Use invalidates=[read] or read.refresh() for reads
 affected by a successful write. Observe pending, error and result. An unknown
 outcome is not permission to retry; reconcile with the system of record.
 
+In a synchronous @p.command, use cart.set([*cart(), item]), not
+cart().append(item). If the command raises before publication, Palier
+discards the pending set but cannot undo a change to the list itself.
+
 A synchronous def @p.command runs on the session thread and can read or write
 p.state directly. An async def @p.command runs off the session thread and
 cannot read live signals (signal(), signal.peek()) or call state.set(...).
@@ -403,8 +414,9 @@ cache if ttl or stale_while_revalidate is positive. Choose a freshness strategy:
 Open examples/reactive/reservations.py in two independent browser sessions.
 The SQLite primary key arbitrates a race for a workshop seat. The losing
 session shows the conflict and refreshes the available seat automatically.
-Click again to reserve the next one. A unique intent in the same transaction
-prevents a duplicate write. The local register persists across restarts.
+Click again to reserve the next one. The booking is also a durable receipt.
+Repeating save with the same intent, workshop and seat returns the original
+success. Reusing that intent for another workshop or seat is rejected.
 
 Kernel checks without a server
 -----------------------------

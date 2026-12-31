@@ -293,7 +293,7 @@ def test_reservation_conflict_is_a_result_written_for_the_screen(tmp_path):
     path.write_bytes(example.read_bytes())
     (tmp_path / "palier.toml").write_text('[ui]\nlocale = "en"\n')
     sessions = []
-    for _ in range(2):
+    for _ in range(4):
         ops = []
         session = ReactiveSession(Program.load(path), ops.append)
         session.run()
@@ -309,8 +309,17 @@ def test_reservation_conflict_is_a_result_written_for_the_screen(tmp_path):
 
     try:
         assert book(0, "a") == ("success", "Python · Seat 1 booked", "19")
+        assert book(2, "a") == ("success", "Python · Seat 1 booked", "19")
         tone, message, left = book(1, "b")
         assert (tone, left) == ("error", "19") and "Seat already booked" in message
+        tone, message, left = book(1, "a")
+        assert (tone, left) == ("error", "19") and "different booking" in message
+        session, ops, _ = sessions[3]
+        selector = next(op["id"] for op in ops if op.get("kind") == "selectbox")
+        session.update(session.prepare({selector: "SQL"}))
+        session.settle()
+        tone, message, left = book(3, "a")
+        assert (tone, left) == ("error", "20") and "different booking" in message
         assert book(1, "c") == ("success", "Python · Seat 2 booked", "18")
     finally:
         for session, _, _ in sessions:

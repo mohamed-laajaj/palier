@@ -27,14 +27,24 @@ def count_bookings(workshop: str) -> int:
 def save(workshop: str, place: int, intent: str) -> tuple[str, str]:
     """Return a tone and a message written for the screen. Exceptions are for the unexpected."""
     with closing(sqlite3.connect(BASE)) as con, con:
-        try:
-            con.execute("INSERT INTO reservations VALUES (?, ?, ?)", (workshop, place, intent))
-        except sqlite3.IntegrityError:
-            return "error", (
-                "Place déjà réservée. Les disponibilités sont à jour, réessayez."
-                if french
-                else "Seat already booked. Availability is up to date, try again."
-            )
+        # Write first so a concurrent booking cannot race the receipt lookup.
+        booking = con.execute(
+            "INSERT INTO reservations VALUES (?, ?, ?) ON CONFLICT DO NOTHING", (workshop, place, intent)
+        )
+        if booking.rowcount == 0:
+            receipt = con.execute("SELECT atelier, place FROM reservations WHERE intention = ?", (intent,)).fetchone()
+            if receipt is None:
+                return "error", (
+                    "Place déjà réservée. Les disponibilités sont à jour, réessayez."
+                    if french
+                    else "Seat already booked. Availability is up to date, try again."
+                )
+            if receipt != (workshop, place):
+                return "error", (
+                    "Cette intention correspond à une autre réservation."
+                    if french
+                    else "This intent belongs to a different booking."
+                )
     return "success", f"{workshop} · Place {place} réservée" if french else f"{workshop} · Seat {place} booked"
 
 

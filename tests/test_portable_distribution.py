@@ -4,11 +4,29 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
 import pytest
 from palier import cli
+
+from tools.native.build_wheel import _check_sdist
+
+
+def test_sdist_requires_only_the_declared_tools():
+    tools = {"tools/native/third_party_notices.py", "tools/native/docker_healthcheck.py"}
+    config = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+    includes = config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+    files = {"assets/studio/build.py", "docs/REACTIVITY.txt", "docs/fr/REACTIVITY.txt",
+             "examples/reactive/retail.py", "examples/reactive/retail.csv", "brand/favicon.svg"}
+    _check_sdist(files | tools, includes)
+    with pytest.raises(RuntimeError, match="missing tools/native/docker_healthcheck.py"):
+        _check_sdist(files | {"tools/native/third_party_notices.py"}, includes)
+    for extra in ("tools/native/load.py", "tests/test_app.py", "data.sqlite3", "server/target/debug/app"):
+        with pytest.raises(RuntimeError, match="Unexpected development") as error:
+            _check_sdist(files | tools | {extra}, includes)
+        assert extra in str(error.value)
 
 
 def test_pep723_python_constraint_triggers_uv_without_declared_dependencies(monkeypatch, tmp_path):

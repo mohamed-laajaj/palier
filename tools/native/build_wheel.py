@@ -20,8 +20,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _check_sdist(names: set[str], includes: list[str]) -> None:
+    # Only literal tool paths from Hatch's inventory, never a directory or a glob.
+    tools = {path.removeprefix("/") for path in includes if path.startswith("/tools/")}
+    for required in ("assets/studio/build.py", "docs/REACTIVITY.txt", "docs/fr/REACTIVITY.txt",
+                     "examples/reactive/retail.py", "examples/reactive/retail.csv", "brand/favicon.svg",
+                     *sorted(tools)):
+        if required not in names:
+            raise RuntimeError(f"Source distribution is missing {required}")
+    for path in names:
+        if ((path.startswith("tools/") and path not in tools)
+                or path.startswith(("tests/", "server/target/", "dist/"))
+                or path.endswith((".parquet", ".sqlite3", ".pyc"))):
+            raise RuntimeError(f"Unexpected development or local data file in source distribution: {path}")
+
+
 def build(out: Path) -> Path:
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = config["project"]["version"]
     if version != tomllib.loads((ROOT / "server/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]:
         raise RuntimeError("Python and Rust release versions differ.")
     out.mkdir(parents=True, exist_ok=True)
@@ -35,13 +51,7 @@ def build(out: Path) -> Path:
         archive = folder / f"palier-{version}.tar.gz"
         with tarfile.open(archive, "r:gz") as source:
             names = {path.partition("/")[2] for path in source.getnames()}
-            for required in ("assets/studio/build.py", "docs/REACTIVITY.txt", "docs/fr/REACTIVITY.txt",
-                             "examples/reactive/retail.py", "examples/reactive/retail.csv", "brand/favicon.svg"):
-                if required not in names:
-                    raise RuntimeError(f"Source distribution is missing {required}")
-            if any(path.startswith(("tools/", "tests/", "server/target/", "dist/"))
-                   or path.endswith((".parquet", ".sqlite3", ".pyc")) for path in names):
-                raise RuntimeError("Unexpected development or local data file in source distribution")
+            _check_sdist(names, config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"])
         with zipfile.ZipFile(wheel) as bundle:
             binary = "palier-server.exe" if os.name == "nt" else "palier-server"
             runtime = bundle.read("palier/bin/" + binary)

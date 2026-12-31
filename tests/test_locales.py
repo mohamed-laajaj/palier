@@ -48,6 +48,29 @@ def test_locale_and_number_style_are_independent(tmp_path, mount, project, page,
         assert f'class="metric-value">{value}</div>' in doc
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_integer_euros_keep_every_digit_in_session_and_report(mount, tmp_path, sign, offset):
+    amount = sign * (2**53 + offset)
+    script = f'import palier as p\np.metric("Total", {amount}, format="EUR")'
+    _, ops = mount(script)
+    metric = next(op["props"] for op in ops if op.get("kind") == "metric")
+    assert metric["value"] == f"{amount}.00 €"
+    report, _ = export_html(script, str(tmp_path / "app.py"), strict=True)
+    assert f'class="metric-value">{amount:,}.00\u00a0€</div>' in report
+
+
+def test_numpy_integer_euros_keep_their_low_bits(mount):
+    _, ops = mount("""
+        import numpy as np
+        import palier as p
+        p.metric("Debit", np.int64(-(2**53 + 1)), format="EUR")
+        p.metric("Credit", np.uint64(2**64 - 1), format="EUR")
+    """)
+    values = [op["props"]["value"] for op in ops if op.get("kind") == "metric"]
+    assert values == ["-9007199254740993.00 €", "18446744073709551615.00 €"]
+
+
 @pytest.mark.parametrize("value", ['""', '"fr_FR"', '"-en"', '"fr/fr"', "3", "false", "[]"])
 def test_invalid_project_locale(tmp_path, value):
     (tmp_path / "palier.toml").write_text(f"[ui]\nlocale = {value}")

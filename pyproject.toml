@@ -20,7 +20,7 @@ bigquery = ["polars>=1", "google-cloud-bigquery>=3.35"]
 bigquery-storage = ["polars>=1", "google-cloud-bigquery[bqstorage]>=3.47"]
 plotly = ["plotly>=5"]
 remote = ["polars>=1", "duckdb>=1.5"]
-dev = ["pytest>=9.0.3", "pandas>=2.2.2", "numpy>=2", "websockets>=14", "polars>=1", "duckdb>=1.5", "openpyxl>=3.1.5"]
+dev = ["pytest>=9.0.3", "pandas>=2.2.2", "numpy>=2", "websockets>=14", "polars>=1", "duckdb>=1.5", "openpyxl>=3.1.5", "hatchling>=1.33.0"]
 
 [project.scripts]
 palier = "palier.cli:main"

@@ -202,8 +202,11 @@ session retient les 4 096 dernières intentions acceptées.
 
 Cette protection ne remplace pas une transaction en base : deux sessions
 peuvent chacune avoir une vue valide du même siège. L’exemple impose
-l’unicité de (atelier, place) et de ctx.intent_id en SQLite. Pour une
-écriture externe, conserver la clé d’idempotence et vérifier la version
+l’unicité de (atelier, place) et de ctx.intent_id en SQLite. La réservation
+sert aussi de reçu. Rappeler save avec la même intention, le même atelier
+et la même place renvoie le succès initial. Changer l’atelier ou la place
+avec cette intention est refusé. Pour une écriture externe, conserver
+la clé d’idempotence et vérifier la version
 métier dans la même transaction. Une déconnexion ne prouve pas l’annulation
 d’une écriture déjà reçue par le service distant.
 
@@ -314,6 +317,9 @@ Exemple sans service externe :
   de la version affichée. Tant qu’un argument est en attente ou périmé, le
   bouton reste visible et désactivé. Une commande synchrone peut écrire des p.state :
   en cas d’exception avant publication, les écritures du lot sont abandonnées.
+  Dans @p.command, écrire panier.set([*panier(), article]) plutôt que
+  panier().append(article). Palier peut abandonner le set, mais ne peut pas
+  annuler une modification de la liste déjà publiée.
   Les bornes des nombres s’appliquent aussi à set(). Pour réinitialiser
   un menu multiple, p.Selection() reprend la convention empty= du contrôle.
   Si l’échec survient après un démontage irréversible, la session affiche
@@ -844,10 +850,14 @@ True
   du batch externe. Une exception dans le bloc abandonne ses écritures. Une
   erreur de calcul ou de publication après validation n'annule pas les entrées.
 • L'invalidation parcourt les dépendants. Seuls les résultats demandés sont
-  recalculés, après validation des versions de leurs entrées. À résultat égal,
-  les lecteurs en aval peuvent être conservés. Comparaison exacte par type
-  pour None, bool, int, float (bits), str et bytes. Les autres objets sont
-  traités comme modifiés, sans appeler leur égalité ni parcourir les données.
+  recalculés, après validation des versions de leurs entrées. Un résultat
+  inchangé arrête la propagation uniquement pour ces types exacts : None,
+  bool, int, str, bytes, date, float (mêmes bits), Decimal (mêmes chiffres,
+  signe et exposant) et datetime (mêmes date et heure locales, même fold
+  et même objet tzinfo). Les tuples de ces valeurs sont comparés jusqu’à
+  8 niveaux et 256 éléments au total. Les autres résultats, dont les listes,
+  les tuples plus grands et les DataFrames, sont propagés même si la formule
+  renvoie le même objet, sans appeler leur égalité ni parcourir les données.
 • watch lie une feuille au périmètre en cours. Les calculs observés se
   stabilisent avant livraison des changements dans l'ordre des abonnements.
   Un observateur ne peut pas écrire dans le graphe pendant cette livraison.

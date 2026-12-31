@@ -347,8 +347,9 @@ def query(
     Only the signals listed in inputs= are tracked, and they arrive as arguments: do not read
     signals inside the function. def runs on a thread, async def on the event loop. A
     parameter named ctx receives the p.Context. .loading, .stale and .error are signals, and
-    .refresh() runs it again. ttl= and scope= control reuse; a scope="global" result is shared
-    by everyone and its ctx.user is anonymous.
+    .refresh() runs it again. ttl= and scope= control reuse. With scope="global", sessions
+    in the same worker can share public results and ctx.user is anonymous. Invalidation
+    is not broadcast to other workers.
 
     Example:
 

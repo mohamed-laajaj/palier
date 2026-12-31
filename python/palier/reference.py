@@ -59,7 +59,7 @@ p.component("local.mjs",props=signal): trusted mount(node,props,send). p.plotly 
 @p.query(inputs={"n":n}) decorates async def read(n,ctx). Only listed inputs are tracked; no signal reads from async code.
 For blocking I/O use def: threads are separate from SQL. Use SDK timeouts and ctx.cancel_token.wait(seconds) for backoff.
 Queries expose .loading, .stale, .error, .refresh(). Default scope=session; user needs trusted identity; global is PUBLIC (anonymous ctx.user).
-Reuse per worker/revision via ttl; stale_while_revalidate retains old data. Objects share by instance: cache_key only for equivalent clients.
+Reuse and invalidation stay in one worker, even for global scope. ttl controls reuse per revision; stale_while_revalidate retains old data. Objects share by instance: cache_key only for equivalent clients.
 @p.stream(inputs=...) wraps an async generator of complete snapshots. Unmounting releases owned subscriptions.
 Accepted @p.command(invalidates=[read]) writes survive navigation. p.button("Save",command=save,args=(n,)) binds the displayed value.
 Commands can read a ready q() at dispatch. For pending dependencies use args=(q,). Commands expose .pending, .error and .result. Use ctx.intent_id for durable idempotency in your DB transaction.

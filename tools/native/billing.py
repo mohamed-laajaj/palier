@@ -67,16 +67,20 @@ def expected(rows, **filters):
 
 
 class Capture:
-    def __init__(self):
+    def __init__(self, *, browser_name: str):
+        # Playwright's Firefox observer maps each UTF-8 byte to one code point.
+        # Chromium and WebKit deliver decoded text. Binary frames are already bytes.
+        self.text_encoding = "latin-1" if browser_name == "firefox" else "utf-8"
         self.runs = []
         self.bytes = 0
         self.deltas = 0
         self.curve = None
 
-    def receive(self, raw):
-        length = len(raw.encode("utf-8") if isinstance(raw, str) else raw)
+    def receive(self, raw: str | bytes) -> None:
+        payload = raw.encode(self.text_encoding) if isinstance(raw, str) else raw
+        length = len(payload)
         self.bytes += length
-        msg = json.loads(raw)
+        msg = json.loads(payload)
         if msg["op"] in {"set", "del", "page", "query"}:
             self.deltas += length
         for item in msg["elements"] if msg["op"] == "snapshot" else [msg]:
@@ -165,7 +169,7 @@ def cockpit(browser, folder, repeats):
     assert len(rows) == 500_000
     full = expected(rows)
     north = expected(rows, region="North")
-    capture = Capture()
+    capture = Capture(browser_name=browser.browser_type.name)
     with (
         serve(folder / "billing_dashboard.py", inspect=True) as url,
         client(browser, url, on_frame=capture.receive) as page,

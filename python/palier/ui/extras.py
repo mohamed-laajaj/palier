@@ -19,15 +19,25 @@ from .command import Command
 from .screen import Control, Props, current
 
 
+class _DefaultLabel(str):
+    """Internal str sentinel distinguishing an omitted form label from explicit text."""
+
+
+_DEFAULT_FORM_LABEL: str = _DefaultLabel("Submit")
+
+
 @contextmanager
 def form(
-    label: str = "Valider",
+    label: str = _DEFAULT_FORM_LABEL,
     *,
     on_submit: Command,
     key: str | None = None,
     span: int | None = None,
 ) -> Iterator[None]:
-    """Collect changes in the browser. The command receives one typed dict by key or label."""
+    """Collect changes in the browser. The command receives one typed dict by key or label.
+
+    The default submit label follows the page locale; an explicit label is used verbatim.
+    """
     screen = current()
     if (
         screen.form
@@ -42,10 +52,15 @@ def form(
     screen.parents.append(ident)
     try:
         yield
+        resolved_label = (
+            ("Valider" if screen.french else "Submit")
+            if label is _DEFAULT_FORM_LABEL
+            else label
+        )
         submit = screen.element(
             "button",
             {
-                "label": label,
+                "label": resolved_label,
                 "command": True,
                 "type": "primary",
                 "submit": ident,

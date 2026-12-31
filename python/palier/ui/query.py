@@ -244,7 +244,13 @@ def _command_snapshot(owner: Owner) -> dict[Query[Any], Result]:
         request = node._request
         if node._paused_in_flight:
             deferred.append(request)
-        elif node._active is not None and not request._dirty and not request._stale:
+        # A failed turn can roll back the request but leave a newer ticket active.
+        elif (
+            node._active is not None
+            and request._value is node._active
+            and not request._dirty
+            and not request._stale
+        ):
             captured[node] = node._active.outcome
     if not deferred:
         return captured

@@ -456,3 +456,40 @@ p.button("Book", command=purchase, args=(plan,), key="book")
         assert receipts(shop) == ["buyer-a / Gold / 75", "buyer-b / Gold / 75"]
     finally:
         second.close()
+
+
+def test_aborted_input_change_cannot_leave_another_selections_quote_active(mount, shop):
+    # An option that cannot be rendered aborts the commit after the cached Gold
+    # request has already replaced the active ticket. The screen stays on Silver.
+    shop.ttl, shop.broken = 60, False
+    app, ops = mount(SHOP + """
+class Zone:
+    def __str__(self):
+        if shop.broken:
+            raise TypeError("detached option")
+        return "north"
+north = Zone()
+zone = p.state(north)
+p.select("Zone", lambda: [north] if quote() == 25 else ["south"], bind=zone, key="zone")
+p.text(quote)
+checkout()
+""")
+    app.settle()
+    for selection in ("Gold", "Silver"):
+        change(app, "plan", selection)
+        app.settle()
+    shop.broken = True
+    with pytest.raises(TypeError, match="detached option"):
+        change(app, "plan", "Gold")
+    shop.broken = False
+    click(app, "after the aborted change")
+    app.settle()
+    assert receipts(shop) in ([], ["Silver / 25"])
+    if not receipts(shop):
+        assert_refused(ops)
+    change(app, "plan", "Gold")
+    app.settle()
+    before = receipts(shop)
+    click(app, "after a committed change")
+    app.settle()
+    assert receipts(shop) == before + ["Gold / 75"]

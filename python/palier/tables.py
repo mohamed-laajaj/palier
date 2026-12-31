@@ -177,12 +177,17 @@ def _from_pandas(frame: Any, index: bool) -> pa.Table:
         return pa.Table.from_arrays(arrays, names=list(frame.columns))
 
 
-def ipc_buffer(table: pa.Table) -> tuple[str, pa.Buffer]:
-    """Content-addressed IPC without copying a known table into Python bytes."""
+def ipc_bytes(table: pa.Table) -> pa.Buffer:
+    """Serialize an Arrow table to an IPC stream buffer without computing a content ref."""
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, table.schema) as writer:
         writer.write_table(table)
-    data = sink.getvalue()
+    return sink.getvalue()
+
+
+def ipc_buffer(table: pa.Table) -> tuple[str, pa.Buffer]:
+    """Content-addressed IPC without copying a known table into Python bytes."""
+    data = ipc_bytes(table)
     return Hasher(DOMAIN_TABLE).bytes_field(b"IPC", memoryview(data)).hexdigest(), data
 
 

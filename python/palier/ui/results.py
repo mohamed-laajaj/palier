@@ -16,7 +16,7 @@ from typing import Any
 import pyarrow as pa
 
 from ..row_ids import RowIds
-from ..tables import ipc_buffer
+from ..tables import ipc_buffer, ipc_bytes
 from ._bigquery_usage import BigQueryUsage
 from ._filters import numeric_text
 from .jobs import Context
@@ -320,7 +320,7 @@ class DirectResult(ResultHandle):
 
 
 def _encode(table: Any) -> Any:
-    _, blob = ipc_buffer(table)
+    blob = ipc_bytes(table)
     if len(blob) > MAX_BYTES:
         raise ValueError("Remote page or single row exceeds the 2 MiB frame limit.")
     return blob
@@ -399,7 +399,7 @@ class Reader:
         while True:
             if len(table) == 1 and table.nbytes > self.frame_limit:
                 raise ValueError("Remote row exceeds the frame limit.")
-            _, blob = ipc_buffer(table)
+            blob = ipc_bytes(table)
             if len(blob) <= target or len(table) <= 1:
                 break
             table = table.slice(0, len(table) // 2)

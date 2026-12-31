@@ -643,3 +643,58 @@ def test_bigquery_usage_deduplicates_jobs_and_distinguishes_unknown_measurements
     assert totals["slot_hours"] == 0.25 and totals["bytes_billed"] is None
     assert totals["missing"] == {"bytes_processed": 0, "bytes_billed": 2, "slot_millis": 1}
     assert "id1" not in repr(totals)
+
+
+def test_remote_transport_skips_hashing_while_preserving_bytes_limits_and_local_cas(monkeypatch):
+    import palier.tables as tables_mod
+    from palier.ui.results import Reader, _encode
+
+    sample = pa.table({"id": range(40), "s": ["é" * 160] * 40})
+    ref_a, buf_a = tables_mod.ipc_buffer(sample)
+    raw = tables_mod.ipc_bytes(sample)
+    assert raw.to_pybytes() == buf_a.to_pybytes()
+
+    # Local path still uses content-addressed hashing and preserves deduplication.
+    builder = ResultBuilder(Context(UserContext(), CancelToken()), "id", MAX_BYTES, MAX_BYTES, ())
+    builder.estimate(sample.nbytes)
+    local_a = builder.local(sample)
+    local_b = builder.local(sample)
+    assert local_a is not None and local_b is not None
+    assert local_a.table_ref == local_b.table_ref == ref_a
+    assert local_a.ref != local_b.ref
+    assert local_a.blob.to_pybytes() == buf_a.to_pybytes()
+
+    # Remote _encode and split Reader.chunk must never hash while keeping identical bytes & limits.
+    def fail_hasher(*args, **kwargs):
+        raise AssertionError("remote transport must not compute a CAS hash")
+
+    monkeypatch.setattr(tables_mod, "Hasher", fail_hasher)
+    assert _encode(sample).to_pybytes() == buf_a.to_pybytes()
+
+    oversized = pa.table({"s": ["x" * (MAX_BYTES + 1)]})
+    with pytest.raises(ValueError, match="2 MiB frame limit"):
+        _encode(oversized)
+
+    handle = SimpleNamespace(target_batch_bytes=4096)
+    reader = Reader(handle, {"op": "export_next", "max_bytes": 4096})
+    reader.pending = sample
+    chunks = []
+    while reader.pending is not None:
+        meta, blob = reader.chunk(len(sample))
+        assert len(blob) <= 4096
+        chunks.append(pa.ipc.open_stream(blob).read_all())
+    assert len(chunks) > 1 and meta["done"]
+    assert pa.concat_tables(chunks).equals(sample)
+
+    # Exact frame_limit enforcement on an unsplittable single row.
+    single = pa.table({"s": ["x" * 200]})
+    exact_size = len(tables_mod.ipc_bytes(single))
+    ok_reader = Reader(SimpleNamespace(target_batch_bytes=exact_size), {"op": "export_next", "max_bytes": exact_size})
+    ok_reader.pending = single
+    _, exact_blob = ok_reader.chunk(1)
+    assert len(exact_blob) == exact_size
+
+    tight_reader = Reader(SimpleNamespace(target_batch_bytes=exact_size - 1), {"op": "export_next", "max_bytes": exact_size - 1})
+    tight_reader.pending = single
+    with pytest.raises(ValueError, match="exceeds the frame limit"):
+        tight_reader.chunk(1)

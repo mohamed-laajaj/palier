@@ -250,3 +250,26 @@ def test_cancellation_in_receiver_is_never_silenced(mount, causes):
     assert isinstance(old_screen.fatal, asyncio.CancelledError)
     assert any(isinstance(exc, asyncio.CancelledError) for _, exc in causes)
     assert any(op.get("kind") == "error" and "Reference: E-" in op["props"]["body"] for op in ops)
+
+
+def test_cleanup_cancellation_does_not_skip_remaining_hooks(causes):
+    from palier.reactive import Runtime
+
+    runtime = Runtime()
+    calls = []
+
+    def fail(error):
+        raise error
+
+    abort = asyncio.CancelledError()
+    with runtime.mount() as owner:
+        owner.on_cleanup(lambda: calls.append("released"))
+        owner.on_cleanup(lambda: fail(abort))
+        owner.on_cleanup(lambda: fail(RuntimeError("first")))
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        runtime.close()
+    runtime.close()
+    assert raised.value is abort
+    assert calls == ["released"]
+    assert any("first" in str(cause) for cause in causes)

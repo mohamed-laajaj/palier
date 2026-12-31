@@ -146,7 +146,7 @@ class ReactiveSession:
             # script must not kill the worker or prevent a later source reload.
             try:
                 screen.close()
-            except Exception as close_exc:  # noqa: BLE001 - preserve initial mount failure; report cleanup error
+            except BaseException as close_exc:  # noqa: BLE001 - preserve initial mount failure; report cleanup error
                 report(close_exc)
             screen = self._new_screen()
             screen.failure(exc)
@@ -209,7 +209,7 @@ class ReactiveSession:
         if self.screen:
             with finish_all() as step:
                 step(self._drain_jobs, self.screen)
-                self._flush()
+                step(self._flush)
 
     @staticmethod
     def _drain_jobs(screen: Screen) -> None:
@@ -437,7 +437,7 @@ class ReactiveSession:
                 reason = with_reference(reason, fatal, french=screen.french)
             try:
                 screen.close()
-            except Exception as close_exc:  # noqa: BLE001 - keep fatal incident and replace screen; report cleanup error
+            except BaseException as close_exc:  # noqa: BLE001 - keep fatal incident and replace screen; report cleanup error
                 report(close_exc)
             screen = self.screen = self._new_screen()
             screen.locale = locale

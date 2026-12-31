@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 from uuid import uuid4
 
+from .._cleanup import finish_all
 from ..chat_store import ChatStore
 from ..diagnostics import report, trace
 from ..reactive import Derived, Owner, Signal, State
@@ -185,13 +186,14 @@ class ChatHub:
         item.chat.freeze(slot, item.exchange.run)
 
     def close(self) -> None:
-        self.journal.settle(failed=True)
-        for chat in (*self.chats.values(), *self.hidden.values()):
-            chat.clear(closing=True)
-        self.hidden.clear()
-        self.jobs.close()
-        self._mounts.clear()
-        self.live.clear()
+        with finish_all() as step:
+            step(self.journal.settle, failed=True)
+            for chat in (*self.chats.values(), *self.hidden.values()):
+                step(chat.clear, closing=True)
+            self.hidden.clear()
+            step(self.jobs.close)
+            self._mounts.clear()
+            self.live.clear()
 
 
 class Conversation:

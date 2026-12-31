@@ -10,15 +10,18 @@ from .diagnostics import report
 
 @contextmanager
 def finish_all() -> Iterator[Callable[..., None]]:
-    """Run each requested step once. Raise the first failure after the batch."""
-    first: Exception | None = None
+    """Run each requested step once. Defer failures, prioritizing aborts over ordinary errors."""
+    first: BaseException | None = None
 
     def step(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> None:
         nonlocal first
         try:
             fn(*args, **kwargs)
-        except Exception as exc:  # noqa: BLE001 - unrelated resources still need cleanup
+        except BaseException as exc:  # noqa: BLE001 - unrelated resources still need cleanup
             if first is None:
+                first = exc
+            elif isinstance(first, Exception) and not isinstance(exc, Exception):
+                report(first)
                 first = exc
             else:
                 report(exc)

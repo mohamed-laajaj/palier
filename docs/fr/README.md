@@ -21,15 +21,19 @@ Lancez `palier run app.py`. Passez la quantité à 7 : le montant atteint **175,
 
 ## Installation
 
-Utilisez un environnement virtuel Python 3.11 ou plus récent. Pour compiler depuis les sources de la version 1.0.0, installez Rust puis lancez :
+Utilisez un environnement virtuel avec Python 3.11 ou plus récent :
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
+python -m pip install palier
+```
+
+Les paquets binaires pour macOS (Apple silicon), Windows (x86-64) et Linux (manylinux x86-64) incluent le serveur Rust. Pour compiler depuis les sources, installez Rust puis lancez :
+
+```sh
+git clone --branch v1.0.1 --depth 1 https://github.com/mohamed-laajaj/palier.git
 cd palier
 python -m pip install ".[data,duckdb,plotly]"
 ```
-
-Si vous avez déjà la roue adaptée à votre plateforme, installez-la avec `python -m pip install ./palier-1.0.0-*.whl`. Elle inclut le serveur et ne nécessite pas Rust.
 
 Arrow est fourni avec le paquet de base. Ajoutez `data` pour Polars, `duckdb` pour le SQL local, `postgres` ou `bigquery` pour l’entrepôt correspondant, `bigquery-storage` pour Storage Read et `plotly` pour les figures Plotly. `remote` reste un alias des dépendances DuckDB.
 

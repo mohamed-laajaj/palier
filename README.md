@@ -21,15 +21,19 @@ Run `palier run app.py` and open the local address it prints. Move the slider to
 
 ## Installation
 
-Use Python 3.11 or newer in a virtual environment. To build from the 1.0.0 tag, install Rust and run:
+Use Python 3.11 or newer in a virtual environment:
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
+python -m pip install palier
+```
+
+Wheels for macOS (Apple silicon), Windows (x86-64) and Linux (manylinux x86-64) include the Rust server. To build from source instead, install Rust and run:
+
+```sh
+git clone --branch v1.0.1 --depth 1 https://github.com/mohamed-laajaj/palier.git
 cd palier
 python -m pip install ".[data,duckdb,plotly]"
 ```
-
-If you already have the wheel for your platform, install it with `python -m pip install ./palier-1.0.0-*.whl` instead. A wheel includes the server and does not require Rust.
 
 The base install includes Arrow. Add `data` for Polars, `duckdb` for local SQL, `postgres` or `bigquery` for the corresponding warehouse, `bigquery-storage` for optional Storage Read, and `plotly` for Plotly figures. `remote` remains an alias for the DuckDB dependencies. The import is always `import palier as p`.
 
@@ -82,6 +86,6 @@ Run `palier run examples/reactive/<file>` from the repository. The wheel does no
 
 ## Development
 
-From a checkout with Rust, Node.js and uv, install `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` and run `bash scripts/devloop.sh --full`. Build with `uv run --no-project tools/native/build_wheel.py`. Use `python tools/native/check_wheel.py dist/palier-1.0.0-*.whl` for an isolated installation test. Browser tests also need Playwright, Chromium and WebKit.
+From a checkout with Rust, Node.js and uv, install `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` and run `bash scripts/devloop.sh --full`. Build with `uv run --no-project tools/native/build_wheel.py`. Use `python tools/native/check_wheel.py dist/palier-1.0.1-*.whl` for an isolated installation test. Browser tests also need Playwright, Chromium and WebKit.
 
 [Reactive runtime](https://github.com/mohamed-laajaj/palier/blob/main/docs/REACTIVITY.txt) · [Migration](https://github.com/mohamed-laajaj/palier/blob/main/docs/MIGRATION.md) · [Apache 2.0](https://github.com/mohamed-laajaj/palier/blob/main/LICENSE) · [Geist font license](https://github.com/mohamed-laajaj/palier/blob/main/server/web/fonts/OFL.txt)

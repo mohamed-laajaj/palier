@@ -2,6 +2,11 @@
 
 [Français](docs/fr/CHANGELOG.md) · [Getting started](README.md)
 
+## 1.0.1 — 2026-12-31
+
+- Install Palier from PyPI with `python -m pip install palier`. The release includes native wheels for macOS, Windows and Linux, plus a source archive.
+- Include the full Apache License 2.0 text in the source archive and wheels.
+
 ## 1.0.0 — 2026-12-31
 
 First public release of Palier, a reactive Python framework for data applications.

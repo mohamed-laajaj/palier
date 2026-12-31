@@ -1,4 +1,4 @@
-# Palier 1.0.0 · Python 3.11+
+# Palier 1.0.1 · Python 3.11+
 Use import palier as p. Run: palier run app.py. On loopback, palier run --inspect app.py traces dependencies, waits, SQL and cache decisions.
 Mount controls once per session. A top-level if is not reactive: pass x to outputs, read x() in @p.derived or @p.view.
 Write x.set(value) in a synchronous command. Bind a stored p.state with bind= to share a value.

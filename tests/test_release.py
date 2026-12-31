@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_python_rust_cli_and_docs_share_the_release(capsys):
     python = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     rust = tomllib.loads((ROOT / "server/Cargo.toml").read_text(encoding="utf-8"))["package"]
-    assert python["version"] == rust["version"] == p.__version__ == "1.0.0"
+    assert python["version"] == rust["version"] == p.__version__ == "1.0.1"
     assert json.loads(guide(True))["version"] == p.__version__
     with pytest.raises(SystemExit) as result:
         main(["--version"])

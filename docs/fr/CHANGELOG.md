@@ -2,6 +2,11 @@
 
 [English](../../CHANGELOG.md) · [Prise en main](README.md)
 
+## 1.0.1 — 31 décembre 2026
+
+- Installez Palier depuis PyPI avec `python -m pip install palier`. La version comprend des paquets binaires pour macOS, Windows et Linux ainsi qu’une archive des sources.
+- L’archive des sources et les paquets binaires incluent le texte intégral de la licence Apache 2.0.
+
 ## 1.0.0 — 31 décembre 2026
 
 Première version publique de Palier, un framework Python réactif pour les applications de données.

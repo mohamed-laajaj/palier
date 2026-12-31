@@ -164,7 +164,7 @@ def run_smoke(root: Path = ROOT) -> None:
             str(script),
             strict=True,
         )
-        assert "175.00 €" in html and not stats["warnings"]
+        assert "175.00\u00a0€" in html and not stats["warnings"]
     tests = [
         "tests/test_dependency_contract.py",
         "tests/test_chat_analytics.py::test_snapshot_is_a_copy_even_for_mutable_arrow_buffers_and_typed_arguments",

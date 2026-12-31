@@ -128,20 +128,15 @@ def test_utf8_sources_and_exports_succeed_under_cp1252_and_crlf(monkeypatch, tmp
                 continue
             for node in ast.walk(stmt):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                    if node.func.attr == "read_text":
-                        enc_kw = next((kw.value for kw in node.keywords if kw.arg == "encoding"), None)
-                        has_enc = len(node.args) >= 1 or (
-                            enc_kw is not None and not (isinstance(enc_kw, ast.Constant) and enc_kw.value is None)
-                        )
-                        if not has_enc:
-                            missing.append(f"{rel}:{node.lineno}:read_text")
-                    elif node.func.attr == "write_text":
-                        enc_kw = next((kw.value for kw in node.keywords if kw.arg == "encoding"), None)
-                        has_enc = len(node.args) >= 2 or (
-                            enc_kw is not None and not (isinstance(enc_kw, ast.Constant) and enc_kw.value is None)
-                        )
-                        if not has_enc:
-                            missing.append(f"{rel}:{node.lineno}:write_text")
+                    method = node.func.attr
+                    if method not in {"read_text", "write_text"}:
+                        continue
+                    idx = 0 if method == "read_text" else 1
+                    enc = node.args[idx] if len(node.args) > idx else next(
+                        (kw.value for kw in node.keywords if kw.arg == "encoding"), None
+                    )
+                    if enc is None or (isinstance(enc, ast.Constant) and enc.value is None):
+                        missing.append(f"{rel}:{node.lineno}:{method}")
     assert not missing, f"Implicit locale encoding in: {missing}"
 
     # Materialize CRLF copies of the UTF-8 assets and example scripts that fail under cp1252.

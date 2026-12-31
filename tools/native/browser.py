@@ -507,10 +507,10 @@ async def answer(turn):
         note.wait_for(state="detached")
         with page.expect_download() as downloading:
             section.get_by_role("button", name="Exporter", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert 'href="https://example.invalid/rapport"' in html and "&lt;img src=x&gt;" in html
         assert not any(term in html for term in ("<img", "Rapprochement en cours", "example.invalid/leak"))
-        assert (folder / "starts").read_text().splitlines() == ["started"]
+        assert (folder / "starts").read_text(encoding="utf-8").splitlines() == ["started"]
         section.locator("textarea").fill("freeze")
         section.locator("textarea").press("Enter")
         fields = section.locator('.pal-chat-slot [data-id$=":k:edit"] input')
@@ -589,17 +589,17 @@ def answer(turn, region):
         assert section.locator("strong").inner_text() == "Sud"
         with page.expect_download() as downloading:
             section.get_by_role("button", name="Exporter").click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "note.txt" in html and "<strong>Sud</strong>" in html and "&lt;img" in html
         assert '<ol start="3">' in html and "<hr>" in html and "extra" not in html
         assert not any(word in html for word in ("secret", "<img", "<script", "example.invalid", "javascript:"))
-        assert (folder / "questions").read_text().splitlines() == ["True 1", "True 1"]
+        assert (folder / "questions").read_text(encoding="utf-8").splitlines() == ["True 1", "True 1"]
         page.on("dialog", lambda dialog: dialog.accept())
         section.get_by_role("button", name="Effacer").click()
         section.get_by_role("button", name="Bonjour").click()
         section.get_by_text("Fichiers : 0", exact=True).wait_for()
         assert section.locator("strong").inner_text() == "Nord"
-        assert (folder / "questions").read_text().splitlines()[-1] == "False 0"
+        assert (folder / "questions").read_text(encoding="utf-8").splitlines()[-1] == "False 0"
         return {"stale_attachment": "refused", "export": True, "layout": layout(page)}
 
 
@@ -646,7 +646,7 @@ def chat_analytics(browser):
         assert not progress.count()
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Export", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "Order register" in html and "March 2026 · 6 sample sales" in html
         assert "Frozen analysis" in html and "North leads" in html
         assert not any(word in html for word in ("Regional comparison", "Acacia", "<script", "<img", "chat_slot"))
@@ -697,7 +697,7 @@ def chat_actions(browser, folder):
         assert metrics.all_text_contents() == ["20", "Cancelled", "1"]
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Export", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "Ceramics · Lille" in html and "Declined" in html and "Expired" in html and "Applied" in html
         ids = {json.loads(f)["proposal_id"] for f in frames if isinstance(f, str) and '"chat_proposal"' in f}
         assert len(ids) == 4 and not any(i in html for i in ids)
@@ -764,7 +764,7 @@ def answer(turn):
         assert chat.get_by_role("button").all_text_contents() == ["Exporter"]
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Exporter").click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "Issue indéterminée" in html and "Échec" in html and "&lt;img" in html
         assert all(w not in html for w in ("hidden-secret", "<img", "<button", "<script"))
     return {"redacted_failure": True, "pending_to_unknown": True, "read_only_archive": True}
@@ -774,7 +774,7 @@ def chat_history(browser, folder):
     """Two overlapping replies, one prefix fork, then a different server and browser."""
     folder.mkdir()
     script = folder / "app.py"
-    script.write_text((Path(__file__).resolve().parents[2] / "examples/reactive/chat_history.py").read_text())
+    script.write_text((Path(__file__).resolve().parents[2] / "examples/reactive/chat_history.py").read_text(encoding="utf-8"), encoding="utf-8")
     with serve(script) as url, client(browser, url) as page:
         chat = page.locator(".pal-chat")
         log = chat.locator(".chat-log")
@@ -805,7 +805,7 @@ def chat_history(browser, folder):
         assert "Lille · Question 2" in log.inner_text()
         with page.expect_download() as downloading:
             chat.get_by_role("button", name="Export", exact=True).click()
-        html = downloading.value.path().read_text()
+        html = downloading.value.path().read_text(encoding="utf-8")
         assert "How many seats are left?" in html and "Question 2" in html
         assert not any(word in html for word in ("<button", "<script", "Northern report", "Lyon", "conversation_id"))
         sizes = layout(page)

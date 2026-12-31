@@ -196,7 +196,7 @@ def retail_ground_truth(csv_path: Path, *, month: str = "November", city: str = 
 
 
 def parse_svg_line_path(d: str) -> list[tuple[float, float]]:
-    """Parse an SVG polyline path (M/L coordinates) strictly."""
+    """Parse the single continuous M/L path expected for all 30 days of retail data."""
     if not isinstance(d, str) or not d.strip():
         raise ValueError("Empty SVG line path")
     compact = re.sub(r"\s+", "", d)
@@ -205,6 +205,8 @@ def parse_svg_line_path(d: str) -> list[tuple[float, float]]:
     for match in _PATH_SEGMENT_RE.finditer(compact):
         if match.start() != pos:
             raise ValueError(f"Unexpected SVG path command near {compact[pos:pos + 16]!r}")
+        if compact[pos] != ("L" if points else "M"):
+            raise ValueError(f"Expected a continuous daily curve, found {compact[pos]!r} at {pos}")
         x, y = float(match.group(1)), float(match.group(2))
         if not (math.isfinite(x) and math.isfinite(y)):
             raise ValueError(f"Non-finite SVG coordinate in {d!r}")
@@ -260,6 +262,9 @@ def decode_svg_series(d: str, y_ticks: list[dict]) -> tuple[list[float], float]:
         raise ValueError(f"Invalid y-axis calibration: {calibrated!r}")
     span_val = high_val - low_val
     span_px = low_y - high_y
+    for value, y in calibrated:
+        if not math.isfinite(y) or abs(low_y - (value - low_val) / span_val * span_px - y) > 0.25:
+            raise ValueError(f"Inconsistent daily y-axis: {calibrated!r}")
     decoded = [low_val + (low_y - py) / span_px * span_val for _, py in points]
     return decoded, span_val / span_px
 
@@ -295,13 +300,15 @@ def assert_retail_curve_contract(
         raise AssertionError(f"Daily chart x-axis mismatch: {ws_daily_x!r} != {expected_days!r}")
     if ws_daily_values is not None and (
         len(ws_daily_values) != len(expected_daily)
-        or any(abs(float(a) - b) > 1e-6 for a, b in zip(ws_daily_values, expected_daily))
+        or any(not math.isclose(float(a), b, rel_tol=0, abs_tol=1e-6) for a, b in zip(ws_daily_values, expected_daily))
     ):
         raise AssertionError(
             f"Daily chart server series mismatch: got {ws_daily_values!r}, expected {expected_daily!r}"
         )
 
     if ws_post_select_frames is not None:
+        if any(f.get("op") in ("snapshot", "error") or f.get("kind") == "error" for f in ws_post_select_frames):
+            raise AssertionError("Unexpected snapshot or error during local selection")
         if daily_chart_id is not None:
             line_updates = [
                 f for f in ws_post_select_frames
@@ -368,11 +375,11 @@ def assert_retail_curve_contract(
         if abs(yb - ya) > 0.15:
             raise AssertionError(f"Rendered y-coordinate shifted at point {idx}: {yb:.2f} vs {ya:.2f}")
 
-    # At identical stabilized SVG width and viewBox, the exact SVG path must remain unchanged.
+    # At identical stabilized SVG width and viewBox, the exact geometry must remain unchanged.
     if (
         int(before["svg_width"]) == int(after["svg_width"])
         and before.get("view_box") == after.get("view_box")
-        and after["d"] != before["d"]
+        and after_pts != before_pts
     ):
         raise AssertionError(
             f"SVG path drifted at identical width ({before['svg_width']}px): {after['d']!r} != {before['d']!r}"
@@ -430,7 +437,7 @@ def _wait_stable_line(page, *, chart_selector: str = '.chart[data-mark="line"]')
                 prev = cur;
                 if (stable >= 2) return cur;
             }
-            return prev;
+            throw new Error("Retail chart geometry never settled");
         }"""
     )
 

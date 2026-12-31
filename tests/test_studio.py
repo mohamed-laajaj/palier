@@ -268,6 +268,22 @@ def test_retail_oracle_accepts_width_only_changes_and_rejects_data_mutations():
             actual_metrics=truth["metrics"],
         )
 
+    # Matching coordinates alone do not draw a line. Each additional M lifts
+    # the pen, even when the new viewport justifies different coordinates.
+    for broken in (at_598["d"].replace("L", "M"), at_598["d"].replace("L", "M", 1)):
+        with pytest.raises(ValueError, match="continuous"):
+            assert_retail_curve_contract(
+                at_698, {**at_598, "d": broken}, expected_daily=truth["daily_revenue"],
+                expected_metrics=truth["metrics"], actual_metrics=truth["metrics"],
+            )
+    for event in ({"op": "snapshot", "elements": []}, {"op": "set", "kind": "error"}):
+        with pytest.raises(AssertionError, match="Unexpected"):
+            assert_retail_curve_contract(
+                at_698, at_598, expected_daily=truth["daily_revenue"],
+                expected_metrics=truth["metrics"], actual_metrics=truth["metrics"],
+                ws_post_select_frames=[*post_frames, event],
+            )
+
     # Unsettled transient layout (svg_width=598 while plot_width=698) is explicitly rejected.
     unsettled = _synthetic_line_state(truth["daily_revenue"], svg_width=598, plot_width=698)
     with pytest.raises(AssertionError, match="Unsettled SVG geometry"):

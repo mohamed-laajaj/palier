@@ -1664,9 +1664,19 @@ def _write_text_atomic(
         if os.name == "posix" and existing_stat is not None:
             new = os.fstat(fd)
             if (new.st_uid, new.st_gid) != (existing_stat.st_uid, existing_stat.st_gid):
-                # Never grant group access to a different group by copying
-                # just the old mode. Refuse replacement if preservation fails.
-                os.fchown(fd, existing_stat.st_uid, existing_stat.st_gid)
+                try:
+                    os.fchown(fd, existing_stat.st_uid, existing_stat.st_gid)
+                except PermissionError as exc:
+                    # Moving a report can leave it in a group we cannot assign.
+                    # Changing group must neither grant nor remove access.
+                    mode = existing_stat.st_mode
+                    if new.st_uid != existing_stat.st_uid or ((mode >> 3) & 7) != (mode & 7):
+                        raise PermissionError(
+                            exc.errno,
+                            "Cannot preserve the report owner or group. Use another output path "
+                            "or, if appropriate, chgrp the report to a group you belong to.",
+                            str(display_path or target),
+                        ) from exc
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             fd = -1
             handle.write(content)

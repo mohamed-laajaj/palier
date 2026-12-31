@@ -354,3 +354,45 @@ def test_concurrent_exports_produce_complete_html_without_temp_leaks(tmp_path: P
     assert final.rstrip().endswith("</html>")
     assert ('class="metric-value">75</div>' in final) ^ ('class="metric-value">225</div>' in final)
     assert [entry.name for entry in tmp_path.iterdir() if entry.name.startswith(".")] == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership")
+@pytest.mark.parametrize(("mode", "other_owner", "allowed"), [
+    (0o600, False, True), (0o644, False, True),
+    (0o660, False, False), (0o604, False, False), (0o600, True, False),
+])
+def test_export_when_ownership_cannot_be_restored(tmp_path, monkeypatch, capsys, mode, other_owner, allowed):
+    script, report = tmp_path / "app.py", tmp_path / "report.html"
+    _write_pure_script(script)
+    report.write_text(_PREVIOUS)
+    report.chmod(mode)
+    real_stat = os.stat
+    descriptors = []
+
+    def foreign(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        if path == report:
+            values = list(result)
+            values[stat.ST_GID] += 1
+            values[stat.ST_UID] += int(other_owner)
+            return os.stat_result(values)
+        return result
+
+    def denied(fd, uid, gid):
+        descriptors.append(fd)
+        raise PermissionError(errno.EPERM, "ownership denied")
+
+    monkeypatch.setattr(os, "stat", foreign)
+    monkeypatch.setattr(os, "fchown", denied)
+    code, _, error = _run_cli(["export", "html", str(script), "-o", str(report), "--strict"], capsys)
+    if allowed:
+        assert code == EXIT_OK and "metric-value" in report.read_text()
+    else:
+        assert code == 3 and report.read_text() == _PREVIOUS
+        assert report.name in error and "owner or group" in error and "chgrp" in error
+    assert stat.S_IMODE(real_stat(report).st_mode) == mode
+    assert not list(tmp_path.glob(".palier-export-*"))
+    [fd] = descriptors
+    with pytest.raises(OSError) as closed:
+        os.fstat(fd)
+    assert closed.value.errno == errno.EBADF

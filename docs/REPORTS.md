@@ -8,7 +8,9 @@ For an in-memory table, exports follow the active search and sort, not the check
 
 `palier export html` writes a regular file beside the destination, then renames it into place. A failed write leaves the previous report intact. Both the directory and an existing report must be writable. A symbolic link keeps pointing to the updated target; other hard links still open the previous report.
 
-On POSIX, replacement preserves the owner, group and ordinary permission bits or fails. The new file does not inherit the old inode's extended attributes or custom access rules. Use a protected directory and check any additional permissions before distributing the report. An abrupt process kill can leave a `.palier-export-*.tmp` file containing report data. Once no export is running, remove any such remnants from that directory.
+On POSIX, replacement keeps the owner and ordinary permission bits. If the original group cannot be restored (for example after moving a file from a shared folder), the new file can keep the directory’s default group **only if** group and other permissions match, as in `0600` or `0644`. Otherwise the export fails and the old report remains intact. Choose a new output path or, if appropriate, use `chgrp` to assign the report to a group you belong to.
+
+The new file does not inherit the old inode's extended attributes or custom access rules. Use a protected directory and check any additional permissions before distributing the report. An abrupt process kill can leave a `.palier-export-*.tmp` file containing report data. Once no export is running, remove any such remnants from that directory.
 
 ## Default XLSX cell-type contract
 

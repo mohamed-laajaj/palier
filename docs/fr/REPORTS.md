@@ -8,7 +8,9 @@ Pour une table en mémoire, l’export suit la recherche et le tri actifs, pas l
 
 `palier export html` écrit un fichier ordinaire à côté de la destination puis le renomme. Si l’écriture échoue, l’ancien rapport reste intact. Le dossier et le rapport existant doivent être accessibles en écriture. Un lien symbolique continue de pointer vers la cible mise à jour ; les autres liens physiques ouvrent toujours l’ancien rapport.
 
-Sur les systèmes POSIX, le remplacement conserve le propriétaire, le groupe et les permissions ordinaires ou échoue. Le nouveau fichier ne reprend pas les attributs étendus ni les règles d’accès spécifiques de l’ancien. Utilisez un dossier protégé et contrôlez les permissions supplémentaires avant diffusion. Un arrêt brutal du processus peut laisser un fichier `.palier-export-*.tmp` contenant des données du rapport. Une fois tout export terminé, supprimez ces éventuels restes dans ce dossier.
+Sur les systèmes POSIX, le remplacement conserve le propriétaire et les permissions ordinaires. Si le groupe d’origine ne peut pas être rétabli (après un déplacement depuis un dossier partagé, par exemple), le nouveau fichier peut garder le groupe par défaut du dossier **uniquement si** les permissions du groupe et des autres sont identiques, comme pour `0600` ou `0644`. Sinon l’export échoue et le rapport précédent reste intact. Choisissez un nouveau chemin de sortie ou, si cela convient, utilisez `chgrp` pour attribuer le rapport à l’un de vos groupes.
+
+Le nouveau fichier ne reprend pas les attributs étendus ni les règles d’accès spécifiques de l’ancien. Utilisez un dossier protégé et contrôlez les permissions supplémentaires avant diffusion. Un arrêt brutal du processus peut laisser un fichier `.palier-export-*.tmp` contenant des données du rapport. Une fois tout export terminé, supprimez ces éventuels restes dans ce dossier.
 
 ## Contrat par défaut des types de cellules XLSX
 

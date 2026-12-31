@@ -301,3 +301,14 @@ def test_distinct_symlink_and_distinct_subdir_output_remain_allowed(
     assert code == EXIT_OK, err
     assert 'class="metric-value">125</div>' in real_html.read_text(encoding="utf-8")
     assert script.read_text(encoding="utf-8") == original
+
+
+def test_script_renamed_onto_output_while_mounted_keeps_its_bytes(tmp_path: Path) -> None:
+    script, out = tmp_path / "app.py", tmp_path / "late.html"
+    source = f"import os\nimport palier as p\nos.rename({str(script)!r}, {str(out)!r})\np.text('ok')\n"
+    script.write_text(source, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="input script"):
+        export_script_to_html(script, out, strict=True)
+    assert out.read_text(encoding="utf-8") == source
+    assert [path.name for path in tmp_path.iterdir()] == ["late.html"]

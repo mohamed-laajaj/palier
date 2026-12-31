@@ -25,11 +25,45 @@ from .diagnostics import Failure, Journal, claim, observing, original
 from .hashing import csp_sha256_b64
 from .ui.snapshot import SnapshotError, capture
 
-_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
-_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
-_ITALIC_RE = re.compile(r"(?<!\*)\*([^*]+)\*(?!\*)")
-_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-_SAFE_LINK_PREFIXES = ("http://", "https://", "mailto:", "/", "#")
+_MD_SHORTCODES = {
+    "earth_americas": "🌎", "earth_africa": "🌍", "earth_asia": "🌏", "globe_with_meridians": "🌐",
+    "chart_with_upwards_trend": "📈", "chart_with_downwards_trend": "📉", "bar_chart": "📊",
+    "sparkles": "✨", "rocket": "🚀", "fire": "🔥", "warning": "⚠️", "bulb": "💡", "memo": "📝",
+    "mag": "🔍", "white_check_mark": "✅", "x": "❌", "info": "ℹ️", "star": "⭐", "sunny": "☀️",
+    "cloud": "☁️", "rain_cloud": "🌧️", "umbrella": "☔", "snowflake": "❄️", "thermometer": "🌡️",
+}
+_MD_COLORS = {
+    "red": "#d93025", "orange": "#f16e00", "yellow": "#b8860b", "green": "#188038",
+    "blue": "#1a73e8", "violet": "#8a2c62", "gray": "#6b7280", "grey": "#6b7280",
+    "primary": "var(--accent, #f16e00)",
+}
+_MD_BG_COLORS = {
+    "red": "rgba(217,48,37,0.14)", "orange": "rgba(241,110,0,0.14)", "yellow": "rgba(184,134,11,0.16)",
+    "green": "rgba(24,128,56,0.14)", "blue": "rgba(26,115,232,0.14)", "violet": "rgba(138,44,98,0.14)",
+    "gray": "rgba(107,114,128,0.16)", "grey": "rgba(107,114,128,0.16)", "primary": "rgba(241,110,0,0.14)",
+}
+_MD_INLINE_RE = re.compile(
+    r"(`[^`]+`)"
+    r"|(\*\*[^*]+\*\*)"
+    r"|((?<!\w)__[^_\s][^_]*?__(?!\w))"
+    r"|(~~[^~]+~~)"
+    r"|(\*[^*\s][^*]*?\*)"
+    r"|((?<!\w)_[^_\s][^_]*?_(?!\w))"
+    r"|(!\[[^\]]*\]\((?:\([^)\s]*\)|[^()\s])+\))"
+    r"|(\[[^\]]+\]\((?:\([^)\s]*\)|[^()\s])+\))"
+    r"|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])"
+    r"|(\$(?!\s)[^$\n]+?(?<!\s)\$)"
+    r"|(:[a-z0-9_+-]+:)"
+)
+_MD_IMG_RE = re.compile(r"^!\[([^\]]*)\]\((.+)\)$")
+_MD_LINK_RE = re.compile(r"^\[([^\]]+)\]\((.+)\)$")
+_MD_COLOR_RE = re.compile(r"^:([a-z]+)(-background)?\[([^\]]+)\]$")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_HR_RE = re.compile(r"^(-{3,}|\*{3,})$")
+_MD_ITEM_RE = re.compile(r"^\s*(?:[-*]|([0-9]{1,9})\.)\s+")
+_MD_TASK_RE = re.compile(r"^\[([ xX])\]\s+(.*)$")
+_MD_TABLE_SEP_CELL_RE = re.compile(r"^:?-{1,}:?$")
+_SAFE_LINK_PREFIXES = ("http://", "https://", "mailto:", "#")
 _GAP_SIZES = {"none": "0px", "small": "var(--sp-3)", "medium": "var(--gap)", "large": "var(--sp-7)"}
 _COMPACT_SIDEBAR_KINDS = frozenset(
     {
@@ -392,91 +426,207 @@ def _render_theme_css(page_cfg: dict[str, Any]) -> str:
     return "\n".join(blocks)
 
 
-def _render_inline_md(text: str) -> str:
-    escaped = _escape(text)
-    code_spans: list[str] = []
-
-    def _stash_code(match: re.Match[str]) -> str:
-        idx = len(code_spans)
-        code_spans.append(f"<code>{match.group(1)}</code>")
-        return f"\x00CODE{idx}\x00"
-
-    escaped = _INLINE_CODE_RE.sub(_stash_code, escaped)
-
-    def _replace_link(match: re.Match[str]) -> str:
-        label, href = match.group(1), match.group(2).strip()
-        if href.startswith(_SAFE_LINK_PREFIXES):
-            return f'<a href="{href}" rel="noreferrer">{label}</a>'
-        return label
-
-    escaped = _LINK_RE.sub(_replace_link, escaped)
-    escaped = _BOLD_RE.sub(r"<strong>\1</strong>", escaped)
-    escaped = _ITALIC_RE.sub(r"<em>\1</em>", escaped)
-    for idx, snippet in enumerate(code_spans):
-        escaped = escaped.replace(f"\x00CODE{idx}\x00", snippet)
-    return escaped
+def _is_safe_link(href: str) -> bool:
+    lower = href.strip().lower()
+    return lower.startswith(_SAFE_LINK_PREFIXES) or (lower.startswith("/") and not lower.startswith("//"))
 
 
-def _render_markdown(body: str) -> str:
+def _render_inline_md(
+    text: str,
+    *,
+    degraded: list[str] | None = None,
+    _depth: int = 0,
+) -> str:
+    if _depth >= 12:
+        return _escape(text)
+    out: list[str] = []
+    last = 0
+    for match in _MD_INLINE_RE.finditer(text):
+        if match.start() > last:
+            out.append(_escape(text[last : match.start()]))
+        token = match.group(0)
+        if match.group(1):
+            out.append(f"<code>{_escape(token[1:-1])}</code>")
+        elif match.group(2) or match.group(3):
+            inner = _render_inline_md(token[2:-2], degraded=degraded, _depth=_depth + 1)
+            out.append(f"<strong>{inner}</strong>")
+        elif match.group(4):
+            inner = _render_inline_md(token[2:-2], degraded=degraded, _depth=_depth + 1)
+            out.append(f"<del>{inner}</del>")
+        elif match.group(5) or match.group(6):
+            inner = _render_inline_md(token[1:-1], degraded=degraded, _depth=_depth + 1)
+            out.append(f"<em>{inner}</em>")
+        elif match.group(7):
+            img = _MD_IMG_RE.match(token)
+            if img:
+                alt, href = img.group(1), img.group(2).strip()
+                if degraded is not None and _is_safe_link(href) and not href.startswith("#"):
+                    degraded.append("image")
+                out.append(_escape(alt))
+            else:
+                out.append(_escape(token))
+        elif match.group(8):
+            link = _MD_LINK_RE.match(token)
+            if link:
+                label, href = link.group(1), link.group(2).strip()
+                if _is_safe_link(href):
+                    if href.startswith("#"):
+                        out.append(f'<a href="{_escape(href)}">{_escape(label)}</a>')
+                    else:
+                        out.append(f'<a href="{_escape(href)}" rel="noreferrer">{_escape(label)}</a>')
+                else:
+                    out.append(_escape(label))
+            else:
+                out.append(_escape(token))
+        elif match.group(9):
+            color = _MD_COLOR_RE.match(token)
+            if color:
+                cname, is_bg, body = color.group(1), bool(color.group(2)), color.group(3)
+                inner = _render_inline_md(body, degraded=degraded, _depth=_depth + 1)
+                if cname == "rainbow":
+                    cls = "md-badge md-rainbow-bg" if is_bg else "md-rainbow"
+                    out.append(f'<span class="{cls}">{inner}</span>')
+                elif is_bg:
+                    style = f"background:{_MD_BG_COLORS[cname]};color:{_MD_COLORS[cname]};padding:0 4px;border-radius:4px"
+                    out.append(f'<span class="md-badge" style="{style}">{inner}</span>')
+                else:
+                    out.append(f'<span class="md-color" style="color:{_MD_COLORS[cname]}">{inner}</span>')
+            else:
+                out.append(_escape(token))
+        elif match.group(10):
+            out.append(f'<span class="md-math">{_escape(token[1:-1])}</span>')
+        elif match.group(11):
+            out.append(_escape(_MD_SHORTCODES.get(token[1:-1], token)))
+        last = match.end()
+    if last < len(text):
+        out.append(_escape(text[last:]))
+    return "".join(out)
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    trimmed = line.strip().removeprefix("|").removesuffix("|")
+    return [cell.strip() for cell in trimmed.split("|")]
+
+
+def _is_md_table_sep(line: str) -> bool:
+    cells = _split_md_table_row(line)
+    return len(cells) >= 1 and all(_MD_TABLE_SEP_CELL_RE.match(cell) for cell in cells)
+
+
+def _md_col_align(cell: str) -> str | None:
+    if cell.startswith(":") and cell.endswith(":"):
+        return "center"
+    if cell.endswith(":"):
+        return "right"
+    return None
+
+
+def _render_markdown(
+    body: str,
+    *,
+    french: bool = False,
+    warnings: list[str] | None = None,
+    element_id: str = "",
+) -> str:
     lines = str(body or "").splitlines()
     out: list[str] = []
-    para: list[str] = []
-    list_tag: str | None = None
+    degraded: list[str] = []
 
-    def flush_para() -> None:
-        if para:
-            out.append(f"<p>{'<br>'.join(_render_inline_md(line) for line in para)}</p>")
-            para.clear()
+    def render_inline(text: str) -> str:
+        return _render_inline_md(text, degraded=degraded)
 
-    def close_list() -> None:
-        nonlocal list_tag
-        if list_tag is not None:
-            out.append(f"</{list_tag}>")
-            list_tag = None
-
-    for raw in lines:
-        stripped = raw.strip()
+    i = 0
+    total = len(lines)
+    while i < total:
+        line = lines[i]
+        stripped = line.strip()
+        heading = _MD_HEADING_RE.match(line)
         if not stripped:
-            flush_para()
-            close_list()
-            continue
-        if stripped.startswith("### "):
-            flush_para()
-            close_list()
-            out.append(f"<h3>{_render_inline_md(stripped[4:])}</h3>")
-        elif stripped.startswith("## "):
-            flush_para()
-            close_list()
-            out.append(f"<h2>{_render_inline_md(stripped[3:])}</h2>")
-        elif stripped.startswith("# "):
-            flush_para()
-            close_list()
-            out.append(f"<h1>{_render_inline_md(stripped[2:])}</h1>")
-        elif stripped.startswith("> "):
-            flush_para()
-            close_list()
-            out.append(f"<blockquote>{_render_inline_md(stripped[2:])}</blockquote>")
-        elif stripped.startswith(("- ", "* ")):
-            flush_para()
-            if list_tag != "ul":
-                close_list()
-                out.append("<ul>")
-                list_tag = "ul"
-            out.append(f"<li>{_render_inline_md(stripped[2:])}</li>")
-        elif re.match(r"^\d+\.\s+", stripped):
-            flush_para()
-            if list_tag != "ol":
-                close_list()
-                out.append("<ol>")
-                list_tag = "ol"
-            item = re.sub(r"^\d+\.\s+", "", stripped)
-            out.append(f"<li>{_render_inline_md(item)}</li>")
+            i += 1
+        elif line.startswith("```"):
+            end = next((j for j in range(i + 1, total) if lines[j].startswith("```")), -1)
+            stop = total if end < 0 else end
+            code_body = _escape("\n".join(lines[i + 1 : stop]))
+            out.append(f"<pre><code>{code_body}</code></pre>")
+            i = stop + 1
+        elif heading:
+            level = min(6, len(heading.group(1)))
+            out.append(f"<h{level}>{render_inline(heading.group(2))}</h{level}>")
+            i += 1
+        elif _MD_HR_RE.match(stripped):
+            out.append("<hr>")
+            i += 1
+        elif "|" in line and i + 1 < total and _is_md_table_sep(lines[i + 1]):
+            headers = _split_md_table_row(line)
+            aligns = [_md_col_align(cell) for cell in _split_md_table_row(lines[i + 1])]
+            th_html = []
+            for idx, header in enumerate(headers):
+                align = aligns[idx] if idx < len(aligns) else None
+                style = f' style="text-align:{align}"' if align else ""
+                th_html.append(f'<th scope="col"{style}>{render_inline(header)}</th>')
+            i += 2
+            tr_html: list[str] = []
+            while i < total and lines[i].strip() and "|" in lines[i]:
+                cells = _split_md_table_row(lines[i])
+                td_html = []
+                for idx in range(len(headers)):
+                    align = aligns[idx] if idx < len(aligns) else None
+                    style = f' style="text-align:{align}"' if align else ""
+                    cell_text = cells[idx] if idx < len(cells) else ""
+                    td_html.append(f"<td{style}>{render_inline(cell_text)}</td>")
+                tr_html.append(f"<tr>{''.join(td_html)}</tr>")
+                i += 1
+            out.append(
+                f'<table class="md-table"><thead><tr>{"".join(th_html)}</tr></thead>'
+                f'<tbody>{"".join(tr_html)}</tbody></table>'
+            )
+        elif item := _MD_ITEM_RE.match(line):
+            is_ordered = item[1] is not None
+            start_num = int(item[1]) if item[1] else None
+            tag = "ol" if is_ordered else "ul"
+            start_attr = f' start="{start_num}"' if start_num and start_num != 1 else ""
+            items_html: list[str] = []
+            while (
+                i < total
+                and (item := _MD_ITEM_RE.match(lines[i]))
+                and (item[1] is not None) == is_ordered
+            ):
+                item_text = _MD_ITEM_RE.sub("", lines[i], count=1)
+                task = _MD_TASK_RE.match(item_text)
+                if task:
+                    done = task.group(1).lower() == "x"
+                    chk = " checked" if done else ""
+                    aria = ("Terminé" if french else "Done") if done else ("À faire" if french else "To do")
+                    items_html.append(
+                        f'<li class="md-task"><input type="checkbox"{chk} disabled aria-label="{aria}"> '
+                        f"{render_inline(task.group(2))}</li>"
+                    )
+                else:
+                    items_html.append(f"<li>{render_inline(item_text)}</li>")
+                i += 1
+            out.append(f"<{tag}{start_attr}>{''.join(items_html)}</{tag}>")
         else:
-            close_list()
-            para.append(raw)
+            quote = line.startswith(">")
+            block: list[str] = []
+            while (
+                i < total
+                and lines[i].strip()
+                and lines[i].startswith(">") == quote
+                and not _MD_ITEM_RE.match(lines[i])
+                and not lines[i].startswith("```")
+                and not _MD_HEADING_RE.match(lines[i])
+                and not _MD_HR_RE.match(lines[i].strip())
+                and not ("|" in lines[i] and i + 1 < total and _is_md_table_sep(lines[i + 1]))
+            ):
+                block.append(re.sub(r"^>\s?", "", lines[i]) if quote else lines[i])
+                i += 1
+            tag = "blockquote" if quote else "p"
+            joined = "\n".join(block)
+            out.append(f"<{tag}>{render_inline(joined)}</{tag}>")
 
-    flush_para()
-    close_list()
+    if warnings is not None and degraded:
+        suffix = f" ({element_id})" if element_id else ""
+        warnings.append(f"Markdown image omitted from offline export{suffix}.")
     return "".join(out) or "<p></p>"
 
 
@@ -1295,7 +1445,11 @@ def export_html(
                              f'<p class="muted">{note}</p></section>')
 
         if kind == "markdown":
-            return wrap_span(f'<div class="markdown">{_render_markdown(str(props.get("body", "")))}</div>')
+            return wrap_span(
+                f'<div class="markdown">'
+                f'{_render_markdown(str(props.get("body", "")), french=french, warnings=warnings, element_id=eid)}'
+                f"</div>"
+            )
 
         if kind == "callout":
             return wrap_span(f'<div class="alert pal-alert {_escape(props["tone"])}"><p>{_render_inline_md(props["body"])}</p></div>')

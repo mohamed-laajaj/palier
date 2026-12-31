@@ -491,4 +491,41 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
   assert.equal(draft.value, "");
   input.disconnect();
   assert.equal(alert.textContent, "");
+
+  // Markdown parity primitives (PAL-063): headings, del, fenced code, scoped tables, split lists, task labels, safe links.
+  globalThis.location = { href: "http://127.0.0.1/" };
+  globalThis.document.documentElement = { dataset: { locale: "en" } };
+  const { markdown } = await import("../server/web/dom.js");
+  const blocks = markdown([
+    "#### Deep",
+    "",
+    "~~old~~ **new** [bad](javascript:alert(1)) <script>x</script>",
+    "",
+    "```py",
+    "a < b",
+    "```",
+    "",
+    "| Col | Val |",
+    "| :--- | ---: |",
+    "| A | 1 |",
+    "",
+    "- [x] Done item",
+    "- [ ] Open item",
+    "3. Third",
+  ].join("\n"));
+  assert.equal(blocks[0].tag, "h4");
+  assert.equal(blocks[1].children.find(n => n?.tag === "del")?.children[0], "old");
+  assert.ok(!blocks[1].children.some(n => n?.tag === "a"));
+  assert.equal(blocks[2].tag, "pre");
+  assert.equal(blocks[2].children[0].children[0], "a < b");
+  assert.equal(blocks[3].tag, "table");
+  assert.deepEqual(
+    blocks[3].children[0].children[0].children.map(th => th.attrs.scope),
+    ["col", "col"],
+  );
+  assert.equal(blocks[4].tag, "ul");
+  assert.equal(blocks[4].children[0].children[0].attrs["aria-label"], "Done");
+  assert.equal(blocks[4].children[1].children[0].attrs["aria-label"], "To do");
+  assert.equal(blocks[5].tag, "ol");
+  assert.equal(blocks[5].attrs.start, "3");
 }

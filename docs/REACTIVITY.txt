@@ -417,7 +417,8 @@ starts a fresh anonymous session and retains only the active page or lazy panel
 even when keep_alive=True. SQL reads may run. Commands and chat handlers are
 not replayed. Custom p.component modules do not run offline: normal export emits
 a warning and --strict rejects them unless fallback= supplies static or derived
-text. Review data embedded in HTML before sharing it.
+text. External Markdown images that cannot be embedded offline are also warned
+and rejected under --strict. Review data embedded in HTML before sharing it.
 
 Use --inspect on loopback to distinguish a changed input, an evaluated node,
 an unchanged value, waiting work, a cache hit and an actual publication. A

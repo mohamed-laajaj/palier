@@ -103,3 +103,91 @@ def test_component_with_explicit_fallback_passes_strict_and_keeps_live_wire_clea
     bad_src = 'import palier as p\np.component("widget.mjs", fallback=123, key="bad_fb")\n'
     with pytest.raises(exporter.ExportScriptError, match="TypeError"):
         exporter.export_html(bad_src, str(tmp_path / "app.py"), strict=True)
+
+
+# ---------------------------------------------------------------------------
+# PAL-063: Offline Markdown parity & honest degradation warnings (0-JS)
+# ---------------------------------------------------------------------------
+
+
+def test_markdown_export_renders_gfm_and_inline_parity_without_js(tmp_path):
+    md = textwrap.dedent("""
+        # Heading 1
+        #### Deep heading 4
+        ###### Leaf heading 6
+
+        Status: ~~deprecated~~, **bold**, __strong__, *italic*, _emph_, `x < 2`, :orange[alert], :blue-background[tag], :rainbow[prism], $E=mc^2$, :rocket:
+
+        See [docs](https://example.org/docs) and [jump](#sec).
+
+        ---
+
+        ```python
+        if a < b and ~~keep~~:
+            print("<tag>")
+        ```
+
+        | Region | Amount | Share |
+        | :--- | :---: | ---: |
+        | North | 100 | **40%** |
+        | South | 150 | ~~old~~ 60% |
+
+        - [x] Exported cleanly
+        - [ ] Review metrics
+        3. Third step
+        4. Fourth step
+
+        > Quoted line 1
+        > Quoted **line 2**
+    """).strip()
+    source = f"import palier as p\np.markdown({md!r})\n"
+    doc, stats = exporter.export_html(source, str(tmp_path / "app.py"), strict=True)
+    assert not stats["warnings"]
+    assert "<h1>Heading 1</h1>" in doc
+    assert "<h4>Deep heading 4</h4>" in doc
+    assert "<h6>Leaf heading 6</h6>" in doc
+    assert "<del>deprecated</del>" in doc and "~~deprecated~~" not in doc
+    assert "<strong>bold</strong>" in doc and "<strong>strong</strong>" in doc
+    assert "<em>italic</em>" in doc and "<em>emph</em>" in doc
+    assert "<code>x &lt; 2</code>" in doc
+    assert 'class="md-color"' in doc and 'class="md-badge"' in doc and 'class="md-rainbow"' in doc
+    assert '<span class="md-math">E=mc^2</span>' in doc
+    assert "🚀" in doc
+    assert '<a href="https://example.org/docs" rel="noreferrer">docs</a>' in doc
+    assert '<a href="#sec">jump</a>' in doc
+    assert "<hr>" in doc
+    assert "<pre><code>if a &lt; b and ~~keep~~:\n    print(&quot;&lt;tag&gt;&quot;)</code></pre>" in doc
+    assert '<table class="md-table">' in doc
+    assert '<th scope="col" style="text-align:center">Amount</th>' in doc
+    assert '<th scope="col" style="text-align:right">Share</th>' in doc
+    assert '<td style="text-align:right"><del>old</del> 60%</td>' in doc
+    assert '<li class="md-task"><input type="checkbox" checked disabled aria-label="Done"> Exported cleanly</li>' in doc
+    assert '<li class="md-task"><input type="checkbox" disabled aria-label="To do"> Review metrics</li>' in doc
+    assert '<ol start="3"><li>Third step</li><li>Fourth step</li></ol>' in doc
+    assert "<blockquote>" in doc and "Quoted <strong>line 2</strong>" in doc
+
+
+def test_markdown_export_escapes_html_blocks_unsafe_links_and_warns_images(tmp_path):
+    safe_md = (
+        "Raw <script>alert(1)</script> and <img src=x onerror=1>\n"
+        "Unsafe [click](javascript:alert(1)) and [data](data:text/html,boom) and ![bad](javascript:alert(1))"
+    )
+    safe_source = f"import palier as p\np.markdown({safe_md!r})\n"
+    doc, stats = exporter.export_html(safe_source, str(tmp_path / "app.py"), strict=True)
+    assert not stats["warnings"]
+    assert "<script>alert(1)</script>" not in doc and "&lt;script&gt;alert(1)&lt;/script&gt;" in doc
+    assert "<img " not in doc and "javascript:" not in doc and "data:text/html" not in doc
+    assert "Unsafe click and data and bad" in doc
+
+    img_source = 'import palier as p\np.markdown("Chart: ![Revenue trend](https://example.org/chart.png)")\n'
+    doc_normal, stats_normal = exporter.export_html(img_source, str(tmp_path / "app.py"), strict=False)
+    assert any("image" in w.lower() for w in stats_normal["warnings"])
+    assert "https://example.org/chart.png" not in doc_normal
+    assert "Chart: Revenue trend" in doc_normal
+
+    out = tmp_path / "strict_img.html"
+    script = tmp_path / "img_app.py"
+    script.write_text(img_source, encoding="utf-8")
+    with pytest.raises(exporter.ExportScriptError, match="(?i)image"):
+        exporter.export_script_to_html(script, out, strict=True)
+    assert not out.exists()

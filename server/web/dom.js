@@ -66,7 +66,7 @@ const MD_BG_COLORS = {
   gray: "rgba(107,114,128,0.16)", grey: "rgba(107,114,128,0.16)", primary: "rgba(241,110,0,0.14)",
 };
 
-const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\w])__[^_\s][^_]*?__(?![\w]))|(~~[^~]+~~)|(\*[^*\s][^*]*?\*)|((?<![\w])_[^_\s][^_]*?_(?![\w]))|(!\[[^\]]*\]\([^)\s]+\))|(\[[^\]]+\]\([^)\s]+\))|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])|(\$(?!\s)[^$\n]+?(?<!\s)\$)|(:[a-z0-9_+-]+:)/g;
+const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\w])__[^_\s][^_]*?__(?![\w]))|(~~[^~]+~~)|(\*[^*\s][^*]*?\*)|((?<![\w])_[^_\s][^_]*?_(?![\w]))|(!\[[^\]]*\]\((?:\([^)\s]*\)|[^()\s])+\))|(\[[^\]]+\]\((?:\([^)\s]*\)|[^()\s])+\))|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])|(\$(?!\s)[^$\n]+?(?<!\s)\$)|(:[a-z0-9_+-]+:)/g;
 
 function safeLink(url) {
   try {
@@ -89,10 +89,10 @@ export function inline(text, images = true, depth = 0) {
     else if (match[4]) out.push(h("del", {}, ...nested(token.slice(2, -2))));
     else if (match[5] || match[6]) out.push(h("em", {}, ...nested(token.slice(1, -1))));
     else if (match[7]) {
-      const [, alt, url] = token.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      const [, alt, url] = token.match(/^!\[([^\]]*)\]\((.+)\)$/);
       out.push(images && safeLink(url) ? h("img", { src: url, alt, class: "md-img", loading: "lazy" }) : alt);
     } else if (match[8]) {
-      const [, label, url] = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      const [, label, url] = token.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (!images && !/^https?:\/\//i.test(url)) out.push(label);
       else if (url.startsWith("#")) out.push(h("a", { href: url }, label));
       else out.push(safeLink(url) ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, label) : label);
@@ -148,7 +148,7 @@ export function markdown(source) {
   for (let i = 0; i < lines.length; ) {
     const line = lines[i];
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
-    const item = /^\s*([-*]|\d+\.)\s+/;
+    const item = /^\s*(?:[-*]|(\d{1,9})\.)\s+/;
     if (!line.trim()) {
       i++;
     } else if (line.startsWith("```")) {
@@ -166,7 +166,7 @@ export function markdown(source) {
       const headers = splitTableRow(line);
       const aligns = splitTableRow(lines[i + 1]).map(colAlign);
       const thead = h("thead", {}, h("tr", {}, ...headers.map((c, idx) =>
-        h("th", aligns[idx] ? { style: { textAlign: aligns[idx] } } : {}, ...inline(c)))));
+        h("th", aligns[idx] ? { scope: "col", style: { textAlign: aligns[idx] } } : { scope: "col" }, ...inline(c)))));
       const tbody = h("tbody");
       i += 2;
       for (; i < lines.length && lines[i].trim() && lines[i].includes("|"); i++) {
@@ -176,15 +176,21 @@ export function markdown(source) {
       }
       out.push(h("table", { class: "md-table" }, thead, tbody));
     } else if (item.test(line)) {
-      const ordMatch = line.match(/^\s*(\d+)\.\s+/);
-      const startNum = ordMatch ? Number(ordMatch[1]) : null;
+      const ordMatch = line.match(item)[1];
+      const startNum = ordMatch ? Number(ordMatch) : null;
       const list = h(ordMatch ? "ol" : "ul", startNum && startNum !== 1 ? { start: String(startNum) } : {});
-      for (; i < lines.length && item.test(lines[i]); i++) {
+      for (; i < lines.length && item.test(lines[i]) && Boolean(lines[i].match(item)[1]) === Boolean(ordMatch); i++) {
         const text = lines[i].replace(item, "");
         const task = text.match(/^\[([ xX])\]\s+(.*)$/);
         if (task) {
+          const done = task[1].toLowerCase() === "x";
           list.append(h("li", { class: "md-task" },
-            h("input", { type: "checkbox", checked: task[1].toLowerCase() === "x", disabled: true }),
+            h("input", {
+              type: "checkbox",
+              checked: done,
+              disabled: true,
+              "aria-label": done ? (french() ? "Terminé" : "Done") : (french() ? "À faire" : "To do"),
+            }),
             " ",
             ...inline(task[2])));
         } else {

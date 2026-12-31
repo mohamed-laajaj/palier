@@ -359,10 +359,9 @@ impl Session {
             return;
         }
         let blob_ref = extract_ref(&kind, &props);
-        let mut asset_ref = extract_asset_ref(&kind, &props);
-        if asset_ref.is_none() && matches!(kind.as_str(), "spinner" | "error") {
-            asset_ref = self.elements.get(&id).and_then(|el| el.asset_ref.clone());
-        }
+        // A reused key can now point at an unrelated spinner or error.
+        // Only the producing element knows whether it still owns an asset.
+        let asset_ref = extract_asset_ref(&kind, &props);
         let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".into());
         let parent_json = serde_json::to_string(&parent).unwrap_or_else(|_| "\"main\"".into());
         let kind_json = serde_json::to_string(&kind).unwrap_or_else(|_| "\"text\"".into());
@@ -935,14 +934,14 @@ mod tests {
         assert!(session.elements["k:tbl"].blob_ref.is_none());
         assert!(session.elements["k:tbl"].asset_ref.is_none());
 
-        // 6. Fallback: replacing an asset element with a plain spinner (no asset_ref field)
-        //    still keeps the asset until the element is deleted or replaced by another kind.
+        // 6. A replacement with no asset must not inherit the previous binding,
+        // even when both edits use the same key and the same target kind.
         session.add_asset("fb".into(), js());
         session.set("k:fb".into(), "main".into(), raw("[5]"), "plotly".into(), false,
             raw(r#"{"ref":"fb"}"#));
         session.set("k:fb".into(), "main".into(), raw("[5]"), "spinner".into(), false,
             raw(r#"{"body":"Loading","target":"plotly"}"#));
-        assert!(session.asset("fb").is_some());
+        assert!(session.asset("fb").is_none());
         session.delete("k:fb");
         assert!(session.asset("fb").is_none());
     }

@@ -314,3 +314,40 @@ def test_http_assets_survive_refresh_error_and_cold_resume_until_last_owner_unmo
         _send_event(ws, {"k:show": False})
         _settle_ws(ws, elems)
         assert [_http_status(f"{url}/asset/{sid}/{r}") for r in (comp_ref, plot_ref)] == [404, 404]
+
+
+@requires_server
+@pytest.mark.parametrize("kind", ["spinner", "error"])
+def test_new_owner_of_same_key_does_not_inherit_the_replaced_asset(tmp_path, kind):
+    (tmp_path / "module.js").write_text(MODULE_JS, encoding="utf-8")
+    source = f"""
+        import asyncio
+        import palier as p
+        switch = p.toggle("Switch", key="switch")
+
+        @p.query
+        async def pending():
+            await asyncio.Event().wait()
+
+        @p.derived
+        def broken():
+            raise ValueError("metric failed")
+
+        @p.view
+        def panel():
+            if switch():
+                p.metric("Replacement", {"pending" if kind == "spinner" else "broken"}, key="slot")
+            else:
+                p.component("module.js", props={{"label": "first"}}, key="slot")
+    """
+    with _app(tmp_path, source, PALIER_WATCH="0") as url, connect(url.replace("http:", "ws:") + "/ws") as ws:
+        sid = json.loads(ws.recv(timeout=5))["sid"]
+        elems = {}
+        _settle_ws(ws, elems)
+        endpoint = f"{url}/asset/{sid}/{elems['k:slot']['props']['ref']}"
+        assert _http_status(endpoint) == 200
+        _send_event(ws, {"k:switch": True})
+        _settle_ws(ws, elems, wait_pending=False)
+        assert elems["k:slot"]["kind"] == kind
+        assert "asset_ref" not in elems["k:slot"]["props"]
+        assert _http_status(endpoint) == 404

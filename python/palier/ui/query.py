@@ -101,8 +101,12 @@ class Query(Derived[T]):
 
         def start() -> Ticket:
             self._stop()
-            self._paused_in_flight = False
             self._epoch()
+            self._paused_in_flight = self.owner.suspended
+            if self._paused_in_flight:
+                # An explicit read may reach a retained page. Wait for resume
+                # rather than returning its old ticket or starting hidden I/O.
+                raise _Pending
             parameters = inputs() if callable(inputs) else inputs
             values = {k: v() if isinstance(v, Signal) else v for k, v in (parameters or {}).items()}
             if "ctx" in values:
@@ -238,12 +242,9 @@ class Query(Derived[T]):
         self._restart()
 
     def _restart(self) -> None:
-        if self.owner.disposed:
-            return
-        if self.owner.suspended:
-            self._paused_in_flight = True
-            return
-        self._epoch.set(self._epoch.version + 1)
+        if not self.owner.disposed:
+            # Invalidate dependents immediately; suspended sinks still do not pull.
+            self._epoch.set(self._epoch.version + 1)
 
 
 def _command_snapshot(owner: Owner) -> dict[Query[Any], Result]:
@@ -269,8 +270,8 @@ def _command_snapshot(owner: Owner) -> dict[Query[Any], Result]:
     if not deferred:
         return captured
 
-    # A suspended request's refresh waits for resume, so its dependents need
-    # not be marked dirty yet. Exclude only those readers, not the whole page.
+    # Cancelling an in-flight read on suspend need not dirty its dependents
+    # until resume. Exclude only those readers, not the whole page.
     unavailable = set(deferred)
     while deferred:
         readers = deferred.pop()._users - unavailable

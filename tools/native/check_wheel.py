@@ -80,7 +80,14 @@ def serve(palier: str, folder: Path, env: dict, *, studio: bool):
                 raise RuntimeError("The installed application did not start.")
             yield port
         finally:
-            server.terminate()
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(server.pid), "/T", "/F"],
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                server.terminate()
             try:
                 server.wait(timeout=8)
             except subprocess.TimeoutExpired:

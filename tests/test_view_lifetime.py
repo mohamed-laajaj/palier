@@ -53,6 +53,8 @@ def test_remounted_menu_settles_its_own_reader_but_cannot_write_after_exit(mount
                 pair = region(), current
                 pairs.append(pair)
                 p.metric("Stock", stock[pair], key="stock")
+            else:
+                p.metric("Archived stock", {{"NYC": 99}}[current], key="archive")
             p.metric("Current", current, key="current")
     """)
     pairs.clear()
@@ -65,7 +67,34 @@ def test_remounted_menu_settles_its_own_reader_but_cannot_write_after_exit(mount
     update(app, region="EU", open=False)
     assert "k:city" not in app.screen.controls
     assert latest(ops, "current")["value"] == "NYC"
+    assert latest(ops, "archive")["value"] == "99"
     assert not any(op.get("id") == "k:city_out" for op in ops)
+
+
+@pytest.mark.parametrize("lookup", ["stock[place]", "stock.get(place, -1)"], ids=["strict", "fallback"])
+def test_history_restores_the_explicit_choice_across_a_menu_remount(mount, lookup):
+    app, ops = mount(f"""
+        import palier as p
+        region = p.select("Region", ["EU", "US"], key="region", url="region")
+        city = p.state("Lyon")
+        stock = {{("EU", "Lyon"): 3, ("US", "NYC"): 7, ("US", "Boston"): 9}}
+        p.metric("City", city, key="city_out")
+        @p.view
+        def panel():
+            p.select("City", lambda: ["Lyon"] if region() == "EU" else ["NYC", "Boston"],
+                     bind=city, key="city", url="city")
+            place = region(), city()
+            p.metric("Stock", {lookup}, key="stock")
+    """)
+    for query, city, stock in [
+        ({"region": ["US"], "city": ["Boston"]}, "Boston", "9"),
+        ({"region": ["EU"]}, "Lyon", "3"),
+    ]:
+        ops.clear()
+        app.update(app.prepare({"__palier_popstate__": query}))
+        for key, value in [("city_out", city), ("stock", stock)]:
+            published = [op["props"]["value"] for op in ops if op.get("id") == "k:" + key and op["op"] == "set"]
+            assert published == [value]
 
 
 def test_surviving_domains_settle_before_a_siblings_structural_read(mount, monkeypatch):

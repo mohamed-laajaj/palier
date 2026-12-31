@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Container, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
@@ -36,18 +36,25 @@ _Result = TypeVar("_Result")
 class _GuardInputs:
     choices: dict[State[Any], tuple[int, Any]]
     observed: dict[Signal[Any], tuple[str, Any]] = field(default_factory=dict)
+    retried: bool = False
 
 
-def _inputs_of(sources: Iterable[Signal[Any]]) -> set[Signal[Any]]:
-    pending = list(sources)
-    inputs = set(pending)
-    while pending:
-        source = pending.pop()
-        if isinstance(source, Derived):
-            parents = source._inputs.keys() - inputs
-            inputs.update(parents)
-            pending.extend(parents)
-    return inputs
+@dataclass(slots=True)
+class _GuardProjection:
+    prior: dict[State[Any], tuple[int, Any]]
+    owner: Owner | None
+    visited: set[State[Any]] = field(default_factory=set)
+    changed: bool = False
+
+
+def _same_guard(before: Any, after: Any) -> bool:
+    # A menu's projection and its eventual commit may allocate independent
+    # selections. Compare the library's immutable keys, never user equality.
+    from ..dataset.selection import Selection
+
+    if type(before) is Selection and type(after) is Selection:
+        return _same(before.keys, after.keys) and _same(before.empty, after.empty)
+    return before is after or _same(before, after)
 
 
 @dataclass(slots=True)
@@ -61,7 +68,8 @@ class _Turn:
     deferred_structures: dict[int, tuple[Owner, StructuralUpdate]] = field(default_factory=dict)
     guard_choices: dict[int, _GuardInputs] = field(default_factory=dict)
     checked_guards: set[int] = field(default_factory=set)
-    previewing: bool = False
+    previewing: _GuardProjection | None = None
+    menu_requests: dict[tuple[str, str, State[Any]], tuple[Any, Any]] = field(default_factory=dict)
     writes: _Writes = field(default_factory=dict)
     initial: dict[int, _Binding] = field(default_factory=dict)
     resumed: dict[int, _Binding] = field(default_factory=dict)
@@ -110,7 +118,7 @@ class Runtime:
         self._turn: _Turn | None = None
         self._publishing = False
         self._domains: dict[int, _Rule] = {}
-        self._menu_choices: dict[int, Callable[[], Any]] = {}
+        self._menu_choices: dict[State[Any], dict[int, tuple[Owner, Callable[[], Any]]]] = {}
         self._sink_stamps: dict[int, _Stamp] = {}
         self._closed = False
         self.failure: str | None = None
@@ -192,77 +200,117 @@ class Runtime:
         return turn.writes.keys() | {self._domains[key][1] for key in turn.domains if key in self._domains}
 
     @contextmanager
-    def _guard_preview(self) -> Iterator[_Turn]:
-        # A guard can request an ordinary derived value as well as a state.
-        # Neither its hypothetical version nor its dependency edges may escape.
+    def _guard_preview(
+        self, view: _GuardInputs | None, owner: Owner | None = None, *, cache: bool = False,
+    ) -> Iterator[_GuardProjection]:
         previous, tick = self._turn, self._tick
-        local = _Turn(previewing=True)
-        self._turn, self._tick = local, Tick()
+        projection = _GuardProjection(view.choices if view is not None else {}, owner)
+        local = _Turn(previewing=projection)
+        local_tick = Tick()
+        self._turn, self._tick = local, local_tick
         try:
-            yield local
+            yield projection
+        except _LiveGuardRead:
+            cache = False
+            raise
         finally:
-            local.rollback()
+            if cache and not projection.changed and previous is not None:
+                # All dependencies were real: retain the edges and cached
+                # value of this read just as an ordinary structural read would.
+                for node, before in local.undo.items():
+                    previous.undo.setdefault(node, before)
+                tick.changed.update(local_tick.changed)
+                tick.evaluated.update(local_tick.evaluated)
+                tick.skipped.update(local_tick.skipped)
+            else:
+                local.rollback()
             self._turn, self._tick = previous, tick
 
-    def _menu_values(self, rules: set[int], inputs: set[Signal[Any]]) -> dict[State[Any], Any]:
-        values: dict[State[Any], Any] = {}
-        for rule in sorted(rules & self._menu_choices.keys()):
-            owner, target, _, _ = self._domains[rule]
-            if target in inputs and not owner.suspended and values.get(target, target._value) is target._value:
-                values[target] = self._menu_choices[rule]()
-        return values
-
-    def _guard_inputs(self, child: Owner | None, reads: dict[Signal[Any], int]) -> _GuardInputs | None:
-        turn = self._turn
-        if turn is None or child is None or not (rules := turn.domains & child._domain_rules):
-            return None
+    def _project_choice(self, target: State[Any], turn: _Turn, projection: _GuardProjection) -> None:
+        if target in projection.visited:
+            return
+        prior = projection.prior.get(target)
+        choices = self._menu_choices.get(target)
+        if not choices and prior is None:
+            return
+        projection.visited.add(target)
+        live = [(owner, propose) for owner, propose in (choices or {}).values() if not owner.suspended]
+        turn.remember(target)
+        if prior is not None and not any(owner is projection.owner for owner, _ in live):
+            version, value = prior
+            if version == target.version and value is not target._value and target._replace(value):
+                projection.changed = True
+        # Domain reads recursively resolve their upstream menus in this same
+        # journal, including inputs acquired by a conditional derived value.
+        token = evaluating.set(None)
         try:
-            with self._guard_preview():
-                values = self._menu_values(rules, _inputs_of(reads))
-        except _LiveGuardRead:
+            for _, propose in live:
+                value = propose()
+                if value is not target._value and target._replace(value):
+                    projection.changed = True
+                    break
+        finally:
+            evaluating.reset(token)
+
+    def _guard_inputs(self, child: Owner | None, reads: dict[Signal[Any], int], *, retry: bool = False) -> _GuardInputs | None:
+        turn = self._turn
+        if child is None or turn is None or not (retry or turn.domains):
             return None
-        return _GuardInputs({target: (target.version, value) for target, value in values.items()}) if values else None
+        rules: set[int] = set()
+        owners = [child]
+        while owners:
+            owner = owners.pop()
+            if not owner.suspended:
+                rules.update(owner._domain_rules)
+                owners.extend(owner._children.values())
+        if not retry and rules.isdisjoint(turn.domains):
+            return None
+        targets = {self._domains[r][1] for r in rules if r in self._domains}
+        if not any(isinstance(source, Derived) for source in reads):
+            targets.intersection_update(reads)
+        versions = {target: target.version for target in targets}
+        choices = {}
+        for target in targets:
+            try:
+                with self._guard_preview(None):
+                    choices[target] = versions[target], target.peek()
+            except _LiveGuardRead:
+                continue
+        return _GuardInputs(choices, retried=retry) if choices or retry else None
 
     def _guard_read(
         self, source: Signal[Any], view: _GuardInputs | None, read: Callable[[], _Result], owner: Owner | None = None,
     ) -> _Result:
-        """Read a guard without granting a possibly departing menu a shared-state write."""
-        inputs = _inputs_of((source,))
-        values: dict[State[Any], Any] = {}
-        if view is not None:
-            values = {
-                target: value for target, (version, value) in view.choices.items()
-                if target in inputs and target.version == version
-            }
-        rules = owner._domain_rules if owner is not None else set()
-        if not values and not any(self._domains[rule][1] in inputs for rule in rules & self._menu_choices.keys()):
+        if not isinstance(source, Derived) and source not in self._menu_choices and (view is None or source not in view.choices):
             return read()
         turn = self._turn
         try:
-            with self._guard_preview() as local:
-                # The menu already redeclared in the new body takes precedence
-                # over the old rule used for reads before the declaration.
-                values.update(self._menu_values(rules, inputs))
-                if any(value is not target._value for target, value in values.items()):
-                    for target, value in values.items():
-                        local.remember(target)
-                        if value is not target._value:
-                            target._replace(value)
-                    for node in inputs:
-                        if isinstance(node, Derived):
-                            local.remember(node)
-                            node._dirty = True
-                    try:
-                        return read()
-                    finally:
-                        if owner is not None and turn is not None and turn.rendering is not None:
-                            if view is None:
-                                view = turn.guard_choices[turn.rendering] = _GuardInputs({})
-                            view.observed[source] = source.status, source._value
+            with self._guard_preview(view, owner, cache=True) as projection:
+                try:
+                    return read()
+                finally:
+                    if projection.changed and owner is not None and turn is not None and turn.rendering is not None:
+                        if view is None:
+                            view = turn.guard_choices[turn.rendering] = _GuardInputs({})
+                        view.observed[source] = source.status, source._value
         except _LiveGuardRead:
             if view is not None:
                 view.observed.pop(source, None)
         return read()
+
+    def _retry_guard(self, key: int, owner: Owner, reads: dict[Signal[Any], int]) -> bool:
+        turn = self._turn
+        if turn is None or key in turn.checked_guards:
+            return False
+        view = turn.guard_choices.get(key)
+        if view is None or view.retried or not view.observed:
+            return False
+        # The body revealed which menus actually exist. Retry once with those
+        # choices (or the committed state if none), before reporting an error.
+        replacement = self._guard_inputs(owner, reads, retry=True)
+        assert replacement is not None
+        turn.guard_choices[key] = replacement
+        return True
 
     def _guard_changed(self, key: int, child: Owner | None, reads: dict[Signal[Any], int]) -> bool:
         turn = self._turn
@@ -274,7 +322,7 @@ class Runtime:
             if previous is not None and source in previous.observed:
                 # Only the surviving declarations can confirm this read.
                 old_status, old_value = previous.observed[source]
-                if old_status == status and (status != "ready" or value is old_value or _same(value, old_value)):
+                if old_status == status and (status != "ready" or _same_guard(value, old_value)):
                     reads[source] = current
                     continue
             elif current == version:
@@ -353,12 +401,16 @@ class Runtime:
         key = next(self._ids)
         self._domains[key] = (owner, target, domain, proposed)
         if menu is not None:
-            self._menu_choices[key] = partial(choose, *menu)
+            self._menu_choices.setdefault(target, {})[key] = (owner, partial(choose, *menu))
         owner._domain_rules.add(key)
 
         def drop_domain() -> None:
             self._domains.pop(key, None)
-            self._menu_choices.pop(key, None)
+            if menu is not None:
+                choices = self._menu_choices[target]
+                del choices[key]
+                if not choices:
+                    del self._menu_choices[target]
             owner._domain_rules.discard(key)
 
         owner._bindings.callback(drop_domain)

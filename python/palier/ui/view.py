@@ -12,6 +12,22 @@ from ..reactive.signal import _Pending, structural_reads
 from .screen import current
 
 
+class _RetryGuard(BaseException):
+    """Discard a provisional failed mount without emitting an incident."""
+
+
+def _render_guard(render: Callable[[], None], key: int, owner: Owner, reads: dict[Signal[Any], int]) -> None:
+    token = structural_reads.set((owner, reads))
+    try:
+        render()
+    except Exception:
+        if owner.runtime._retry_guard(key, owner, reads):
+            raise _RetryGuard from None
+        raise
+    finally:
+        structural_reads.reset(token)
+
+
 class _Branch:
     def __init__(self, render: Callable[[], None]) -> None:
         self.screen = current()
@@ -52,11 +68,12 @@ class _Branch:
         try:
             try:
                 with screen.mount(self.parent, path=self.path) as self.child:
-                    token = structural_reads.set((self.child, self.reads))
-                    try:
-                        self.render()
-                    finally:
-                        structural_reads.reset(token)
+                    _render_guard(self.render, self.key, self.child, self.reads)
+            except _RetryGuard:
+                self.child = None
+                self.reads.clear()
+                self.parent.runtime.schedule_mount(self.key, self.mount)
+                return
             except (_Pending, Exception, SystemExit) as exc:  # noqa: BLE001 - replace only this branch
                 # A failed mount has already disposed all partial controls and
                 # jobs. Retain the live guard reads to allow a later recovery.
@@ -152,11 +169,12 @@ class _RetainedPanel:
         try:
             try:
                 with screen.mount(self.parent, path=self.path) as self.child:
-                    token = structural_reads.set((self.child, self.reads))
-                    try:
-                        self.render()
-                    finally:
-                        structural_reads.reset(token)
+                    _render_guard(self.render, self.key, self.child, self.reads)
+            except _RetryGuard:
+                self.child = None
+                self.reads.clear()
+                self.parent.runtime.schedule_mount(self.key, self.mount)
+                return
             except (_Pending, Exception, SystemExit) as exc:  # noqa: BLE001 - replace only this branch
                 self.parent.runtime._abort_guard(self.key, self.reads)
                 waiting = isinstance(exc, _Pending)

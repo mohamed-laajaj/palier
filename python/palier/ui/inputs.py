@@ -497,21 +497,37 @@ def _live_select(
         # *new* domain (which may itself be waiting for SQL or another filter).
         # Never put unvalidated labels into the user's bound state.
         incoming = State[list[Any] | None](None)
-        original = requested.peek()
-        applied: list[Any] | None = None
+        handoff = (url, saved, requested) if url is not None and bind is not None else None
+        turn = screen.runtime._turn
+        carried = turn.menu_requests.get(handoff) if turn is not None and handoff is not None else None
+        original = requested.peek() if carried is None else carried[1]
+        applied: object = None if carried is None else unset
 
-        def from_url(pair: tuple[_Choices, list[Any] | None], wanted: Any) -> Any:
+        def from_url(pair: tuple[_Choices, list[Any] | None], wanted: Any, *, commit: bool = True) -> Any:
             nonlocal applied, restoring
             menu, request = pair
             if menu.items and request is not applied:
-                applied = request
                 try:
                     wanted = original if request is None else menu.decode(request[0])
                 except ValueError:
-                    if restoring:
+                    if commit and restoring:
                         screen.recovery.warning = True  # obsolete saved label
-                restoring = False
+                if commit:
+                    applied, restoring = request, False
+                    current_turn = screen.runtime._turn
+                    if current_turn is not None and handoff is not None:
+                        current_turn.menu_requests.pop(handoff, None)
             return normalize(menu, wanted) if bind is not None else wanted
+
+        def carry_request() -> None:
+            current_turn = screen.runtime._turn
+            if handoff is None or current_turn is None or incoming.id not in screen.runtime._tick.changed:
+                return
+            request = incoming._result()
+            if request is not applied:
+                # Only this commit's unapplied input, for the same control and
+                # bound state. A departing rule never writes to the user state.
+                current_turn.menu_requests[handoff] = request, original
 
         def encode_url(request: list[Any] | None) -> Any:
             if (ready := snapshot()) is not None:
@@ -522,10 +538,17 @@ def _live_select(
         transfer = Control(incoming, lambda raw: [raw], encode_url, disabled, False)
         if url is not None:
             screen.urls.add(url, transfer)
+        if carried is not None:
+            # Keep the registered reset default (None); transfer only the
+            # pending event to this new, as-yet unobserved receiver.
+            incoming._replace(carried[0])
+        if handoff is not None:
+            incoming.owner._bindings.callback(carry_request)
         screen.recovery.field(saved, kind, transfer)
+        intent = Derived(lambda: (domain(), incoming()))
         screen.runtime._bind_domain(
-            requested, Derived(lambda: (domain(), incoming())), from_url,
-            menu=(domain, normalize) if bind is not None else None,
+            requested, intent, from_url,
+            menu=(intent, lambda pair, wanted: from_url(pair, wanted, commit=False)) if bind is not None else None,
         )
     else:
         def checkpoint(_: Any) -> Any:

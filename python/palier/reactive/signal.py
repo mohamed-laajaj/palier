@@ -229,6 +229,11 @@ class State(Signal[T]):
         super().__init__(value)
         self._guards: list[tuple[Owner, Callable[[T], T]]] = []
 
+    def _pull(self) -> None:
+        runtime = self.owner.runtime
+        if (turn := runtime._turn) is not None and turn.previewing is not None:
+            runtime._project_choice(self, turn, turn.previewing)
+
     def _guard(self, check: Callable[[T], T]) -> None:
         owner = current_owner()
         owner._check_source(self.owner)
@@ -272,8 +277,12 @@ class Derived(Signal[T]):
 
     def _pull(self) -> None:
         turn = self.owner.runtime._turn
-        if turn is not None and turn.previewing and self.kind not in ("derived", "options"):
-            raise _LiveGuardRead
+        if turn is not None and turn.previewing is not None:
+            if self.kind not in ("derived", "options"):
+                raise _LiveGuardRead
+            if self not in turn.undo:
+                turn.remember(self)
+                self._dirty = True
         if not self._dirty:
             return
         if turn is not None:

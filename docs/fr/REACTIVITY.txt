@@ -867,7 +867,8 @@ exportées : vérifier leur périmètre avant diffusion. Tri et recherche sont
 locaux ; ni les boutons de commande ni les téléchargements serveur ne
 s’exécutent hors ligne. Les figures Plotly incluent leur moteur JavaScript
 dans le document. Le mode --strict refuse aussi les avertissements de
-réduction des courbes au-delà de 4 000 positions.
+réduction des courbes au-delà de 4 000 positions et les composants personnalisés
+p.component sans argument fallback= (chaîne ou signal de texte de repli).
 
 Diagnostic
 ----------

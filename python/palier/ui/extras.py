@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from ..reactive import State
+from ..reactive import Signal, State
 from ..reactive.owner import current_owner
 from ..wire import _plain
 from .command import Command
@@ -161,15 +161,22 @@ def component(
     js: str | Path,
     *,
     props: Any = None,
+    fallback: str | Signal[str | None] | None = None,
     key: str | None = None,
     span: int | None = None,
 ) -> State[Any]:
-    """A trusted project ES module exporting mount(node, props, send) -> {update, destroy}."""
+    """A trusted project ES module exporting mount(node, props, send) -> {update, destroy}.
+
+    Give fallback= text (or a text signal) to represent this component in offline HTML.
+    Without it, export warns and strict export fails.
+    """
     screen = current()
     root = Path(screen.project.root).resolve()
     path = (root / js).resolve(strict=True)
     if not path.is_relative_to(root) or path.suffix not in (".js", ".mjs"):
         raise ValueError("Expected a trusted JS module inside the application.")
+    if fallback is not None and not isinstance(fallback, (str, Signal)):
+        raise TypeError("Component fallback must be a string, signal, or None.")
     screen.watch_file(path)
     state = State[Any](None)
     content = path.read_bytes()
@@ -184,11 +191,17 @@ def component(
         # Validate while the leaf still owns its error boundary, rather than
         # letting a nested NaN poison every send on the worker pipe.
         fields["data"] = json.loads(json.dumps(fields["data"], default=_plain, allow_nan=False))
+        text = fields.get("fallback")
+        if text is not None and not isinstance(text, str):
+            raise TypeError("Component fallback must be a string or None.")
         return fields
 
+    element_props: Props = {"ref": ref, "data": props, "replayable": False}
+    if screen.exporting and fallback is not None:
+        element_props["fallback"] = fallback
     screen.element(
         "component",
-        {"ref": ref, "data": props, "replayable": False},
+        element_props,
         key=key,
         span=span,
         control=Control(state, decode, lambda v: v, False, False),

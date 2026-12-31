@@ -1470,6 +1470,18 @@ def export_html(
             inner = "".join(render_element(k) for k in kids)
             return f'<div class="stack">{inner}</div>'
 
+        if kind == "component":
+            fallback_text = props.get("fallback")
+            if isinstance(fallback_text, str):
+                return wrap_span(f'<div class="text pal-component-fallback">{_escape(fallback_text)}</div>')
+            warnings.append(f"Custom component {eid} cannot render offline without a fallback.")
+            note = (
+                "Composant personnalisé disponible dans l’application interactive."
+                if french
+                else "Custom component available in the interactive app."
+            )
+            return wrap_span(f'<div class="pal-static-widget"><span class="muted">{note}</span></div>')
+
         if elem.get("widget"):
             return wrap_span(_render_widget_snapshot(kind, props))
 

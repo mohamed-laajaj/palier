@@ -202,7 +202,7 @@ def retail_ground_truth(csv_path: Path, *, month: str = "November", city: str = 
         "city": city,
         "total_rows": len(rows),
         "city_rows": city_rows,
-        "metrics": [f"{revenue:,.2f}\u00a0€", f"{orders:,}", f"{items:,}", f"{avg:,.2f}\u00a0€"],
+        "metrics": [f"{revenue:,.2f} €", f"{orders:,}", f"{items:,}", f"{avg:,.2f} €"],
         "daily_x": daily_x,
         "daily_revenue": daily_revenue,
         "city_daily_revenue": city_daily_revenue,
@@ -506,7 +506,9 @@ def examples(browser, folder):
         assert len(metric_ids) == len(truth["metrics"])
 
         before_metrics = page.locator(".metric-value").all_text_contents()
-        assert before_metrics == truth["metrics"]
+        # The wire uses an ordinary space. The DOM keeps the unit with its value.
+        displayed = [value.replace(" €", "\u00a0€") for value in truth["metrics"]]
+        assert before_metrics == displayed
         before_line = _wait_stable_line(page)
 
         event_cursor = len(ws_events)
@@ -529,7 +531,7 @@ def examples(browser, folder):
             before_line,
             after_line,
             expected_daily=truth["daily_revenue"],
-            expected_metrics=truth["metrics"],
+            expected_metrics=displayed,
             actual_metrics=after_metrics,
             expected_days=truth["daily_x"],
             ws_daily_x=daily_chart["props"]["x"],
@@ -548,7 +550,7 @@ def examples(browser, folder):
                 before_line,
                 resized_line,
                 expected_daily=truth["daily_revenue"],
-                expected_metrics=truth["metrics"],
+                expected_metrics=displayed,
                 actual_metrics=page.locator(".metric-value").all_text_contents(),
             )
 

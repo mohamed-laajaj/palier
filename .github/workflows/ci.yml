@@ -39,6 +39,7 @@ jobs:
       - run: mypy python/palier
       - run: cargo fmt --manifest-path server/Cargo.toml --check
       - run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+      - run: cargo fetch --locked --manifest-path server/Cargo.toml
       - run: python tools/native/third_party_notices.py --check
 
   test:

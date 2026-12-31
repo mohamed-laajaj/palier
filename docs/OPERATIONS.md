@@ -1,6 +1,6 @@
 # Operating Palier
 
-[Français](fr/OPERATIONS.md) · [Runtime configuration](CONFIGURATION.md) · [Application errors](ERRORS.md) · [Trust boundaries](THREAT_MODEL.md) · [Remote tables](REMOTE_TABLES.md) · [Chat](CHAT.md)
+[Français](fr/OPERATIONS.md) · [Runtime configuration](CONFIGURATION.md) · [Application errors](ERRORS.md) · [Compatibility](COMPATIBILITY.md) · [Trust boundaries](THREAT_MODEL.md) · [Remote tables](REMOTE_TABLES.md) · [Chat](CHAT.md)
 
 For whoever deploys a Palier application: install, identify users, bound resources, read logs, stop, back up, recover and roll back.
 
@@ -259,6 +259,8 @@ sed -E -f palier-redact.sed palier.log > palier.shared.log
 `/ready` stays 200 while your app raises on every page. Add a check that opens the page and reads a known value. Watch `worker_exits`, `total_sessions` against `max_sessions`, `rate_limited_requests` and `upload_bytes`. A probe of a loopback-bound instance must use a loopback `Host`.
 
 ## Stop and upgrade
+
+To decide whether to take a new release, follow [deciding whether to upgrade](COMPATIBILITY.md#deciding-whether-to-upgrade).
 
 **Palier does not wait for running commands.** After `SIGTERM` it exits quickly, whether a command is synchronous or `async`, isolated or not. `PALIER_SHUTDOWN_GRACE_S` covers open HTTP requests and worker exit, not the completion of your writes.
 

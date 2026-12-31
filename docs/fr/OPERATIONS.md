@@ -1,6 +1,6 @@
 # Exploiter Palier
 
-[English](../OPERATIONS.md) · [Accueil](README.md) · [Configuration d’exécution](CONFIGURATION.md) · [Erreurs applicatives](ERRORS.md) · [Limites de confiance](THREAT_MODEL.md) · [Tables distantes](REMOTE_TABLES.md) · [Chat](CHAT.md)
+[English](../OPERATIONS.md) · [Accueil](README.md) · [Configuration d’exécution](CONFIGURATION.md) · [Erreurs applicatives](ERRORS.md) · [Compatibilité](COMPATIBILITY.md) · [Limites de confiance](THREAT_MODEL.md) · [Tables distantes](REMOTE_TABLES.md) · [Chat](CHAT.md)
 
 Pour la personne qui déploie une application Palier : installer, identifier les utilisateurs, borner les ressources, lire les journaux, arrêter, sauvegarder, reprendre et revenir en arrière.
 
@@ -259,6 +259,8 @@ sed -E -f palier-redact.sed palier.log > palier.shared.log
 `/ready` reste à 200 quand votre application échoue sur toutes les pages : ajoutez un contrôle qui ouvre la page et lit une valeur connue. Surveillez `worker_exits`, `total_sessions` par rapport à `max_sessions`, `rate_limited_requests` et `upload_bytes`. La sonde d’une instance sur la boucle locale doit utiliser un `Host` de bouclage.
 
 ## Arrêter et mettre à jour
+
+Pour décider de prendre une nouvelle version, suivez [Décider d’une montée de version](COMPATIBILITY.md#décider-dune-montée-de-version).
 
 **Palier n’attend pas la fin des commandes en cours.** Après `SIGTERM`, il quitte rapidement, que la commande soit synchrone ou `async`, isolée ou non. `PALIER_SHUTDOWN_GRACE_S` couvre les requêtes HTTP ouvertes et la sortie des workers, pas la fin de vos écritures.
 

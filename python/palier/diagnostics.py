@@ -140,18 +140,25 @@ def _detail(error: BaseException) -> str:
     try:
         if not env_bool("PALIER_INSPECT"):
             return ""
-        # A reader may translate a failed formula. Its stand-in no longer
-        # owns the original frames: splice in the already rendered cause,
-        # not a second traceback of the reader or a live provider frame.
-        prior = error.__cause__
-        if prior is None and not error.__suppress_context__:
-            prior = error.__context__
-        if prior is not None:
+        # Ordinary Python adapters may translate a failed formula several
+        # times. Follow only visible causes, stopping at the first stand-in:
+        # its rendered detail already contains everything below that point.
+        chain = [error]
+        seen = {id(error)}
+        while True:
+            current = chain[-1]
+            prior = current.__cause__
+            if prior is None and not current.__suppress_context__:
+                prior = current.__context__
+            if prior is None or id(prior) in seen:
+                break
             saved = prior.__dict__.get("_palier_forwarded")
             if isinstance(saved, Failure) and saved.detail:
-                return saved.detail + "\nWhile reading that result:\n\n" + "".join(
-                    traceback.format_exception(error, chain=False)
+                return "\nWhile reading that result:\n\n".join(
+                    [saved.detail, *("".join(traceback.format_exception(exc, chain=False)) for exc in reversed(chain))]
                 )
+            seen.add(id(prior))
+            chain.append(prior)
         return "".join(traceback.format_exception(error))
     except Exception:  # noqa: BLE001 - a diagnostic must not replace the failure that it describes
         return ""

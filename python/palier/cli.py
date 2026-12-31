@@ -62,6 +62,12 @@ def _signal_group(proc: subprocess.Popen, sig: int) -> None:
 
 def _run_managed(command: list[str], env: dict[str, str]) -> int:
     """Run a child server process in its own process group, forwarding signals cleanly."""
+    # Native argv is [server, host, port, python, script]. A uv launcher
+    # instead owns a whole process group, including the nested Palier CLI.
+    native = (
+        len(command) == 5 and command[3] == sys.executable and command[2].isdecimal()
+        and (command[0] == env.get("PALIER_SERVER") or Path(command[0]).name == SERVER)
+    )
     popen_kwargs: dict[str, Any] = {"env": env}
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
@@ -76,7 +82,15 @@ def _run_managed(command: list[str], env: dict[str, str]) -> int:
             return
         if not terminated:
             terminated = True
-            _signal_group(proc, signal.SIGTERM)
+            if not native:
+                _signal_group(proc, signal.SIGTERM)
+            elif os.name == "posix" or _signum != signal.SIGINT:
+                # Signalling the group now would kill workers before they can
+                # drain. On Windows the console already sent Ctrl+C to Rust.
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
         else:
             _signal_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
 

@@ -123,5 +123,5 @@ No output means the listed signatures match. It says nothing about behaviour, cl
 
 - A Palier script is trusted code: there is no sandbox. See [trust boundaries](THREAT_MODEL.md).
 - Sessions live in the server's memory: a restart loses them, and instances do not share them.
-- Stopping the server does not wait for running commands. See [stop and upgrade](OPERATIONS.md#stop-and-upgrade).
+- Shutdown gives admitted commands limited time to finish, not a guarantee that writes complete. See [stop and upgrade](OPERATIONS.md#stop-and-upgrade).
 - Capacity and fixed budgets are listed under [limits and quotas](OPERATIONS.md#limits-and-quotas).

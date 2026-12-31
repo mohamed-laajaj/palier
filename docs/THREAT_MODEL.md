@@ -22,6 +22,8 @@ A Palier script is a Python program with the rights of its process. Mount, reloa
 
 Events carry a generation, a view revision and an intent ID. Replayable fields may be coalesced, but old actions must not be redated as new actions. A hidden panel rejects events. A write accepted before suspension can still complete; suspension is not cancellation. A lost response is not proof of failure. Validate identity, arguments and business invariants in the command. Store the intent ID and mutation in one durable transaction, as in [reservations](../examples/reactive/reservations.py). Never treat a chat proposal or restored receipt as a new authorization.
 
+During [shutdown](OPERATIONS.md#stop-and-upgrade), Palier gives admitted commands time to finish without replaying them. A worker can report completion even if the command failed. Neither that report nor a clean exit proves that a remote system committed a write. If the outcome is unknown, reconcile it against the application's records before authorizing another attempt.
+
 ## HTTP deployment
 
 - Forward HTTP and WebSocket upgrades, preserving any `PALIER_BASE_PATH`. With `/reports/` the health path is `/reports/health`. Use an authenticated TLS endpoint for non-local access.

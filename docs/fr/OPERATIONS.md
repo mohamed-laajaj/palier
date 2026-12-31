@@ -246,6 +246,7 @@ MESSAGE = (r"palier: (?:worker \d+ failed|cannot restart worker \d+|cache invali
 KEEP = [  # the form of a whole line, and what is copied from it
     (r"(palier: E-[0-9A-F]{8}) \S+.*", r"\1"),
     (r"palier: worker \d+ stopped; restarting", r"\g<0>"),
+    (r"palier: (?:shutdown grace expired|forced shutdown); pending command outcomes unknown\. Check application receipts before retrying\.", r"\g<0>"),
     (rf"({MESSAGE}): .*", r"\1"),
     (r"(palier: warning: unrecognized environment variable\(s\)).*", r"\1"),
     (r"((?:palier run|palier worker|Error): \"?invalid PALIER_)\w+\b.*", r"\1SETTING"),
@@ -285,15 +286,15 @@ Sont copiés : les références d’erreur, quelques messages fixes de supervisi
 
 Pour décider de prendre une nouvelle version, suivez [Décider d’une montée de version](COMPATIBILITY.md#décider-dune-montée-de-version).
 
-**Palier n’attend pas la fin des commandes en cours.** Après `SIGTERM`, il quitte rapidement, que la commande soit synchrone ou `async`, isolée ou non. `PALIER_SHUTDOWN_GRACE_S` couvre les requêtes HTTP ouvertes et la sortie des workers, pas la fin de vos écritures.
+**Le délai d’arrêt n’est pas un reçu.** Au premier `SIGTERM` (POSIX) ou Ctrl+C, le serveur natif cesse d’admettre les événements et ferme les WebSockets. Les requêtes HTTP ouvertes et les commandes déjà admises disposent ensemble de `PALIER_SHUTDOWN_GRACE_S` secondes au maximum pour finir. Cela vaut pour les commandes synchrones et `async`, avec ou sans isolation des sessions. La sortie des workers peut ensuite prendre autant de temps. Prévoyez plus du double de ce délai avant l’arrêt forcé par l’orchestrateur. Un second signal force l’arrêt et peut laisser le dossier d’envois.
 
 1. Sur le proxy, cessez d’envoyer des utilisateurs vers l’instance.
-2. Attendez que les enregistrements de votre application ne montrent plus d’écriture en cours.
-3. Envoyez `SIGTERM` à `palier run`, une seule fois : un second force l’arrêt et laisse le dossier d’envois.
+2. Relevez les écritures en cours et leurs identifiants d’intention dans votre application.
+3. Envoyez `SIGTERM` à `palier run` lui-même, pas à tout le groupe de processus. Attendez sa sortie.
 4. Faites pointer `current` vers la nouvelle version et démarrez-la.
 5. Passez les [contrôles](#contrôler-votre-déploiement), puis rouvrez l’accès.
 
-Faites de chaque écriture une seule transaction identifiée par `ctx.intent_id`, comme dans [la réservation](../../examples/reactive/reservations.py) : une commande interrompue ne laisse alors rien à moitié fait.
+Un refus explicite avant admission signifie que la commande n’a pas été exécutée. Une connexion fermée, une vue au repos ou un code de sortie 0 ne disent rien de l’écriture. Si le délai expire (`outcomes unknown`), qu’un worker s’arrête brutalement ou qu’une réponse se perd, cherchez le reçu durable de l’application pour le même compte, la même opération et le même `ctx.intent_id`. Enregistrez-le dans la transaction qui effectue la modification, comme dans [la réservation](../../examples/reactive/reservations.py). Sans reçu, vérifiez auprès du système qui effectue l’écriture : elle peut encore aboutir. Ne recliquez pas pour le savoir : un nouveau clic crée une nouvelle intention.
 
 ## Sauvegarder et restaurer
 

@@ -123,5 +123,5 @@ Aucune sortie signifie que les signatures listées concordent. Cela ne dit rien 
 
 - Un script Palier est du code de confiance : il n’y a pas de bac à sable. Voir [les limites de confiance](THREAT_MODEL.md).
 - Les sessions vivent dans la mémoire du serveur : un redémarrage les perd, et les instances ne les partagent pas.
-- L’arrêt du serveur n’attend pas la fin des commandes. Voir [Arrêter et mettre à jour](OPERATIONS.md#arrêter-et-mettre-à-jour).
+- L’arrêt du serveur laisse aux commandes admises un délai limité, sans garantir la fin des écritures. Voir [Arrêter et mettre à jour](OPERATIONS.md#arrêter-et-mettre-à-jour).
 - La capacité et les budgets fixes sont listés dans [Limites et quotas](OPERATIONS.md#limites-et-quotas).

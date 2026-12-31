@@ -68,6 +68,8 @@ pub enum ToWorker<'a> {
     Cancel { sid: &'a str },
     /// The browser is back: finish a run that was cancelled when it left.
     Resume { sid: &'a str, values: Option<&'a HashMap<String, Vec<String>>> },
+    /// Ordered after the last admitted event. This is not a request to cancel.
+    Drain { sid: &'a str },
     Close { sid: &'a str },
     Invalidate { sid: &'a str },
 }
@@ -105,6 +107,7 @@ pub enum FromWorker {
     /// One application failure. The worker already wrote its journal line:
     /// the reference and the position stay on the private pipe.
     AppError,
+    Drained { sid: String },
     Ready,
     Invalidate,
 }
@@ -235,6 +238,7 @@ fn parse_worker_frame(bytes: &[u8]) -> io::Result<FromWorker> {
             file_ids: env.file_ids,
         }),
         "app_error" => Ok(FromWorker::AppError),
+        "drained" => Ok(FromWorker::Drained { sid: env.sid }),
         "ready" => Ok(FromWorker::Ready),
         "invalidate" => Ok(FromWorker::Invalidate),
         other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unknown op: {other}"))),

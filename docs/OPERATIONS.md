@@ -246,6 +246,7 @@ MESSAGE = (r"palier: (?:worker \d+ failed|cannot restart worker \d+|cache invali
 KEEP = [  # the form of a whole line, and what is copied from it
     (r"(palier: E-[0-9A-F]{8}) \S+.*", r"\1"),
     (r"palier: worker \d+ stopped; restarting", r"\g<0>"),
+    (r"palier: (?:shutdown grace expired|forced shutdown); pending command outcomes unknown\. Check application receipts before retrying\.", r"\g<0>"),
     (rf"({MESSAGE}): .*", r"\1"),
     (r"(palier: warning: unrecognized environment variable\(s\)).*", r"\1"),
     (r"((?:palier run|palier worker|Error): \"?invalid PALIER_)\w+\b.*", r"\1SETTING"),
@@ -285,15 +286,15 @@ Copied: error references, fixed supervision messages and configuration error cat
 
 To decide whether to take a new release, follow [deciding whether to upgrade](COMPATIBILITY.md#deciding-whether-to-upgrade).
 
-**Palier does not wait for running commands.** After `SIGTERM` it exits quickly, whether a command is synchronous or `async`, isolated or not. `PALIER_SHUTDOWN_GRACE_S` covers open HTTP requests and worker exit, not the completion of your writes.
+**The shutdown grace is a deadline, not a receipt.** On the first `SIGTERM` (POSIX) or Ctrl+C, the native server stops admitting events and closes WebSockets. Open HTTP requests and commands already admitted share up to `PALIER_SHUTDOWN_GRACE_S` seconds to finish. This includes synchronous and `async` commands, with or without session isolation. Worker cleanup can take another grace period. Allow more than twice that setting before your orchestrator forces an exit. A second signal forces shutdown and may leave the upload folder.
 
 1. Stop sending users to the instance at the proxy.
-2. Wait until your application's own records show no write in progress.
-3. Send `SIGTERM` to `palier run`, once: a second one forces a kill and leaves the upload folder.
+2. Check your application's records for outstanding writes and their intent IDs.
+3. Send `SIGTERM` to `palier run` itself, not the whole process group. Wait for exit.
 4. Point `current` at the new release and start it.
 5. Run the [checks](#check-your-deployment), then let users back in.
 
-Make each write one transaction keyed by `ctx.intent_id`, as in [reservations](../examples/reactive/reservations.py), so an interrupted command leaves nothing half done.
+An explicit rejection before admission means the command did not run. A closed socket, an idle view or exit code 0 tells you nothing about a write. If the deadline expires (`outcomes unknown`), a worker dies or a reply is lost, check the application's durable receipt for the same account, operation and `ctx.intent_id`. Store it in the transaction that makes the change, as in [reservations](../examples/reactive/reservations.py). If there is no receipt, check the system that performs the write: it may still complete. Do not click again to find out; a new click creates a new intent.
 
 ## Back up and restore
 

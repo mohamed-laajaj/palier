@@ -27,6 +27,8 @@ Un événement associe une génération, une révision de vue et un identifiant 
 
 Validez l’identité, les arguments et les invariants métier dans la commande. Pour rendre une écriture idempotente, enregistrez son identifiant d’intention et la mutation dans la même transaction, comme dans [l’exemple de réservation](../../examples/reactive/reservations.py).
 
+À [l’arrêt](OPERATIONS.md#arrêter-et-mettre-à-jour), Palier laisse aux commandes admises un délai pour finir, sans les rejouer. Un worker peut signaler la fin du traitement même si la commande a échoué. Ni ce signal ni une sortie normale ne prouvent qu’un système distant a validé l’écriture. Si l’issue est inconnue, vérifiez les enregistrements de l’application avant d’autoriser une nouvelle tentative.
+
 ## Déploiement HTTP
 
 - `PALIER_BASE_PATH=/mon-app/` expose la page, les fichiers statiques, le WebSocket et les routes HTTP sous ce préfixe. Le proxy doit transmettre le préfixe et les mises à niveau WebSocket. Vérifiez la disponibilité sur `/mon-app/health`.

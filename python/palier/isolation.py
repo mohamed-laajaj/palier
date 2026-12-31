@@ -108,7 +108,9 @@ class _Outbox:
                 if len(self.stops) == 4:
                     del self.stops[next(iter(self.stops))]
                 self.stops[key] = frame
-            elif len(self.regular) < 256:
+            elif len(self.regular) < 256 or (
+                len(self.regular) == 256 and frame and frame[0]["type"] == "drain"
+            ):
                 self.regular.append(frame)
             else:
                 raise queue.Full
@@ -138,6 +140,7 @@ class _Child:
         self.proc: subprocess.Popen | None = None
         self.lock = threading.RLock()
         self.closed = self.busy = self.forced = False
+        self.draining = False
         self.pending = False
         self.cancel: threading.Timer | None = None
         self.outbox: _Outbox | None = None
@@ -206,6 +209,8 @@ class _Child:
                 return
             if message["type"] == "events":
                 self.busy = True
+            if message["type"] == "drain":
+                self.draining = True
             # A background native read is not a blocked script. Forward
             # cancellation without arming a process-killing run timeout.
             if message["type"] == "cancel" and not (self.pending and not self.busy):
@@ -290,7 +295,7 @@ class _Child:
                 if self.proc is proc:
                     self.proc = self.outbox = None
                     self._settle()
-                    if not self.closed:
+                    if not self.closed and not self.draining:
                         self.parent.pipe.send({"op": "reset", "sid": self.sid})
                         if self.state is not None:
                             self.start()

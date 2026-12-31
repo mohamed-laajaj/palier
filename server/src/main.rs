@@ -502,26 +502,43 @@ async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     // Flip /ready to 503, reject new WebSockets, notify active WebSockets, and drain HTTP.
     app.begin_drain();
     let _ = graceful_tx.send(());
-    if !server_task.is_finished() {
-        match tokio::time::timeout(shutdown_grace, &mut server_task).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) if exit_err.is_none() => exit_err = Some(err.into()),
-            Ok(Err(err)) if exit_err.is_none() => exit_err = Some(err.into()),
-            Ok(_) => {}
-            Err(_) => {
-                server_task.abort();
-                let _ = server_task.await;
-            }
-        }
-    }
-
     sweeper_handle.abort();
     let _ = sweeper_handle.await;
-    // A worker blocked in application code must not stall server shutdown.
-    let _ = tokio::time::timeout(shutdown_grace, async {
-        app.close_all_sessions().await;
-        while workers.join_next().await.is_some() {}
-    }).await;
+    let graceful = async {
+        // HTTP and the command fences share one grace period. Neither an
+        // older worker nor a stalled interpreter can hold shutdown forever.
+        let http = async {
+            if !server_task.is_finished() {
+                match tokio::time::timeout(shutdown_grace, &mut server_task).await {
+                    Ok(Ok(Err(err))) if exit_err.is_none() => exit_err = Some(err.into()),
+                    Ok(Err(err)) if exit_err.is_none() => exit_err = Some(err.into()),
+                    Ok(_) => {}
+                    Err(_) => {
+                        server_task.abort();
+                        let _ = (&mut server_task).await;
+                    }
+                }
+            }
+        };
+        let commands = async {
+            if tokio::time::timeout(shutdown_grace, app.drain_commands()).await.is_err() {
+                eprintln!("palier: shutdown grace expired; pending command outcomes unknown. Check application receipts before retrying.");
+            }
+        };
+        tokio::join!(http, commands);
+        // Keep the existing, separately bounded worker cleanup period.
+        let _ = tokio::time::timeout(shutdown_grace, async {
+            app.close_all_sessions().await;
+            while workers.join_next().await.is_some() {}
+        }).await;
+    };
+    tokio::select! {
+        _ = graceful => {}
+        _ = shutdown_signal() => {
+            server_task.abort();
+            eprintln!("palier: forced shutdown; pending command outcomes unknown. Check application receipts before retrying.");
+        }
+    }
     workers.abort_all();
     while workers.join_next().await.is_some() {}
     drop(app);

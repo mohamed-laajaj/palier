@@ -1,6 +1,6 @@
 //! Ties browsers, sessions, global content-addressed caches, and the Python worker pool together.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -268,6 +268,7 @@ pub struct App {
     upload_dir: PathBuf,
     draining: AtomicBool,
     drain_tx: watch::Sender<bool>,
+    pending_drains: watch::Sender<HashSet<String>>,
 }
 
 type Joined = (String, bool, Arc<str>, broadcast::Receiver<Arc<str>>);
@@ -327,6 +328,7 @@ impl App {
             upload_dir,
             draining: AtomicBool::new(false),
             drain_tx,
+            pending_drains: watch::channel(HashSet::new()).0,
         }
     }
 
@@ -483,18 +485,33 @@ impl App {
         Ok(())
     }
 
-    /// Ask every worker to close all currently tracked sessions cleanly before shutdown.
+    fn session_routes(&self) -> Vec<(String, usize)> {
+        let sessions = self.sessions();
+        let map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.iter()
+            .filter(|(_, s)| !s.waiting_for_worker())
+            .map(|(sid, _)| (sid.clone(), map.get(sid).copied().unwrap_or(0)))
+            .collect()
+    }
+
+    /// A view can be idle before an async command finishes. Fence each session's
+    /// FIFO instead of guessing from the last run frame. No actions are replayed.
+    pub async fn drain_commands(&self) {
+        let routes = self.session_routes();
+        let mut pending = self.pending_drains.subscribe();
+        self.pending_drains.send_replace(routes.iter().map(|(sid, _)| sid.clone()).collect());
+        for (sid, idx) in routes {
+            // A missing acknowledgement (including a failed write) remains
+            // unknown until the global deadline, never a successful receipt.
+            let _ = self.tell(idx, &ToWorker::Drain { sid: &sid }).await;
+        }
+        let _ = pending.wait_for(HashSet::is_empty).await;
+    }
+
+    /// Closing a session cancels its jobs, so this must follow the drain.
     pub async fn close_all_sessions(&self) {
-        let active: Vec<(String, usize)> = {
-            let sessions = self.sessions();
-            let map = self.session_worker.lock().unwrap_or_else(|p| p.into_inner());
-            sessions
-                .keys()
-                .map(|sid| (sid.clone(), map.get(sid).copied().unwrap_or(0)))
-                .collect()
-        };
-        for (sid, idx) in &active {
-            let _ = self.tell(*idx, &ToWorker::Close { sid }).await;
+        for (sid, idx) in self.session_routes() {
+            let _ = self.tell(idx, &ToWorker::Close { sid: &sid }).await;
         }
         for input in &self.workers {
             input.lock().await.take();
@@ -578,6 +595,13 @@ impl App {
 
     async fn tell_blob(&self, idx: usize, message: &ToWorker<'_>, blob: &[u8]) -> io::Result<()> {
         let mut slot = self.workers[idx].lock().await;
+        // Check admission under the same lock as Drain. A socket already
+        // waiting for this pipe must not append an event behind the fence.
+        if self.is_draining() && matches!(message,
+            ToWorker::Open { .. } | ToWorker::Resume { .. } | ToWorker::Events { .. })
+        {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "draining"));
+        }
         let Some(input) = slot.as_mut() else {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "worker unavailable"));
         };
@@ -785,6 +809,10 @@ impl App {
 
     /// Cancel an active run if `sid` currently has no attached browsers.
     pub async fn cancel_if_detached(&self, sid: &str) {
+        // Closing the server's own sockets must not arm a cancellation watchdog.
+        if self.is_draining() {
+            return;
+        }
         let detached = {
             let sessions = self.sessions();
             sessions.get(sid).is_some_and(|s| !s.is_attached() && s.has_cancellable_work())
@@ -1106,7 +1134,11 @@ impl App {
             .tell(worker_idx, &ToWorker::Events { sid, values, trace_id })
             .await
         {
-            eprintln!("palier: the Python worker is not answering: {error}");
+            if self.is_draining() && error.kind() == io::ErrorKind::WouldBlock {
+                let _ = self.with_session(sid, |s| s.toast("Server stopping. This change was not submitted.".into(), None));
+            } else {
+                eprintln!("palier: the Python worker is not answering: {error}");
+            }
         }
     }
 
@@ -1203,6 +1235,9 @@ impl App {
         }
         let mut sessions = self.sessions();
         match message {
+            FromWorker::Drained { sid } => {
+                self.pending_drains.send_if_modified(|pending| pending.remove(&sid) && pending.is_empty());
+            }
             FromWorker::Chat { .. } => unreachable!("chat is handled outside the session map lock"),
             FromWorker::Set { sid, id, parent, order, kind, widget, props } => {
                 if let Some(session) = sessions.get_mut(&sid) {
@@ -1506,6 +1541,30 @@ mod tests {
         }
         assert_eq!(app.metrics()["worker_loads"][failed], 0);
         assert_eq!(app.metrics()["worker_loads"][survivor], 4);
+    }
+
+    #[tokio::test]
+    async fn shutdown_refuses_late_events_and_needs_each_session_fence() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (first, _, _, _rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let (second, _, _, _ry) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let mut pending = app.pending_drains.subscribe();
+        app.begin_drain();
+        let reply = async {
+            pending.wait_for(|s| s.len() == 2).await.unwrap();
+            let event = ToWorker::Events { sid: &first, values: json!({}), trace_id: None };
+            assert_eq!(app.tell(0, &event).await.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            for _ in 0..2 {
+                app.apply(FromWorker::Drained { sid: first.clone() }, vec![]);
+            }
+            assert!(pending.borrow().contains(&second));
+            app.apply(FromWorker::Drained { sid: second }, vec![]);
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(app.drain_commands(), reply);
+        }).await.unwrap();
+        assert!(app.pending_drains.borrow().is_empty());
     }
 
     #[tokio::test]

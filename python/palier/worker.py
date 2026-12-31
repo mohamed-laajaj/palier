@@ -8,6 +8,7 @@ import importlib.machinery
 import json
 import os
 import queue
+import signal
 import struct
 import sys
 import threading
@@ -124,7 +125,8 @@ class Runner(threading.Thread):
         with self.inbox.mutex:
             q = self.inbox.queue
             cap = self.inbox.maxsize
-            if cap <= 0 or len(q) < cap:
+            # One shutdown fence per session, always behind admitted events.
+            if cap <= 0 or len(q) < cap or (len(q) == cap and kind == "drain"):
                 q.append((kind, payload))
                 self.inbox.unfinished_tasks += 1
                 self.inbox.not_empty.notify()
@@ -216,6 +218,7 @@ class Runner(threading.Thread):
                 report(exc)
 
     def _run(self) -> None:
+        draining = False
         try:
             if not self._closed.is_set():
                 self._timed(self.session.run)
@@ -246,6 +249,13 @@ class Runner(threading.Thread):
                     self._timed(self.session.resume, value)
                 elif kind == "reload":
                     self._timed(self.session.reload, value)
+                elif kind == "drain":
+                    draining = True
+                if draining and not self._command_pending():
+                    # The normal ready path delivers async results before this
+                    # acknowledgement. It is not a receipt for a remote effect.
+                    self._emit({"op": "drained"})
+                    draining = False
         finally:
             try:
                 self.session.program.broker.worker.submit(self.reads.close)
@@ -253,6 +263,18 @@ class Runner(threading.Thread):
             finally:
                 if self._on_exit is not None:
                     self._on_exit(self.sid, self)
+
+    def _command_pending(self) -> bool:
+        screen = self.session.screen
+        if screen is None:
+            return False
+        # Only commands launch jobs with an intent. Queries and live streams
+        # must not keep an otherwise idle session alive for the whole grace.
+        with screen.jobs.lock:
+            return any(
+                ticket.flight is not None and ticket.flight.ctx.intent_id is not None
+                for ticket in screen.jobs.active
+            )
 
     def _upload(self, message: dict, blob: bytes) -> None:
         from .ui.extras import UploadedFile
@@ -556,6 +578,9 @@ class Worker:
                 del self.runners[sid]
                 runner.mark_closed()
                 return
+            if kind == "drain":
+                runner.enqueue("drain", None)
+                return
             if kind == "chat_stop":
                 screen = runner.session.screen
                 if screen and screen.chat:
@@ -792,7 +817,12 @@ def _serve(path: Path, source: BinaryIO, pipe: Pipe, *, supervised: bool) -> Non
         handle = worker.handle
         if worker.watching:
             threading.Thread(target=worker.watch, daemon=True, name="watch").start()
-    if env_bool("PALIER_WORKER_HELLO"):
+    hello = env_bool("PALIER_WORKER_HELLO")
+    if hello or supervised:
+        # A foreground server and its workers may receive the same console
+        # interrupt. Let the server order shutdown through the control pipe.
+        signal.signal(signal.SIGINT, lambda *_: None)
+    if hello:
         pipe.send({"op": "ready", "sid": "*"})
     try:
         while (frame := read_frame(source)) is not None:

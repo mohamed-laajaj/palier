@@ -147,9 +147,9 @@ location / {
 
 ### Tokens and revocation
 
-In `jwt` mode set one of `PALIER_JWT_SECRET` or `PALIER_JWKS_FILE`, with `PALIER_JWT_ISSUER` and `PALIER_JWT_AUDIENCE`. Issue short-lived tokens **with `exp`**: an HS256 token without it is accepted. The service that sets the `palier_token` cookie is responsible for `Secure`, `HttpOnly` and `SameSite`.
+In `jwt` mode set one of `PALIER_JWT_SECRET` or `PALIER_JWKS_FILE`, with `PALIER_JWT_ISSUER` and `PALIER_JWT_AUDIENCE`. Issue short-lived tokens **with `exp`**: RS256 always requires `exp`, while HS256 accepts tokens without `exp` by default (emitting a startup warning) unless `PALIER_JWT_REQUIRE_EXP=1` is set. The service that sets the `palier_token` cookie is responsible for `Secure`, `HttpOnly` and `SameSite`.
 
-Identity is checked when a connection or an HTTP request arrives. An open WebSocket keeps working after its token expires or the login is revoked, and `ctx.user` is not refreshed. If access must end at once, check current rights in the data source on every read and command, and close the connection at the proxy or restart the instance.
+Identity is checked when a connection or an HTTP request arrives. In `jwt` mode, an open WebSocket authenticated by a token with `exp` is closed per connection at `exp` (close code `4401`, reason `token expired`), blocking further events and updates on that connection; reconnecting with a renewed token for the same identity and roles resumes the session without replaying commands. Enforcing `exp` does not perform online IdP revocation before `exp`, and in `headers` mode proxy headers carry no expiration claim so an open WebSocket stays live until closed by the proxy or server restart. If access must end at once, check current rights in the data source on every read and command, and close the connection at the proxy or restart the instance.
 
 Another account cannot resume a session: the server answers 403. After an account switch in the same tab, the current browser client keeps retrying the previous session: close the tab and open the address in a new one.
 
@@ -185,6 +185,7 @@ Yes/no settings read `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`. Any
 | `PALIER_JWKS_FILE` | unset | Local RS256 public keys, read at start. Restart to rotate |
 | `PALIER_JWT_ISSUER` | unset | Required `iss` claim |
 | `PALIER_JWT_AUDIENCE` | unset | Required `aud` claim |
+| `PALIER_JWT_REQUIRE_EXP` | off | Require `exp` on HS256 JWTs (RS256/JWKS always requires `exp`) |
 | `PALIER_METRICS_TOKEN` | unset | Bearer token for `/metrics`. Without it, only direct loopback requests |
 | `PALIER_BASE_PATH` | root | Prefix such as `/reports/`: letters, digits, `-` and `_` |
 | `PALIER_FRAME_ANCESTORS` | none | Space-separated `'self'` or origins allowed to embed the app |
@@ -249,6 +250,7 @@ KEEP = [  # the form of a whole line, and what is copied from it
     (r"palier: (?:shutdown grace expired|forced shutdown); pending command outcomes unknown\. Check application receipts before retrying\.", r"\g<0>"),
     (rf"({MESSAGE}): .*", r"\1"),
     (r"(palier: warning: unrecognized environment variable\(s\)).*", r"\1"),
+    (r"palier: warning: PALIER_AUTH_MODE=(?:none on a non-loopback address|jwt with HS256 accepts tokens without an 'exp' claim).*", r"\g<0>"),
     (r"((?:palier run|palier worker|Error): \"?invalid PALIER_)\w+\b.*", r"\1SETTING"),
     (r"(palier run: conflicting configuration): .*", r"\1"),
     (r"(Error: Os \{ code: \d+),.*", r"\1 }"),

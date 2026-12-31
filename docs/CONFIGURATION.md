@@ -16,6 +16,7 @@ Palier validates its runtime settings at startup in the CLI (`palier run`), the 
   - Non-integer text, decimals (for integer knobs), or out-of-range values fail startup.
 - **CLI precedence**: explicit `palier run` options (`--workers`, `--run-timeout`, `--isolate-sessions`, `--cancel-grace-ms`, `--inspect`) override the corresponding environment variables.
 - **Unrecognized `PALIER_*` variables**: Palier emits a warning on `stderr` listing **variable names only** (never values) and still starts. Application-owned variables such as `dsn_env` targets remain permitted. Sensitive values (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, or unrecognized variables) are never written to logs.
+- **Permissive authentication warnings**: Palier logs an explicit warning on `stderr` (with no secret or token values) at startup when `PALIER_AUTH_MODE=none` binds to a non-loopback address (including the default `Dockerfile` command on `0.0.0.0`), or when `PALIER_AUTH_MODE=jwt` uses HS256 (`PALIER_JWT_SECRET`) without `PALIER_JWT_REQUIRE_EXP=1`.
 
 ## Execution, isolation, and timeout policy
 
@@ -77,6 +78,7 @@ To resolve a timeout/isolation conflict, choose one of:
 | `PALIER_JWKS_FILE` | path to non-empty JWKS JSON | unset | Local RSA public keys for RS256 `jwt` mode |
 | `PALIER_JWT_ISSUER` | string | unset | Expected JWT `iss` claim |
 | `PALIER_JWT_AUDIENCE` | string | unset | Expected JWT `aud` claim |
+| `PALIER_JWT_REQUIRE_EXP` | boolean | `false` | Require an `exp` claim on HS256 JWTs (RS256/JWKS always requires `exp`) |
 | `PALIER_METRICS_TOKEN` | opaque string (sensitive) | unset | Bearer token required on `/metrics` when set |
 
 ### Binary override and internal variables

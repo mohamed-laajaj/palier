@@ -147,9 +147,9 @@ location / {
 
 ### Jetons et révocation
 
-En mode `jwt`, définissez `PALIER_JWT_SECRET` ou `PALIER_JWKS_FILE`, avec `PALIER_JWT_ISSUER` et `PALIER_JWT_AUDIENCE`. Délivrez des jetons courts **avec `exp`** : un jeton HS256 qui n’en a pas est accepté. Le service qui pose le cookie `palier_token` est responsable de `Secure`, `HttpOnly` et `SameSite`.
+En mode `jwt`, définissez `PALIER_JWT_SECRET` ou `PALIER_JWKS_FILE`, avec `PALIER_JWT_ISSUER` et `PALIER_JWT_AUDIENCE`. Délivrez des jetons courts **avec `exp`** : RS256 exige toujours `exp`, tandis que HS256 accepte par défaut les jetons sans `exp` (avec avertissement au démarrage) sauf si `PALIER_JWT_REQUIRE_EXP=1` est défini. Le service qui pose le cookie `palier_token` est responsable de `Secure`, `HttpOnly` et `SameSite`.
 
-L’identité est contrôlée à l’arrivée d’une connexion ou d’une requête HTTP. Un WebSocket ouvert continue de fonctionner après l’expiration du jeton ou la révocation du compte, et `ctx.user` n’est pas actualisé. Si l’accès doit cesser immédiatement, contrôlez les droits courants dans la source de données à chaque lecture et à chaque commande, puis fermez la connexion sur le proxy ou redémarrez l’instance.
+L’identité est contrôlée à l’arrivée d’une connexion ou d’une requête HTTP. En mode `jwt`, un WebSocket ouvert authentifié par un jeton portant `exp` est fermé par connexion à l’échéance (code de fermeture `4401`, motif `token expired`), ce qui bloque tout nouvel événement et envoi sur cette connexion ; la reconnexion avec un jeton renouvelé de même identité et mêmes rôles reprend la session sans rejouer de commande. L’application de `exp` n’assure pas une révocation en ligne avant l’échéance, et en mode `headers` les en-têtes proxy ne portent pas d’expiration : un WebSocket déjà ouvert reste actif jusqu’à sa fermeture par le proxy ou le redémarrage du serveur. Si l’accès doit cesser immédiatement, contrôlez les droits courants dans la source de données à chaque lecture et à chaque commande, puis fermez la connexion sur le proxy ou redémarrez l’instance.
 
 Un autre compte ne peut pas reprendre une session : le serveur répond 403. Après un changement de compte dans le même onglet, le client actuel du navigateur continue d’essayer l’ancienne session : fermez l’onglet et ouvrez l’adresse dans un nouveau.
 
@@ -185,6 +185,7 @@ Les réglages oui/non lisent `1`, `true`, `yes`, `on` et `0`, `false`, `no`, `of
 | `PALIER_JWKS_FILE` | absent | Clés publiques RS256 locales, lues au démarrage. Redémarrer pour les renouveler |
 | `PALIER_JWT_ISSUER` | absent | Valeur exigée de `iss` |
 | `PALIER_JWT_AUDIENCE` | absent | Valeur exigée de `aud` |
+| `PALIER_JWT_REQUIRE_EXP` | désactivé | Exiger `exp` sur les JWT HS256 (RS256/JWKS exige toujours `exp`) |
 | `PALIER_METRICS_TOKEN` | absent | Jeton Bearer de `/metrics`. Sans lui, seules les requêtes locales directes passent |
 | `PALIER_BASE_PATH` | racine | Préfixe tel que `/reports/` : lettres, chiffres, `-` et `_` |
 | `PALIER_FRAME_ANCESTORS` | aucun | `'self'` ou origines, séparées par des espaces, autorisées à intégrer l’application |
@@ -249,6 +250,7 @@ KEEP = [  # the form of a whole line, and what is copied from it
     (r"palier: (?:shutdown grace expired|forced shutdown); pending command outcomes unknown\. Check application receipts before retrying\.", r"\g<0>"),
     (rf"({MESSAGE}): .*", r"\1"),
     (r"(palier: warning: unrecognized environment variable\(s\)).*", r"\1"),
+    (r"palier: warning: PALIER_AUTH_MODE=(?:none on a non-loopback address|jwt with HS256 accepts tokens without an 'exp' claim).*", r"\g<0>"),
     (r"((?:palier run|palier worker|Error): \"?invalid PALIER_)\w+\b.*", r"\1SETTING"),
     (r"(palier run: conflicting configuration): .*", r"\1"),
     (r"(Error: Os \{ code: \d+),.*", r"\1 }"),

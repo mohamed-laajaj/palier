@@ -36,6 +36,7 @@ KNOWN_ENV_VARS: frozenset[str] = frozenset({
     "PALIER_JWKS_FILE",
     "PALIER_JWT_AUDIENCE",
     "PALIER_JWT_ISSUER",
+    "PALIER_JWT_REQUIRE_EXP",
     "PALIER_JWT_SECRET",
     "PALIER_MAX_CONNECTIONS",
     "PALIER_MAX_SESSIONS",
@@ -237,6 +238,7 @@ def validate_runtime_env(environ: Mapping[str, str] | None = None) -> tuple[bool
     env_int("PALIER_WORKERS", default=1, minimum=1, maximum=32, environ=env)
     env_float("PALIER_RATE_LIMIT_RPS", default=0.0, minimum=0.0, environ=env)
     env_bool("PALIER_CANCEL_ON_DISCONNECT", default=True, environ=env)
+    env_bool("PALIER_JWT_REQUIRE_EXP", default=False, environ=env)
     raw_auth = env.get("PALIER_AUTH_MODE", "").strip().lower()
     if raw_auth not in ("", "none", "headers", "jwt"):
         raise ValueError(

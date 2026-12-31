@@ -19,7 +19,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -58,6 +58,8 @@ use crate::tables::{Order, TableExport, TableFilter};
 
 const MAX_MESSAGE: usize = 1 << 20;
 const MAX_UPLOAD: usize = 100 << 20;
+const WS_CLOSE_TOKEN_EXPIRED: u16 = 4401;
+const MAX_EXPIRY_STEP: Duration = Duration::from_secs(86_400);
 const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
     img-src 'self' data: blob: https: http:; font-src 'self'; connect-src 'self'; \
     base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -1071,19 +1073,117 @@ async fn upload_file(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ConnectionDeadline {
+    exp_secs: u64,
+    /// Monotonic anchor for timer waits; `None` if `exp_secs` exceeds `Instant` range.
+    monotonic: Option<tokio::time::Instant>,
+}
+
+impl ConnectionDeadline {
+    fn from_exp(exp_secs: u64, now_since_epoch: Duration) -> Self {
+        let remaining = Duration::from_secs(exp_secs).saturating_sub(now_since_epoch);
+        let monotonic = tokio::time::Instant::now().checked_add(remaining);
+        Self { exp_secs, monotonic }
+    }
+
+    fn is_expired(&self) -> bool {
+        if let Some(deadline) = self.monotonic
+            && tokio::time::Instant::now() >= deadline
+        {
+            return true;
+        }
+        let now_since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        now_since_epoch >= Duration::from_secs(self.exp_secs)
+    }
+
+    async fn wait_expired(self) {
+        loop {
+            if self.is_expired() {
+                return;
+            }
+            let remaining = match self.monotonic {
+                Some(deadline) => deadline.saturating_duration_since(tokio::time::Instant::now()),
+                None => {
+                    let now_epoch = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or(Duration::ZERO);
+                    Duration::from_secs(self.exp_secs).saturating_sub(now_epoch)
+                }
+            };
+            if remaining.is_zero() {
+                return;
+            }
+            // Cap each sleep to 24 h so very large `exp` values stay well inside
+            // Tokio's timer-wheel limit and long-lived connections re-check wall time.
+            tokio::time::sleep(remaining.min(MAX_EXPIRY_STEP)).await;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ConnectionExpiry {
+    Never,
+    Deadline(ConnectionDeadline),
+    #[cfg(test)]
+    Manual(tokio::sync::watch::Receiver<bool>),
+}
+
+impl ConnectionExpiry {
+    fn is_expired(&self) -> bool {
+        match self {
+            Self::Never => false,
+            Self::Deadline(deadline) => deadline.is_expired(),
+            #[cfg(test)]
+            Self::Manual(rx) => *rx.borrow(),
+        }
+    }
+
+    async fn wait_expired(&mut self) {
+        match self {
+            Self::Never => std::future::pending::<()>().await,
+            Self::Deadline(deadline) => (*deadline).wait_expired().await,
+            #[cfg(test)]
+            Self::Manual(rx) => {
+                let failed = rx.wait_for(|&expired| expired).await.is_err();
+                if failed {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+}
+
+struct AuthContext {
+    user: Option<UserInfo>,
+    expiry: ConnectionExpiry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseReason {
+    Normal,
+    Oversize,
+    TokenExpired,
+}
+
 /// Extract authenticated user metadata according to `config.auth_mode` and verified peer IP.
 #[cfg(test)]
 pub fn extract_user(config: &ServerConfig, headers: &HeaderMap) -> Result<Option<UserInfo>, StatusCode> {
     extract_user_with_peer(config, headers, None)
 }
 
-pub fn extract_user_with_peer(
+fn extract_auth_with_peer(
     config: &ServerConfig,
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
-) -> Result<Option<UserInfo>, StatusCode> {
+) -> Result<AuthContext, StatusCode> {
     match config.auth_mode {
-        AuthMode::None => Ok(None),
+        AuthMode::None => Ok(AuthContext {
+            user: None,
+            expiry: ConnectionExpiry::Never,
+        }),
         AuthMode::Headers => {
             if !config.trusts_proxy_headers(peer_ip) {
                 return Err(StatusCode::FORBIDDEN);
@@ -1094,17 +1194,38 @@ pub fn extract_user_with_peer(
                     return Err(StatusCode::FORBIDDEN);
                 }
             }
-            Ok(Some(extract_user_from_headers(headers)))
+            Ok(AuthContext {
+                user: Some(extract_user_from_headers(headers)),
+                expiry: ConnectionExpiry::Never,
+            })
         }
         AuthMode::Jwt => {
             let token = extract_jwt_token(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-            let now_secs = SystemTime::now()
+            let now_since_epoch = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            verify_jwt(&token, config, now_secs).map(Some)
+                .unwrap_or(Duration::ZERO);
+            let (user, expires_at) = verify_jwt(&token, config, now_since_epoch.as_secs())?;
+            let expiry = match expires_at {
+                Some(exp_secs) => ConnectionExpiry::Deadline(ConnectionDeadline::from_exp(
+                    exp_secs,
+                    now_since_epoch,
+                )),
+                None => ConnectionExpiry::Never,
+            };
+            Ok(AuthContext {
+                user: Some(user),
+                expiry,
+            })
         }
     }
+}
+
+pub fn extract_user_with_peer(
+    config: &ServerConfig,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> Result<Option<UserInfo>, StatusCode> {
+    extract_auth_with_peer(config, headers, peer_ip).map(|auth| auth.user)
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
@@ -1257,7 +1378,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<UserInfo, StatusCode> {
+fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<(UserInfo, Option<u64>), StatusCode> {
     let mut parts = token.split('.');
     let header_b64 = parts.next().ok_or(StatusCode::UNAUTHORIZED)?;
     let payload_b64 = parts.next().ok_or(StatusCode::UNAUTHORIZED)?;
@@ -1299,19 +1420,23 @@ fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<UserI
     let claims: serde_json::Map<String, Value> =
         serde_json::from_slice(&payload_bytes).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    if config.jwks.is_some() && !claims.contains_key("exp") { return Err(denied); }
+    if (config.jwks.is_some() || config.jwt_require_exp) && !claims.contains_key("exp") {
+        return Err(denied);
+    }
     if let Some(issuer) = &config.jwt_issuer
         && claims.get("iss").and_then(Value::as_str) != Some(issuer) { return Err(denied); }
     if let Some(aud) = &config.jwt_audience
         && !claims.get("aud").is_some_and(|v| v == aud || v.as_array().is_some_and(|a| a.iter().any(|s| s == aud))) {
         return Err(denied);
     }
+    let mut expires_at = None;
     if let Some(exp) = claims.get("exp") {
         let exp_secs = exp.as_u64().or_else(|| exp.as_i64().and_then(|v| u64::try_from(v).ok()))
             .ok_or(StatusCode::UNAUTHORIZED)?;
         if now_secs >= exp_secs {
             return Err(StatusCode::UNAUTHORIZED);
         }
+        expires_at = Some(exp_secs);
     }
     if let Some(nbf) = claims.get("nbf") {
         let nbf_secs = nbf.as_u64().or_else(|| nbf.as_i64().and_then(|v| u64::try_from(v).ok()))
@@ -1338,7 +1463,7 @@ fn verify_jwt(token: &str, config: &ServerConfig, now_secs: u64) -> Result<UserI
     if id.is_empty() { return Err(denied); }
     let roles = extract_jwt_roles(&claims);
 
-    Ok(UserInfo { authenticated: true, id, email, name, roles })
+    Ok((UserInfo { authenticated: true, id, email, name, roles }, expires_at))
 }
 
 fn extract_jwt_roles(claims: &serde_json::Map<String, Value>) -> Vec<String> {
@@ -1470,10 +1595,12 @@ async fn connect(
     if !same_origin(&headers) {
         return (StatusCode::FORBIDDEN, "cross-origin connection refused").into_response();
     }
-    let user = match extract_user_with_peer(&app.config, &headers, peer_ip) {
-        Ok(u) => u,
+    let auth = match extract_auth_with_peer(&app.config, &headers, peer_ip) {
+        Ok(a) => a,
         Err(status) => return (status, "unauthorized").into_response(),
     };
+    let user = auth.user;
+    let expiry = auth.expiry;
     // Transfer the single connection permit already acquired by `check_host` (never double-charge!).
     let Some(ws_permit) = conn_permit.take().or_else(|| app.try_acquire_connection()) else {
         return (
@@ -1515,144 +1642,311 @@ async fn connect(
             return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
         }
     };
-    let attached = AttachedSession {
+    let mut attached = AttachedSession {
         updates: Some(updates),
         app: app.clone(),
         sid,
         cleaned_up: false,
         _conn_permit: Some(ws_permit),
     };
+    if expiry.is_expired() {
+        let sid = attached.sid.clone();
+        attached.updates.take();
+        attached.cleaned_up = true;
+        app.leave(&sid);
+        if app.config.cancel_on_disconnect {
+            app.cancel_if_detached(&sid).await;
+        }
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
     upgrade
         .max_message_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| serve(attached, resumed, snapshot, session_trace_id, socket))
+        .on_upgrade(move |socket| serve(attached, resumed, snapshot, session_trace_id, expiry, socket))
 }
 
 async fn serve(
+    attached: AttachedSession,
+    resumed: bool,
+    snapshot: Arc<str>,
+    session_trace_id: String,
+    expiry: ConnectionExpiry,
+    socket: WebSocket,
+) {
+    let (writer, reader) = socket.split();
+    serve_io(attached, resumed, snapshot, session_trace_id, expiry, writer, reader).await;
+}
+
+async fn serve_io<W, R, E>(
     mut attached: AttachedSession,
     resumed: bool,
     snapshot: Arc<str>,
     session_trace_id: String,
-    socket: WebSocket,
-) {
+    expiry: ConnectionExpiry,
+    mut writer: W,
+    mut reader: R,
+) where
+    W: Sink<Message> + Unpin,
+    R: Stream<Item = Result<Message, E>> + Unpin,
+    E: std::fmt::Display,
+{
     let app = attached.app.clone();
     let sid = attached.sid.clone();
     let mut updates = attached.updates.take().expect("receiver present");
     let mut shutdown = app.shutdown_watch();
 
+    if expiry.is_expired() {
+        let frame = CloseFrame {
+            code: WS_CLOSE_TOKEN_EXPIRED,
+            reason: "token expired".into(),
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            writer.send(Message::Close(Some(frame))),
+        )
+        .await;
+        drop(updates);
+        attached.cleaned_up = true;
+        app.leave(&sid);
+        if app.config.cancel_on_disconnect {
+            app.cancel_if_detached(&sid).await;
+        }
+        return;
+    }
+
     let Some((chat, replay_context)) =
         app.with_session(&sid, |s| (s.chat.clone(), s.opened.replay_context.clone()))
     else {
+        drop(updates);
+        attached.cleaned_up = true;
+        app.leave(&sid);
         return;
     };
-    let (mut writer, mut reader) = socket.split();
     let (refresh, mut resync) = tokio::sync::mpsc::channel::<()>(1);
-    let read = async {
-        while let Some(result) = reader.next().await {
-            let message = match result {
-                Ok(message) => message,
-                Err(err) => {
-                    let reason = err.to_string().to_ascii_lowercase();
-                    return ["too long", "size", "exceed", "capacity"]
-                        .iter().any(|marker| reason.contains(marker));
+    let mut expiry_read = expiry.clone();
+    let mut expiry_write = expiry.clone();
+
+    enum WriteTick {
+        Continue,
+        Frame(Arc<str>),
+        Ping,
+        CloseShutdown,
+        Stop,
+    }
+
+    let exit = {
+        let read = async {
+            let mut expired = std::pin::pin!(expiry_read.wait_expired());
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = &mut expired => return CloseReason::TokenExpired,
+                    item = reader.next() => item,
+                };
+                let Some(result) = next else { break };
+                if expiry.is_expired() {
+                    return CloseReason::TokenExpired;
                 }
-            };
-            let text = match message {
-                Message::Text(text) => text,
-                Message::Close(_) => break,
-                _ => continue,
-            };
-            let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&text) else { continue };
-            // Only the authenticated socket supplies the sid. Neither control is a view intent.
-            match map.get("op").and_then(Value::as_str) {
-                Some("chat_stop") => {
-                    if let (Some(Value::String(conversation)), Some(Value::String(run))) =
-                        (map.get("conversation"), map.get("run"))
-                        && chat.request_stop(conversation, run)
-                    {
-                        app.stop_chat(&sid, conversation, run).await;
+                let message = match result {
+                    Ok(message) => message,
+                    Err(err) => {
+                        let reason = err.to_string().to_ascii_lowercase();
+                        return if ["too long", "size", "exceed", "capacity"]
+                            .iter()
+                            .any(|marker| reason.contains(marker))
+                        {
+                            CloseReason::Oversize
+                        } else {
+                            CloseReason::Normal
+                        };
                     }
+                };
+                let text = match message {
+                    Message::Text(text) => text,
+                    Message::Close(_) => break,
+                    _ => continue,
+                };
+                let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if expiry.is_expired() {
+                    return CloseReason::TokenExpired;
                 }
-                Some("chat_resync") => { let _ = refresh.try_send(()); }
-                Some(_) => continue,
-                None => {
-                    let event_trace = map.remove("_trace_id").and_then(|v| match v {
-                        Value::String(s) => {
-                            let trimmed = s.trim();
-                            is_safe_request_id(trimmed).then(|| trimmed.to_owned())
+                // Only the authenticated socket supplies the sid. Neither control is a view intent.
+                match map.get("op").and_then(Value::as_str) {
+                    Some("chat_stop") => {
+                        if let (Some(Value::String(conversation)), Some(Value::String(run))) =
+                            (map.get("conversation"), map.get("run"))
+                            && chat.request_stop(conversation, run)
+                        {
+                            app.stop_chat(&sid, conversation, run).await;
                         }
-                        _ => None,
-                    }).unwrap_or_else(|| session_trace_id.clone());
-                    app.send_events(&sid, Value::Object(map), Some(event_trace)).await;
+                    }
+                    Some("chat_resync") => {
+                        let _ = refresh.try_send(());
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let event_trace = map
+                            .remove("_trace_id")
+                            .and_then(|v| match v {
+                                Value::String(s) => {
+                                    let trimmed = s.trim();
+                                    is_safe_request_id(trimmed).then(|| trimmed.to_owned())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| session_trace_id.clone());
+                        app.send_events(&sid, Value::Object(map), Some(event_trace)).await;
+                    }
                 }
             }
-        }
-        false
-    };
-    let write = async {
-        let (initial, mut deltas) = chat.subscribe(true);
-        let hello = serde_json::json!({
-            "op": "hello",
-            "sid": sid,
-            "resumed": resumed,
-            "replay_context": replay_context,
-        })
-        .to_string();
-        if writer.send(Message::Text(hello.into())).await.is_err()
-            || writer.send(Message::Text(snapshot.as_ref().into())).await.is_err() { return; }
-        if let Some(frame) = initial
-            && writer.send(Message::Text(frame.as_ref().into())).await.is_err() { return; }
+            CloseReason::Normal
+        };
+        let write = async {
+            let mut expired = std::pin::pin!(expiry_write.wait_expired());
+            let (initial, mut deltas) = chat.subscribe(true);
+            let hello = serde_json::json!({
+                "op": "hello",
+                "sid": sid,
+                "resumed": resumed,
+                "replay_context": replay_context,
+            })
+            .to_string();
+            for initial_frame in [
+                Some(Message::Text(hello.into())),
+                Some(Message::Text(snapshot.as_ref().into())),
+                initial.map(|frame| Message::Text(frame.as_ref().into())),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if expiry.is_expired() {
+                    return CloseReason::TokenExpired;
+                }
+                let sent = tokio::select! {
+                    biased;
+                    _ = &mut expired => return CloseReason::TokenExpired,
+                    res = writer.send(initial_frame) => res,
+                };
+                if sent.is_err() {
+                    return CloseReason::Normal;
+                }
+            }
 
-        let ping_every = app.config.ws_ping_interval.max(Duration::from_secs(1));
-        let mut heartbeat = tokio::time::interval(ping_every);
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        heartbeat.tick().await;
-        loop {
-            let next = tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
+            let ping_every = app.config.ws_ping_interval.max(Duration::from_secs(1));
+            let mut heartbeat = tokio::time::interval(ping_every);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            heartbeat.tick().await;
+            loop {
+                if expiry.is_expired() {
+                    return CloseReason::TokenExpired;
+                }
+                let tick = tokio::select! {
+                    biased;
+                    _ = &mut expired => return CloseReason::TokenExpired,
+                    tick = async {
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    WriteTick::CloseShutdown
+                                } else {
+                                    WriteTick::Continue
+                                }
+                            }
+                            update = updates.recv() => match update {
+                                Ok(text) => WriteTick::Frame(text),
+                                Err(RecvError::Lagged(_)) => match app.with_session(&sid, |session| {
+                                    updates = updates.resubscribe();
+                                    session.snapshot()
+                                }) {
+                                    Some(snap) => WriteTick::Frame(snap),
+                                    None => WriteTick::Stop,
+                                },
+                                Err(RecvError::Closed) => WriteTick::Stop,
+                            },
+                            update = deltas.recv() => match update {
+                                Ok(text) => WriteTick::Frame(text),
+                                Err(RecvError::Lagged(_)) => {
+                                    let (snapshot, tail) = chat.subscribe(false);
+                                    deltas = tail;
+                                    match snapshot {
+                                        Some(snap) => WriteTick::Frame(snap),
+                                        None => WriteTick::Stop,
+                                    }
+                                }
+                                Err(RecvError::Closed) => WriteTick::Stop,
+                            },
+                            Some(()) = resync.recv() => {
+                                let (snapshot, tail) = chat.subscribe(false);
+                                deltas = tail;
+                                match snapshot {
+                                    Some(snap) => WriteTick::Frame(snap),
+                                    None => WriteTick::Stop,
+                                }
+                            }
+                            _ = heartbeat.tick() => WriteTick::Ping,
+                        }
+                    } => tick,
+                };
+                let outbound = match tick {
+                    WriteTick::Continue => continue,
+                    WriteTick::Stop => return CloseReason::Normal,
+                    WriteTick::CloseShutdown => {
                         let _ = writer.send(Message::Close(None)).await;
-                        break;
+                        return CloseReason::Normal;
                     }
-                    continue;
+                    WriteTick::Ping => Message::Ping(Vec::new().into()),
+                    WriteTick::Frame(frame) => Message::Text(frame.as_ref().into()),
+                };
+                if expiry.is_expired() {
+                    return CloseReason::TokenExpired;
                 }
-                update = updates.recv() => match update {
-                    Ok(text) => Some(text),
-                    Err(RecvError::Lagged(_)) => {
-                        app.with_session(&sid, |session| {
-                            updates = updates.resubscribe();
-                            session.snapshot()
-                        })
-                    }
-                    Err(RecvError::Closed) => break,
-                },
-                update = deltas.recv() => match update {
-                    Ok(text) => Some(text),
-                    Err(RecvError::Lagged(_)) => {
-                        let (snapshot, tail) = chat.subscribe(false);
-                        deltas = tail;
-                        snapshot
-                    }
-                    Err(RecvError::Closed) => break,
-                },
-                Some(()) = resync.recv() => {
-                    let (snapshot, tail) = chat.subscribe(false);
-                    deltas = tail;
-                    snapshot
+                let sent = tokio::select! {
+                    biased;
+                    _ = &mut expired => return CloseReason::TokenExpired,
+                    res = writer.send(outbound) => res,
+                };
+                if sent.is_err() {
+                    return CloseReason::Normal;
                 }
-                _ = heartbeat.tick() => {
-                    if writer.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
-                    continue;
+            }
+        };
+        // Two independently polled futures: a blocked socket write cannot starve Stop.
+        let mut read = std::pin::pin!(read);
+        let mut write = std::pin::pin!(write);
+        tokio::select! {
+            reason = &mut read => reason,
+            reason = &mut write => {
+                if reason == CloseReason::TokenExpired {
+                    // Allow an already-admitted pre-expiry worker frame to complete
+                    // before closing; `read` exits immediately on `expiry` right after.
+                    let _ = tokio::time::timeout(Duration::from_millis(250), &mut read).await;
                 }
-            };
-            let Some(frame) = next else { break };
-            if writer.send(Message::Text(frame.as_ref().into())).await.is_err() { break; }
+                reason
+            }
         }
     };
-    // Two independently polled futures: a blocked socket write cannot starve Stop.
-    let oversize = tokio::select! { oversize = read => oversize, _ = write => false };
-    if oversize {
-        let frame = CloseFrame { code: 1009, reason: "message too large".into() };
-        let _ = tokio::time::timeout(Duration::from_secs(1), writer.send(Message::Close(Some(frame)))).await;
+    match exit {
+        CloseReason::Oversize => {
+            let frame = CloseFrame { code: 1009, reason: "message too large".into() };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                writer.send(Message::Close(Some(frame))),
+            )
+            .await;
+        }
+        CloseReason::TokenExpired => {
+            let frame = CloseFrame {
+                code: WS_CLOSE_TOKEN_EXPIRED,
+                reason: "token expired".into(),
+            };
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                writer.send(Message::Close(Some(frame))),
+            )
+            .await;
+        }
+        CloseReason::Normal => {}
     }
     drop(updates);
     attached.cleaned_up = true;
@@ -2553,5 +2847,408 @@ mod tests {
         assert_eq!(ev_json["type"], "events");
         assert_eq!(ev_json["trace_id"], incoming_tid);
         assert_eq!(ev_json["values"]["slider"], 7);
+    }
+
+    #[test]
+    fn jwt_require_exp_controls_hs256_without_exp_and_enforces_exact_boundary() {
+        let secret = "synthetic-hs256-lifetime-test-key";
+        let cfg_default = ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some(secret.into()),
+            jwt_require_exp: false,
+            ..Default::default()
+        };
+        let cfg_strict = ServerConfig {
+            jwt_require_exp: true,
+            ..cfg_default.clone()
+        };
+
+        let no_exp = sign_hs256(
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            r#"{"sub":"alice","roles":["viewer"]}"#,
+            secret.as_bytes(),
+        );
+        let (user_no_exp, exp_none) = verify_jwt(&no_exp, &cfg_default, 1_000).unwrap();
+        assert_eq!(user_no_exp.id, "alice");
+        assert_eq!(exp_none, None);
+        assert_eq!(verify_jwt(&no_exp, &cfg_strict, 1_000), Err(StatusCode::UNAUTHORIZED));
+
+        let with_exp = sign_hs256(
+            r#"{"alg":"HS256","typ":"JWT"}"#,
+            r#"{"sub":"alice","roles":["viewer"],"exp":1002}"#,
+            secret.as_bytes(),
+        );
+        let (user_exp, exp_some) = verify_jwt(&with_exp, &cfg_strict, 1_001).unwrap();
+        assert_eq!(user_exp.id, "alice");
+        assert_eq!(exp_some, Some(1_002));
+        // RFC 7519 §4.1.4: current time must be strictly before exp.
+        assert_eq!(verify_jwt(&with_exp, &cfg_strict, 1_002), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(verify_jwt(&with_exp, &cfg_default, 1_002), Err(StatusCode::UNAUTHORIZED));
+
+        for malformed in [
+            r#"{"sub":"alice","exp":null}"#,
+            r#"{"sub":"alice","exp":-5}"#,
+            r#"{"sub":"alice","exp":"1002"}"#,
+            r#"{"sub":"alice","exp":1002.5}"#,
+        ] {
+            let tok = sign_hs256(r#"{"alg":"HS256","typ":"JWT"}"#, malformed, secret.as_bytes());
+            assert_eq!(verify_jwt(&tok, &cfg_default, 1_000), Err(StatusCode::UNAUTHORIZED));
+        }
+    }
+
+    #[test]
+    fn connection_deadline_handles_boundary_and_large_exp_without_overflow() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        let at_boundary = ConnectionDeadline::from_exp(now.as_secs(), now);
+        assert!(at_boundary.is_expired());
+
+        let future = ConnectionDeadline::from_exp(now.as_secs().saturating_add(60), now);
+        assert!(!future.is_expired());
+
+        let far_future = ConnectionDeadline::from_exp(u64::MAX, now);
+        assert!(!far_future.is_expired());
+    }
+
+    struct TestSink(tokio::sync::mpsc::UnboundedSender<Message>);
+
+    impl Sink<Message> for TestSink {
+        type Error = ();
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.0.send(item).map_err(|_| ())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    struct TestStream(tokio::sync::mpsc::UnboundedReceiver<Result<Message, String>>);
+
+    impl Stream for TestStream {
+        type Item = Result<Message, String>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx)
+        }
+    }
+
+    fn spawn_echo_worker(
+        config: ServerConfig,
+    ) -> (tokio::process::Child, tokio::process::ChildStdout, Arc<App>) {
+        let mut child = tokio::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn echo worker");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        (child, stdout, Arc::new(App::with_config(vec![stdin], config)))
+    }
+
+    async fn read_worker_json(stdout: &mut tokio::process::ChildStdout) -> Value {
+        use tokio::io::AsyncReadExt;
+        let json_len = stdout.read_u32().await.unwrap() as usize;
+        let blob_len = stdout.read_u32().await.unwrap() as usize;
+        let mut json = vec![0u8; json_len];
+        stdout.read_exact(&mut json).await.unwrap();
+        if blob_len > 0 {
+            let mut blob = vec![0u8; blob_len];
+            stdout.read_exact(&mut blob).await.unwrap();
+        }
+        serde_json::from_slice(&json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn serve_io_enforces_per_connection_expiry_blocks_late_events_and_keeps_peer_alive() {
+        use crate::frames::FromWorker;
+
+        let (_child, mut worker_out, app) = spawn_echo_worker(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("synthetic-serve-io-test-secret-0123456789".into()),
+            ..Default::default()
+        });
+        let alice = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["editor".into()],
+        };
+        let bob = UserInfo {
+            authenticated: true,
+            id: "bob".into(),
+            email: "bob@example.invalid".into(),
+            name: "Bob".into(),
+            roles: vec!["viewer".into()],
+        };
+
+        // Connection 1 opens the session; Connection 2 attaches to the same sid.
+        let (sid, resumed1, snap1, updates1) = app
+            .join(None, HashMap::new(), Some(alice.clone()), None)
+            .await
+            .unwrap();
+        assert!(!resumed1);
+        let open_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+            .await
+            .unwrap();
+        assert_eq!(open_frame["type"], "open");
+
+        let (sid2, resumed2, snap2, updates2) = app
+            .join(Some(sid.clone()), HashMap::new(), Some(alice.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(sid2, sid);
+        assert!(resumed2);
+        let resume_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+            .await
+            .unwrap();
+        assert_eq!(resume_frame["type"], "resume");
+
+        let (tx1, rx1) = tokio::sync::watch::channel(false);
+        let (tx2, rx2) = tokio::sync::watch::channel(false);
+        let (out1_tx, mut out1_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (in1_tx, in1_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out2_tx, mut out2_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (in2_tx, in2_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let att1 = AttachedSession {
+            updates: Some(updates1),
+            app: app.clone(),
+            sid: sid.clone(),
+            cleaned_up: false,
+            _conn_permit: None,
+        };
+        let att2 = AttachedSession {
+            updates: Some(updates2),
+            app: app.clone(),
+            sid: sid.clone(),
+            cleaned_up: false,
+            _conn_permit: None,
+        };
+
+        let task1 = tokio::spawn(serve_io(
+            att1,
+            resumed1,
+            snap1,
+            "trace-1".into(),
+            ConnectionExpiry::Manual(rx1),
+            TestSink(out1_tx),
+            TestStream(in1_rx),
+        ));
+        let task2 = tokio::spawn(serve_io(
+            att2,
+            resumed2,
+            snap2,
+            "trace-2".into(),
+            ConnectionExpiry::Manual(rx2),
+            TestSink(out2_tx),
+            TestStream(in2_rx),
+        ));
+
+        // Drain initial hello + snapshot on both connections.
+        for rx in [&mut out1_rx, &mut out2_rx] {
+            let m_hello = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(m_hello, Message::Text(ref t) if t.contains(r#""op":"hello""#)));
+            let m_snap = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(m_snap, Message::Text(ref t) if t.contains(r#""op":"snapshot""#)));
+        }
+
+        // Before expiry: Connection 1 sends an event and both receive session updates.
+        in1_tx
+            .send(Ok(Message::Text(r#"{"k:note":"before_exp"}"#.into())))
+            .unwrap();
+        let ev_before = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+            .await
+            .unwrap();
+        assert_eq!(ev_before["type"], "events");
+        assert_eq!(ev_before["values"]["k:note"], "before_exp");
+
+        app.apply(
+            FromWorker::Toast { sid: sid.clone(), body: "live_update".into(), icon: None },
+            vec![],
+        );
+        for rx in [&mut out1_rx, &mut out2_rx] {
+            let msg = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(msg, Message::Text(ref t) if t.contains("live_update")));
+        }
+
+        // Expire Connection 1 and queue a late post-expiry command at the same time.
+        tx1.send(true).unwrap();
+        in1_tx
+            .send(Ok(Message::Text(r#"{"k:cmd":"post_exp_must_not_run"}"#.into())))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task1)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut c1_closed_code = None;
+        let mut c1_closed_reason = String::new();
+        while let Some(msg) = out1_rx.recv().await {
+            if let Message::Close(Some(frame)) = msg {
+                c1_closed_code = Some(frame.code);
+                c1_closed_reason = (&*frame.reason).to_owned();
+            }
+        }
+        assert_eq!(c1_closed_code, Some(WS_CLOSE_TOKEN_EXPIRED));
+        assert_eq!(c1_closed_reason, "token expired");
+
+        // Connection 2 remains live on the same session: receives updates and sends events.
+        assert_eq!(app.metrics()["active_sessions"], 1);
+        assert_eq!(app.metrics()["detached_sessions"], 0);
+        app.apply(
+            FromWorker::Toast { sid: sid.clone(), body: "after_c1_exp".into(), icon: None },
+            vec![],
+        );
+        let c2_update = tokio::time::timeout(Duration::from_secs(2), out2_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(c2_update, Message::Text(ref t) if t.contains("after_c1_exp")));
+
+        in2_tx
+            .send(Ok(Message::Text(r#"{"k:note":"from_conn2"}"#.into())))
+            .unwrap();
+        // FIFO proof: the very next frame on worker stdin is from Connection 2, never `post_exp_must_not_run`.
+        let ev_next = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+            .await
+            .unwrap();
+        assert_eq!(ev_next["type"], "events");
+        assert_eq!(ev_next["values"]["k:note"], "from_conn2");
+
+        // Expire Connection 2: session detaches cleanly, foreign user stays blocked, same user resumes.
+        tx2.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task2)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut c2_closed_code = None;
+        while let Some(msg) = out2_rx.recv().await {
+            if let Message::Close(Some(frame)) = msg {
+                c2_closed_code = Some(frame.code);
+            }
+        }
+        assert_eq!(c2_closed_code, Some(WS_CLOSE_TOKEN_EXPIRED));
+        assert_eq!(app.metrics()["active_sessions"], 0);
+        assert_eq!(app.metrics()["detached_sessions"], 1);
+        assert!(app.session_exists(&sid));
+
+        let foreign = app
+            .join(Some(sid.clone()), HashMap::new(), Some(bob), None)
+            .await
+            .unwrap_err();
+        assert_eq!(foreign.kind(), io::ErrorKind::PermissionDenied);
+
+        let (renewed_sid, resumed, _, _updates3) = app
+            .join(Some(sid.clone()), HashMap::new(), Some(alice), None)
+            .await
+            .unwrap();
+        assert_eq!(renewed_sid, sid);
+        assert!(resumed);
+    }
+
+    #[tokio::test]
+    async fn serve_io_already_expired_closes_without_sending_hello_or_forwarding_events() {
+        let (_child, mut worker_out, app) = spawn_echo_worker(ServerConfig {
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some("synthetic-already-expired-secret-0123456789".into()),
+            ..Default::default()
+        });
+        let alice = UserInfo {
+            authenticated: true,
+            id: "alice".into(),
+            email: "alice@example.invalid".into(),
+            name: "Alice".into(),
+            roles: vec!["viewer".into()],
+        };
+        let (sid, resumed, snap, updates) = app
+            .join(None, HashMap::new(), Some(alice.clone()), None)
+            .await
+            .unwrap();
+        let open_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+            .await
+            .unwrap();
+        assert_eq!(open_frame["type"], "open");
+
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        in_tx
+            .send(Ok(Message::Text(r#"{"k:cmd":"must_not_run"}"#.into())))
+            .unwrap();
+
+        let att = AttachedSession {
+            updates: Some(updates),
+            app: app.clone(),
+            sid: sid.clone(),
+            cleaned_up: false,
+            _conn_permit: None,
+        };
+        serve_io(
+            att,
+            resumed,
+            snap,
+            "trace-expired".into(),
+            ConnectionExpiry::Manual(rx),
+            TestSink(out_tx),
+            TestStream(in_rx),
+        )
+        .await;
+
+        let mut msgs = Vec::new();
+        while let Some(msg) = out_rx.recv().await {
+            msgs.push(msg);
+        }
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0] {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, WS_CLOSE_TOKEN_EXPIRED);
+                assert_eq!(&*frame.reason, "token expired");
+            }
+            other => panic!("expected token expired close frame, got {other:?}"),
+        }
+
+        // Open a second fresh session and prove the very next worker frame is its `open`, never `must_not_run`.
+        let (_sid2, _, _, _u2) = app
+            .join(None, HashMap::new(), Some(alice), None)
+            .await
+            .unwrap();
+        let next_frame = tokio::time::timeout(Duration::from_secs(2), read_worker_json(&mut worker_out))
+            .await
+            .unwrap();
+        assert_eq!(next_frame["type"], "open");
     }
 }

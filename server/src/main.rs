@@ -73,6 +73,7 @@ const KNOWN_PALIER_ENV_VARS: &[&str] = &[
     "PALIER_JWKS_FILE",
     "PALIER_JWT_AUDIENCE",
     "PALIER_JWT_ISSUER",
+    "PALIER_JWT_REQUIRE_EXP",
     "PALIER_JWT_SECRET",
     "PALIER_MAX_CONNECTIONS",
     "PALIER_MAX_SESSIONS",
@@ -191,6 +192,23 @@ where
     unknown
 }
 
+fn permissive_mode_warnings(config: &ServerConfig) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if config.auth_mode == AuthMode::None && !config.local_only {
+        warnings.push(
+            "PALIER_AUTH_MODE=none on a non-loopback address allows unauthenticated network access; \
+             set PALIER_AUTH_MODE=jwt or headers behind an authenticated proxy, or bind to 127.0.0.1.",
+        );
+    }
+    if config.auth_mode == AuthMode::Jwt && config.jwks.is_none() && !config.jwt_require_exp {
+        warnings.push(
+            "PALIER_AUTH_MODE=jwt with HS256 accepts tokens without an 'exp' claim \
+             (valid until PALIER_JWT_SECRET rotates); set PALIER_JWT_REQUIRE_EXP=1 to require expiration.",
+        );
+    }
+    warnings
+}
+
 fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>> {
     let max_sessions = env_usize_strict("PALIER_MAX_SESSIONS", 500, 1, 100_000)?;
     let max_connections = env_usize_strict("PALIER_MAX_CONNECTIONS", 2048, 1, 100_000)?;
@@ -223,6 +241,7 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let jwt_require_exp = env_bool_strict("PALIER_JWT_REQUIRE_EXP", false)?;
     let setting = |name| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
     let jwks = if let Some(path) = setting("PALIER_JWKS_FILE") {
         let keys: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -289,29 +308,35 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
         );
     }
 
+    let server = ServerConfig {
+        local_only,
+        max_sessions,
+        max_connections,
+        session_ttl,
+        export_idle,
+        ws_ping_interval,
+        cancel_on_disconnect,
+        run_timeout,
+        auth_mode,
+        jwt_secret,
+        jwks,
+        jwt_issuer: setting("PALIER_JWT_ISSUER"),
+        jwt_audience: setting("PALIER_JWT_AUDIENCE"),
+        jwt_require_exp,
+        metrics_token: setting("PALIER_METRICS_TOKEN"),
+        base_path,
+        frame_ancestors,
+        trusted_proxies,
+        proxy_secret,
+        rate_limit_rps,
+        shutdown_grace,
+    };
+    for warning in permissive_mode_warnings(&server) {
+        eprintln!("palier: warning: {warning}");
+    }
+
     Ok(StartupConfig {
-        server: ServerConfig {
-            local_only,
-            max_sessions,
-            max_connections,
-            session_ttl,
-            export_idle,
-            ws_ping_interval,
-            cancel_on_disconnect,
-            run_timeout,
-            auth_mode,
-            jwt_secret,
-            jwks,
-            jwt_issuer: setting("PALIER_JWT_ISSUER"),
-            jwt_audience: setting("PALIER_JWT_AUDIENCE"),
-            metrics_token: setting("PALIER_METRICS_TOKEN"),
-            base_path,
-            frame_ancestors,
-            trusted_proxies,
-            proxy_secret,
-            rate_limit_rps,
-            shutdown_grace,
-        },
+        server,
         worker_count,
         worker_checkpoint,
     })
@@ -597,11 +622,62 @@ mod tests {
         let found = find_unknown_palier_vars([
             "PATH".to_owned(),
             "PALIER_MAX_SESSIONS".to_owned(),
+            "PALIER_JWT_REQUIRE_EXP".to_owned(),
             "PALIER_MAX_SESSION".to_owned(),
             "PALIER_APP_DSN".to_owned(),
             "PALIER_ISOLATED_CHILD".to_owned(),
             "PALIER_MAX_SESSION".to_owned(),
         ]);
         assert_eq!(found, vec!["PALIER_APP_DSN".to_owned(), "PALIER_MAX_SESSION".to_owned()]);
+    }
+
+    #[test]
+    fn permissive_mode_warnings_cover_exposed_none_and_hs256_without_require_exp() {
+        // Loopback none stays quiet.
+        let local_none = ServerConfig { local_only: true, auth_mode: AuthMode::None, ..Default::default() };
+        assert!(permissive_mode_warnings(&local_none).is_empty());
+
+        // Non-loopback none warns explicitly without leaking secrets.
+        let exposed_none = ServerConfig { local_only: false, auth_mode: AuthMode::None, ..Default::default() };
+        let w_none = permissive_mode_warnings(&exposed_none);
+        assert_eq!(w_none.len(), 1);
+        assert!(w_none[0].contains("PALIER_AUTH_MODE=none") && w_none[0].contains("non-loopback"));
+
+        // HS256 without PALIER_JWT_REQUIRE_EXP warns without exposing the secret value.
+        let secret = "synthetic-hs256-secret-never-logged";
+        let hs_default = ServerConfig {
+            local_only: false,
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some(secret.into()),
+            jwt_require_exp: false,
+            ..Default::default()
+        };
+        let w_hs = permissive_mode_warnings(&hs_default);
+        assert_eq!(w_hs.len(), 1);
+        assert!(w_hs[0].contains("HS256") && w_hs[0].contains("PALIER_JWT_REQUIRE_EXP=1"));
+        assert!(!w_hs[0].contains(secret));
+
+        // HS256 with PALIER_JWT_REQUIRE_EXP=1 stays quiet.
+        let hs_strict = ServerConfig { jwt_require_exp: true, ..hs_default };
+        assert!(permissive_mode_warnings(&hs_strict).is_empty());
+
+        // RS256 / JWKS always requires exp and emits no HS256 warning.
+        let rs_cfg = ServerConfig {
+            local_only: false,
+            auth_mode: AuthMode::Jwt,
+            jwks: Some(serde_json::json!({"keys": [{"kty": "RSA", "kid": "k1"}]})),
+            jwt_require_exp: false,
+            ..Default::default()
+        };
+        assert!(permissive_mode_warnings(&rs_cfg).is_empty());
+
+        // Headers mode on non-loopback with trusted proxy/secret emits no permissive warning.
+        let hdr_cfg = ServerConfig {
+            local_only: false,
+            auth_mode: AuthMode::Headers,
+            proxy_secret: Some("synthetic-proxy-secret".into()),
+            ..Default::default()
+        };
+        assert!(permissive_mode_warnings(&hdr_cfg).is_empty());
     }
 }

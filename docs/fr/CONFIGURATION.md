@@ -16,6 +16,7 @@ Palier valide ses réglages d’exécution dès le démarrage dans la CLI (`pali
   - Texte non entier, flottant (pour un paramètre entier) ou valeur hors bornes : refus au démarrage.
 - **Priorité de la CLI** : les options explicites de `palier run` (`--workers`, `--run-timeout`, `--isolate-sessions`, `--cancel-grace-ms`, `--inspect`) prennent le pas sur les variables d’environnement correspondantes.
 - **Variables `PALIER_*` inconnues** : Palier émet un avertissement sur `stderr` citant **uniquement les noms** (jamais les valeurs) sans bloquer le démarrage. Les variables privées d’une application (comme une cible `dsn_env`) restent donc autorisées. Les valeurs sensibles (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, ou toute variable inconnue) ne sont jamais journalisées.
+- **Avertissements de modes permissifs** : Palier journalise au démarrage un avertissement explicite sur `stderr` (sans aucun secret ni jeton) lorsque `PALIER_AUTH_MODE=none` écoute hors boucle locale (y compris avec la commande par défaut du `Dockerfile` sur `0.0.0.0`), ou lorsque `PALIER_AUTH_MODE=jwt` utilise HS256 (`PALIER_JWT_SECRET`) sans `PALIER_JWT_REQUIRE_EXP=1`.
 
 ## Politique de délai d’exécution et d’isolation
 
@@ -77,6 +78,7 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 | `PALIER_JWKS_FILE` | chemin JSON JWKS non vide | absent | Clés publiques RSA locales pour le mode `jwt` RS256 |
 | `PALIER_JWT_ISSUER` | chaîne | absent | Émetteur JWT (`iss`) attendu |
 | `PALIER_JWT_AUDIENCE` | chaîne | absent | Destinataire JWT (`aud`) attendu |
+| `PALIER_JWT_REQUIRE_EXP` | booléen | `false` | Exiger une revendication `exp` sur les JWT HS256 (RS256/JWKS exige toujours `exp`) |
 | `PALIER_METRICS_TOKEN` | chaîne opaque (sensible) | absent | Jeton Bearer exigé sur `/metrics` lorsqu’il est défini |
 
 ### Surcharge de binaire et variables internes

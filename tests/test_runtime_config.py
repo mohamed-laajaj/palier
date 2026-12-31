@@ -188,6 +188,7 @@ def test_cli_run_warns_on_unknown_palier_var_without_blocking_or_leaking_value(
 @pytest.mark.parametrize(("config", "expected"), [
     ({"PALIER_WATCH": "enabled"}, "invalid PALIER_WATCH"),
     ({"PALIER_ISOLATE_SESSIONS": "disabled"}, "invalid PALIER_ISOLATE_SESSIONS"),
+    ({"PALIER_JWT_REQUIRE_EXP": "enabled"}, "invalid PALIER_JWT_REQUIRE_EXP"),
     ({"PALIER_CANCEL_GRACE_MS": "60001"}, "invalid PALIER_CANCEL_GRACE_MS"),
     ({"PALIER_RESULT_MAX_BYTES": "0"}, "invalid PALIER_RESULT_MAX_BYTES"),
     ({"PALIER_RUN_TIMEOUT_S": "5", "PALIER_ISOLATE_SESSIONS": "0"}, "conflicting configuration"),

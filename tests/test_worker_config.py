@@ -85,6 +85,7 @@ def test_env_bool_uses_default_when_unset_or_blank() -> None:
         ("PALIER_RUN_TIMEOUT_S", str(2**64)),
         ("PALIER_RESULT_MAX_BYTES", str(2**64)),
         ("PALIER_AUTH_MODE", "oauth"),
+        ("PALIER_JWT_REQUIRE_EXP", "enabled"),
     ],
 )
 def test_validate_runtime_env_rejects_every_invalid_setting(name: str, bad: str) -> None:
@@ -100,6 +101,7 @@ def test_empty_values_use_defaults_in_runtime_and_spool(tmp_path: Path, monkeypa
             "PALIER_CANCEL_GRACE_MS": "   ",
             "PALIER_ISOLATE_SESSIONS": "",
             "PALIER_RUN_TIMEOUT_S": "",
+            "PALIER_JWT_REQUIRE_EXP": "",
         }
     )
     assert isolated is False

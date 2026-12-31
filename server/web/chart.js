@@ -625,8 +625,13 @@ function itemName(props, i) {
   if (props.mark !== "histogram") return label(props.x[i], props);
   const a = props.edges[i], b = props.edges[i + 1];
   if (a === b) return fmt(a, props.bin_style);
-  const interval = v => props.bin_style.format ? fmt(v, props.bin_style) : number(v, 10) + (props.bin_style.unit ? " " + props.bin_style.unit : "");
-  return "[" + interval(a) + " ; " + interval(b) + (i === props.x.length - 1 ? "]" : "[");
+  const step = Math.abs(props.edges.at(-1) - props.edges[0]) / props.x.length;
+  const digits = Math.max(2, Math.min(10, 1 - Math.floor(Math.log10(step))));
+  const interval = v => props.bin_style.format ? fmt(v, props.bin_style)
+    : number(v, digits) + (props.bin_style.unit ? "\u00a0" + props.bin_style.unit : "");
+  const left = interval(a), right = interval(b);
+  if (left === right) return props.x[i];
+  return "[" + left + " ; " + right + (i === props.x.length - 1 ? "]" : "[");
 }
 
 const grains = new WeakMap(); // read once per chart, not once per label

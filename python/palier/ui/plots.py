@@ -381,7 +381,13 @@ def histogram(
         keys = [(edges[i], edges[i + 1], i == len(counts) - 1) for i in range(len(counts))]
         # Shorten display tails only when boundaries remain distinguishable.
         # The numeric edges and selection keys above stay exact.
-        names = [f"{edge:.12g}" for edge in edges]
+        step = abs(edges[-1] - edges[0]) / len(counts) if counts else 0
+        digits = max(2, min(10, 1 - math.floor(math.log10(step)))) if 0 < step < math.inf else 2
+        names = [
+            str(edge) if isinstance(edge, int) or 0 < abs(edge) < 10**-digits
+            else f"{edge:.{digits}f}".rstrip("0").rstrip(".")
+            for edge in edges
+        ]
         if len(set(names)) != len(set(edges)):
             names = [str(edge) for edge in edges]
         labels = [f"[{names[i]} ; {names[i + 1]}{']' if last else '['}" for i, (_, _, last) in enumerate(keys)]

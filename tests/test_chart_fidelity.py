@@ -24,6 +24,22 @@ def test_native_decimation_is_signalled_and_extrema_retained():
     assert {-70, 50} <= set(payload["series"][0]["values"])
 
 
+def test_live_histogram_shortens_repeating_labels_without_changing_edges(mount):
+    _, ops = mount("""
+        import palier as p
+        p.histogram([{"v": -100}, {"v": 700}, {"v": 120}], x="v", bins=3, format="EUR", key="eur")
+        p.histogram([{"v": 0.1}, {"v": 9.99}], x="v", bins=3, key="raw")
+        p.histogram([{"v": 1.0}, {"v": 1.000000000003}], x="v", bins=3, key="close")
+    """)
+    charts = {op["id"]: op["props"] for op in ops if op.get("kind") == "chart"}
+    eur = charts["k:eur"]
+    assert eur["x"] == ["[-100 ; 166.67[", "[166.67 ; 433.33[", "[433.33 ; 700]"]
+    assert eur["edges"] == [-100, -100 + 800 / 3, -100 + 1600 / 3, 700]
+    assert charts["k:raw"]["x"][0] == "[0.1 ; 3.4["
+    close = charts["k:close"]
+    assert len({label.split(" ; ")[0] for label in close["x"]}) == 3
+
+
 def test_export_histogram_formats_edges_without_raw_float_tails(tmp_path: Path):
     source = """import palier as p
 p.histogram([{"v": -100.0}, {"v": 700.0}, {"v": 120.0}], x="v", bins=3, format="EUR", title="Eur")

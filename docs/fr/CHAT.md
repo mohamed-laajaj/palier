@@ -455,6 +455,8 @@ modifient la révision du dashboard ou le contenu transmis dans `turn.messages`.
 
 ## Proposer une action
 
+La proposition fige ses arguments, pas les lectures effectuées plus tard par la commande. Si le lecteur change de formule entre le devis et sa confirmation, une requête peut désormais viser une autre formule. Transmettez la référence et la version du devis dans les arguments, puis vérifiez-les à la source avant de débiter. Refusez la confirmation en cas de divergence.
+
 Le gestionnaire propose, **le lecteur décide**. Déclarez une commande sur le
 dashboard, hors des blocs de réponse. Utilisez `return turn.propose(...)` pour
 une carte seule ou `yield` pour la placer entre deux passages de la réponse.

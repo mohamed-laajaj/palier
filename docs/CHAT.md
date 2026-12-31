@@ -77,6 +77,8 @@ Use `turn.status` for transient progress. `turn.source("Sales", detail="March", 
 
 ## Propose a change
 
+A proposal freezes its arguments, not the reads performed later by the command. If the reader changes plans between a quote and confirmation, a query may now describe another plan. Pass the quote ID and version as arguments, then revalidate them at the source before charging. Refuse confirmation on mismatch.
+
 ```python
 import palier as p
 

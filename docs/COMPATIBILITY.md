@@ -31,6 +31,8 @@ CI also checks [floor and current profiles](DEPENDENCIES.md) on Linux.
 
 The package ships inline type hints (`py.typed`). A local dataset's `distinct(column)` returns a list for static data and inside a derived calculation, but a `Derived` for reactive data outside that calculation. SQL warehouses return a `Derived`. Pass either result directly to `p.select`. For a one-time read outside a calculation, narrow the type first: `values = result.peek() if isinstance(result, p.Derived) else result`. Wait for the result before using `peek()`: an SQL query may still be pending. Pass the derived value to a widget instead of taking a snapshot at mount.
 
+An untyped input such as a PyArrow table inferred as `Any` or `Unknown` can make overload resolution for `p.data` miss a downstream keyword typo. For an untyped in-memory input, pass it through a function parameter annotated as `object` before calling `p.data`.
+
 ### Platforms
 
 - Binary wheels: macOS on Apple silicon, Windows x86-64, Linux x86-64 (`manylinux_2_28`, glibc 2.28 or newer).

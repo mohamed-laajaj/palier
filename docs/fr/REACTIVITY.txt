@@ -270,6 +270,12 @@ Exemple sans service externe :
   des arguments nommés. Le partage d’un appel en cours et le cache concernent un même programme
   dans un même worker, jamais plusieurs processus. Les résultats partagés
   doivent être copiables. Le cache est borné à 256 entrées et 64 Mio estimés.
+  Le poids est estimé, pas mesuré dans le processus. Un objet métier opaque
+  peut masquer un grand tableau. Évitez de cacher ces enveloppes ; renvoyez
+  plutôt les tableaux directement et bornez aussi la mémoire du worker.
+  Une projection inputs= callable peut relire la source même si sa sortie
+  est identique. Pour un paramètre scalaire pur, utilisez une dérivée nommée
+  et demandez explicitement refresh() pour obtenir une nouvelle lecture.
   Si une fonction imbriquée capture un client, un avertissement signale
   que le partage exige la même instance. Pour des clients recréés mais
   strictement équivalents, cache_key="catalogue:v1" remplace l’identité de

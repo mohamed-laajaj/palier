@@ -31,6 +31,8 @@ La CI vérifie aussi un [profil minimal et un profil courant](DEPENDENCIES.md) s
 
 Le paquet fournit ses annotations de types (`py.typed`). Sur un jeu local, `distinct(column)` renvoie une liste pour des données statiques ou dans un calcul dérivé, et un `Derived` pour des données réactives hors de ce calcul. Un entrepôt SQL renvoie un `Derived`. Passez directement le résultat à `p.select`. Pour une lecture ponctuelle hors calcul, distinguez les deux cas : `values = result.peek() if isinstance(result, p.Derived) else result`. Attendez que le résultat soit disponible avant d’appeler `peek()` : la requête SQL peut encore être en cours. Au montage, passez la valeur dérivée au widget plutôt que de la lire une fois.
 
+Si le fournisseur de données renvoie `Any` ou `Unknown` (par exemple une table PyArrow sans annotations), la résolution des surcharges de `p.data` peut masquer une faute de paramètre en aval. Pour une entrée en mémoire non typée, acceptez-la dans une fonction dont le paramètre est annoté `object` avant d’appeler `p.data`.
+
 ### Plateformes
 
 - Paquets binaires : macOS sur Apple silicon, Windows x86-64, Linux x86-64 (`manylinux_2_28`, glibc 2.28 ou plus récente).

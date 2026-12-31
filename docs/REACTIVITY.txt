@@ -341,6 +341,12 @@ snapshots. Query state exposes loading, stale, error and refresh(). ttl
 permits reuse; stale_while_revalidate keeps the prior result during refresh.
 The default scope is session. User scope requires trusted identity. Global
 sharing is public. Reuse a cache_key only for truly equivalent clients.
+The cache weight is an estimate, not a process memory limit. A custom
+wrapper can hide a large array. Avoid caching such wrappers: return arrays
+directly and set a worker memory limit too. A callable inputs= projection
+can re-read the source even when its output is unchanged. For a pure scalar
+parameter, use a named derived signal and refresh() explicitly for a new read.
+
 Shared caches and in-flight deduplication live inside one Python worker
 process, never across --workers > 1 or --isolate-sessions. An input whose
 class is declared in the app script is identified by the class object: its

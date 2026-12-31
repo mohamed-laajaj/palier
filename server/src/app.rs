@@ -34,6 +34,23 @@ const LOCAL_ANON_CONTEXT_KEY: &[u8] = b"palier:replay-context-key:v1:none-local"
 const JWT_HS256_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context-key:v1:jwt-hs256";
 const HEADERS_SECRET_CONTEXT_DOMAIN: &[u8] = b"palier:replay-context-key:v1:headers-proxy-secret";
 
+/// Portable CAS update loop compatible with both Rust 1.95 (no `try_update`) and Rust 1.101+ (deprecated `fetch_update`).
+fn atomic_try_update(
+    atom: &AtomicUsize,
+    set_order: Ordering,
+    fetch_order: Ordering,
+    mut f: impl FnMut(usize) -> Option<usize>,
+) -> Result<usize, usize> {
+    let mut prev = atom.load(fetch_order);
+    while let Some(next) = f(prev) {
+        match atom.compare_exchange_weak(prev, next, set_order, fetch_order) {
+            Ok(old) => return Ok(old),
+            Err(actual) => prev = actual,
+        }
+    }
+    Err(prev)
+}
+
 fn derive_context_key(domain: &[u8], secret: &[u8]) -> hmac::Key {
     let kdf = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let derived = hmac::sign(&kdf, domain);
@@ -647,7 +664,7 @@ impl App {
 
     fn decrement_worker_load(&self, idx: usize) {
         if let Some(counter) = self.worker_loads.get(idx) {
-            let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let _ = atomic_try_update(counter, Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_sub(1))
             });
         }
@@ -655,7 +672,8 @@ impl App {
 
     fn release_global_upload(&self, bytes: usize) {
         if bytes > 0 {
-            let _ = self.global_upload_bytes.fetch_update(
+            let _ = atomic_try_update(
+                &self.global_upload_bytes,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |cur| Some(cur.saturating_sub(bytes)),
@@ -1293,13 +1311,16 @@ impl App {
         };
         // Atomically check and advance global_upload_bytes via CAS loop so concurrent
         // streams can never collectively exceed MAX_GLOBAL_UPLOAD_BYTES.
-        let global_ok = self
-            .global_upload_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let global_ok = atomic_try_update(
+            &self.global_upload_bytes,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |cur| {
                 cur.checked_add(bytes)
                     .filter(|&next| next <= MAX_GLOBAL_UPLOAD_BYTES)
-            })
-            .is_ok();
+            },
+        )
+        .is_ok();
         if !global_ok {
             return UploadResult::QuotaExceeded;
         }
@@ -1352,13 +1373,16 @@ impl App {
                 return Ok(UploadResult::NotFound);
             };
             if extra > 0 {
-                let global_ok = self
-                    .global_upload_bytes
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let global_ok = atomic_try_update(
+                    &self.global_upload_bytes,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| {
                         cur.checked_add(extra)
                             .filter(|&next| next <= MAX_GLOBAL_UPLOAD_BYTES)
-                    })
-                    .is_ok();
+                    },
+                )
+                .is_ok();
                 if !global_ok || !session.try_reserve_upload(extra, MAX_SESSION_UPLOAD_BYTES) {
                     if global_ok {
                         self.release_global_upload(extra);

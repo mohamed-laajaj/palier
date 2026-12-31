@@ -251,8 +251,8 @@ impl Table {
             return Err(invalid());
         }
         let mut positions = Vec::with_capacity(bytes.len() / 4);
-        for raw in bytes.chunks_exact(4) {
-            let i = u32::from_le_bytes(raw.try_into().unwrap());
+        for raw in bytes.as_chunks::<4>().0 {
+            let i = u32::from_le_bytes(*raw);
             if i as usize >= self.batch.num_rows()
                 || positions.last().is_some_and(|last| *last >= i)
             {

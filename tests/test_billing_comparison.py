@@ -68,7 +68,7 @@ def test_missing_month_is_neither_a_zero_rate_nor_the_national_total(demo):
 
 
 def test_drill_down_restore_and_remove_a_view(mount, demo):
-    app, ops = mount((EXAMPLES / "billing_comparison.py").read_text())
+    app, ops = mount((EXAMPLES / "billing_comparison.py").read_text(encoding="utf-8"))
 
     def latest(name):
         return next(o["props"] for o in reversed(ops) if o.get("id") == "k:" + name and o["op"] == "set")
@@ -129,7 +129,7 @@ def test_drill_down_restore_and_remove_a_view(mount, demo):
 
 
 def test_an_absent_day_stays_empty_even_after_navigation(mount, demo):
-    app, ops = mount((EXAMPLES / "billing_comparison.py").read_text())
+    app, ops = mount((EXAMPLES / "billing_comparison.py").read_text(encoding="utf-8"))
 
     def read(key):
         return next(o["props"] for o in reversed(ops) if o.get("id") == "k:" + key and o["op"] == "set")
@@ -149,7 +149,7 @@ def test_an_absent_day_stays_empty_even_after_navigation(mount, demo):
 
 
 def test_swapped_periods_and_personal_views_are_session_local(mount, demo):
-    source = (EXAMPLES / "billing_comparison.py").read_text()
+    source = (EXAMPLES / "billing_comparison.py").read_text(encoding="utf-8")
     app, ops = mount(source)
     app.settle()
 

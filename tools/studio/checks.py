@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import csv
+import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import sys
+from collections import defaultdict
 from pathlib import Path
 from urllib.parse import unquote
 
 from palier.config import load_project
 from palier.export import export_script_to_html
-from playwright.sync_api import expect
+
+try:
+    from playwright.sync_api import expect
+except ImportError:  # pragma: no cover - Playwright is optional outside browser jobs
+    expect = None
 
 from tools.native.browser import client, layout, serve
 from tools.native.check_wheel import serve as serve_cli
@@ -61,7 +70,7 @@ def locales(browser, folder):
         ("en", "fr", "fr"),
     ):
         if project:
-            config.write_text(f'[ui]\nlocale = "{project}"\n')
+            config.write_text(f'[ui]\nlocale = "{project}"\n', encoding="utf-8")
         page_call = f'p.page(locale="{override}")\n' if override else ""
         script.write_text(SCRIPT.replace("p.metric", page_call + "p.metric", 1), encoding="utf-8")
         with serve(script) as url, client(browser, url) as page:
@@ -148,6 +157,299 @@ def studio(browser, folder):
     return {"offline": True, "import": True, "save": True, "restore": True, "languages": ["en", "fr"]}
 
 
+_PATH_SEGMENT_RE = re.compile(r"[ML]\s*(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)")
+
+
+def retail_ground_truth(csv_path: Path, *, month: str = "November", city: str = "Lyon") -> dict:
+    """Compute independent CSV ground truth for examples/reactive/retail.py."""
+    with csv_path.open(encoding="utf-8", newline="") as handle:
+        rows = [row for row in csv.DictReader(handle) if row["month"] == month]
+    if not rows:
+        raise ValueError(f"No rows for month={month!r} in {csv_path}")
+    revenue = sum(float(row["revenue"]) for row in rows)
+    orders = sum(int(row["orders"]) for row in rows)
+    items = sum(int(row["items"]) for row in rows)
+    by_day: dict[int, float] = defaultdict(float)
+    city_by_day: dict[int, float] = defaultdict(float)
+    city_rows = 0
+    for row in rows:
+        day = int(row["day"])
+        amount = float(row["revenue"])
+        by_day[day] += amount
+        if row["city"] == city:
+            city_rows += 1
+            city_by_day[day] += amount
+    daily_x = sorted(by_day)
+    daily_revenue = [round(by_day[day], 6) for day in daily_x]
+    city_daily_revenue = [round(city_by_day.get(day, 0.0), 6) for day in daily_x]
+    avg = revenue / orders if orders else 0.0
+    return {
+        "month": month,
+        "city": city,
+        "total_rows": len(rows),
+        "city_rows": city_rows,
+        "metrics": [f"{revenue:,.2f} €", f"{orders:,}", f"{items:,}", f"{avg:,.2f} €"],
+        "daily_x": daily_x,
+        "daily_revenue": daily_revenue,
+        "city_daily_revenue": city_daily_revenue,
+    }
+
+
+def parse_svg_line_path(d: str) -> list[tuple[float, float]]:
+    """Parse an SVG polyline path (M/L coordinates) strictly."""
+    if not isinstance(d, str) or not d.strip():
+        raise ValueError("Empty SVG line path")
+    compact = re.sub(r"\s+", "", d)
+    points: list[tuple[float, float]] = []
+    pos = 0
+    for match in _PATH_SEGMENT_RE.finditer(compact):
+        if match.start() != pos:
+            raise ValueError(f"Unexpected SVG path command near {compact[pos:pos + 16]!r}")
+        x, y = float(match.group(1)), float(match.group(2))
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError(f"Non-finite SVG coordinate in {d!r}")
+        points.append((x, y))
+        pos = match.end()
+    if pos != len(compact) or not points:
+        raise ValueError(f"Unparsed trailing SVG path data: {compact[pos:]!r}")
+    return points
+
+
+def parse_formatted_number(text: str) -> float:
+    """Parse a locale-formatted chart tick or table number into a float."""
+    cleaned = text.strip().replace("\u2212", "-")
+    for token in ("€", "$", "£", "\u00a0", "\u202f", " "):
+        cleaned = cleaned.replace(token, "")
+    scale = 1.0
+    if cleaned.endswith(("K", "k")):
+        scale, cleaned = 1e3, cleaned[:-1]
+    elif cleaned.endswith("M"):
+        scale, cleaned = 1e6, cleaned[:-1]
+    elif cleaned.endswith("B"):
+        scale, cleaned = 1e9, cleaned[:-1]
+    if "," in cleaned and "." in cleaned:
+        cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        parts = cleaned.split(",")
+        if all(len(p) == 3 for p in parts[1:]):
+            cleaned = "".join(parts)
+        else:
+            cleaned = cleaned.replace(",", ".")
+    return float(cleaned) * scale
+
+
+def decode_svg_series(d: str, y_ticks: list[dict]) -> tuple[list[float], float]:
+    """Invert SVG path y-coordinates back to data values using rendered y-axis ticks.
+
+    Returns (decoded_values, value_per_pixel).
+    """
+    points = parse_svg_line_path(d)
+    calibrated: list[tuple[float, float]] = []
+    for tick in y_ticks:
+        text = tick.get("text")
+        y_px = tick.get("y")
+        if text is None or y_px is None:
+            continue
+        calibrated.append((parse_formatted_number(str(text)), float(y_px)))
+    if len(calibrated) < 2:
+        raise ValueError(f"Need at least two y-axis ticks to decode curve, got {y_ticks!r}")
+    calibrated.sort(key=lambda item: item[0])
+    low_val, low_y = calibrated[0]
+    high_val, high_y = calibrated[-1]
+    if high_val <= low_val or low_y <= high_y:
+        raise ValueError(f"Invalid y-axis calibration: {calibrated!r}")
+    span_val = high_val - low_val
+    span_px = low_y - high_y
+    decoded = [low_val + (low_y - py) / span_px * span_val for _, py in points]
+    return decoded, span_val / span_px
+
+
+def assert_retail_curve_contract(
+    before: dict,
+    after: dict,
+    *,
+    expected_daily: list[float],
+    expected_metrics: list[str],
+    actual_metrics: list[str],
+    expected_days: list[int] | None = None,
+    ws_daily_x: list[int] | None = None,
+    ws_daily_values: list[float] | None = None,
+    ws_post_select_frames: list[dict] | None = None,
+    daily_chart_id: str | None = None,
+    metric_ids: set[str] | None = None,
+    data_table_rows: list[list[str]] | None = None,
+) -> None:
+    """Verify business data, non-invalidation, and stable geometry without brittle raw-d coupling."""
+    if actual_metrics != expected_metrics:
+        raise AssertionError(f"KPIs diverged from CSV ground truth: got {actual_metrics!r}, expected {expected_metrics!r}")
+
+    for label_name, state in (("before", before), ("after", after)):
+        svg_w = int(state["svg_width"])
+        plot_w = int(state["plot_width"])
+        if svg_w <= 0 or plot_w <= 0 or svg_w != plot_w:
+            raise AssertionError(
+                f"Unsettled SVG geometry ({label_name}): svg_width={svg_w}, plot_width={plot_w}"
+            )
+
+    if ws_daily_x is not None and expected_days is not None and [int(x) for x in ws_daily_x] != expected_days:
+        raise AssertionError(f"Daily chart x-axis mismatch: {ws_daily_x!r} != {expected_days!r}")
+    if ws_daily_values is not None and (
+        len(ws_daily_values) != len(expected_daily)
+        or any(abs(float(a) - b) > 1e-6 for a, b in zip(ws_daily_values, expected_daily))
+    ):
+        raise AssertionError(
+            f"Daily chart server series mismatch: got {ws_daily_values!r}, expected {expected_daily!r}"
+        )
+
+    if ws_post_select_frames is not None:
+        if daily_chart_id is not None:
+            line_updates = [
+                f for f in ws_post_select_frames
+                if f.get("op") in ("set", "del") and f.get("id") == daily_chart_id
+            ]
+            if line_updates:
+                raise AssertionError(f"Daily line chart {daily_chart_id} was invalidated on city selection")
+        if metric_ids:
+            metric_updates = [
+                f for f in ws_post_select_frames
+                if f.get("op") in ("set", "del") and f.get("id") in metric_ids
+            ]
+            if metric_updates:
+                raise AssertionError(f"KPI metrics were invalidated on city selection: {metric_updates!r}")
+        kinds_updated = {f.get("kind") for f in ws_post_select_frames if f.get("op") == "set"}
+        if "dataframe" not in kinds_updated or "chart" not in kinds_updated:
+            raise AssertionError(f"Expected bar chart and dataframe updates on city selection, got {kinds_updated!r}")
+
+    if data_table_rows is not None:
+        if len(data_table_rows) != len(expected_daily):
+            raise AssertionError(
+                f"Chart data table row count mismatch: {len(data_table_rows)} != {len(expected_daily)}"
+            )
+        days = expected_days if expected_days is not None else list(range(1, len(expected_daily) + 1))
+        for idx, (row, exp_day, exp_val) in enumerate(zip(data_table_rows, days, expected_daily)):
+            if len(row) < 2:
+                raise AssertionError(f"Malformed chart data table row {idx}: {row!r}")
+            got_day = round(parse_formatted_number(row[0]))
+            got_val = parse_formatted_number(row[1])
+            if got_day != exp_day or abs(got_val - exp_val) > 1e-2:
+                raise AssertionError(
+                    f"Chart data table diverged at index {idx}: got ({got_day}, {got_val}), expected ({exp_day}, {exp_val})"
+                )
+
+    before_pts = parse_svg_line_path(before["d"])
+    after_pts = parse_svg_line_path(after["d"])
+    if len(before_pts) != len(expected_daily) or len(after_pts) != len(expected_daily):
+        raise AssertionError(
+            f"Plotted point count mismatch: before={len(before_pts)}, after={len(after_pts)}, expected={len(expected_daily)}"
+        )
+
+    for label_name, state in (("before", before), ("after", after)):
+        decoded, val_per_px = decode_svg_series(state["d"], state["y_ticks"])
+        # SVG coordinates are rounded to 0.1px in chart.js; allow 0.25px quantization margin.
+        tol = max(1.0, val_per_px * 0.25)
+        for idx, (got_v, exp_v) in enumerate(zip(decoded, expected_daily)):
+            if abs(got_v - exp_v) > tol:
+                raise AssertionError(
+                    f"Rendered SVG curve ({label_name}) diverged at point {idx}: "
+                    f"decoded={got_v:.2f}, expected={exp_v:.2f}, tol={tol:.2f}"
+                )
+
+    # Compare normalized horizontal layout and raw y-coordinates (width-invariant).
+    def norm_x(pts: list[tuple[float, float]]) -> list[float]:
+        lo, hi = pts[0][0], pts[-1][0]
+        span = hi - lo
+        if span <= 0:
+            raise AssertionError(f"Degenerate horizontal SVG span: {lo}..{hi}")
+        return [(x - lo) / span for x, _ in pts]
+
+    for idx, (xb, xa, (_, yb), (_, ya)) in enumerate(zip(norm_x(before_pts), norm_x(after_pts), before_pts, after_pts)):
+        if abs(xb - xa) > 1e-2:
+            raise AssertionError(f"Normalized x-coordinate shifted at point {idx}: {xb:.4f} vs {xa:.4f}")
+        if abs(yb - ya) > 0.15:
+            raise AssertionError(f"Rendered y-coordinate shifted at point {idx}: {yb:.2f} vs {ya:.2f}")
+
+    # At identical stabilized SVG width and viewBox, the exact SVG path must remain unchanged.
+    if (
+        int(before["svg_width"]) == int(after["svg_width"])
+        and before.get("view_box") == after.get("view_box")
+        and after["d"] != before["d"]
+    ):
+        raise AssertionError(
+            f"SVG path drifted at identical width ({before['svg_width']}px): {after['d']!r} != {before['d']!r}"
+        )
+
+
+def _wait_stable_line(page, *, chart_selector: str = '.chart[data-mark="line"]') -> dict:
+    """Wait until fonts, sibling layout marks, and SVG width match plot.clientWidth stably."""
+    page.wait_for_function(
+        """sel => {
+            if (document.fonts.status !== 'loaded') return false;
+            const fig = document.querySelector(sel);
+            if (!fig) return false;
+            const analysis = fig.closest('.pal-analysis');
+            if (analysis && [...analysis.querySelectorAll(':scope > .chart')].some(c => !c.dataset.mark)) {
+                return false;
+            }
+            const svg = fig.querySelector('svg');
+            const plot = fig.querySelector('.plot');
+            const path = fig.querySelector('path.line');
+            const ticks = fig.querySelectorAll('.grid-layer g');
+            if (!svg || !plot || !path || ticks.length < 2) return false;
+            const svgW = Number(svg.getAttribute('width'));
+            return svgW > 0 && plot.clientWidth > 0 && svgW === plot.clientWidth && Boolean(path.getAttribute('d'));
+        }""",
+        arg=chart_selector,
+    )
+    return page.locator(chart_selector).first.evaluate(
+        """async fig => {
+            await document.fonts.ready;
+            const snapshot = () => {
+                const svg = fig.querySelector('svg');
+                const plot = fig.querySelector('.plot');
+                const path = fig.querySelector('path.line');
+                const y_ticks = [...fig.querySelectorAll('.grid-layer g')].map(g => ({
+                    text: g.querySelector('text')?.textContent ?? '',
+                    y: Number(g.querySelector('line')?.getAttribute('y1')),
+                }));
+                return {
+                    d: path?.getAttribute('d') ?? '',
+                    svg_width: Number(svg?.getAttribute('width') ?? 0),
+                    plot_width: plot?.clientWidth ?? 0,
+                    view_box: svg?.getAttribute('viewBox') ?? '',
+                    y_ticks,
+                };
+            };
+            let prev = snapshot();
+            let stable = 0;
+            for (let i = 0; i < 24; i++) {
+                await new Promise(resolve => requestAnimationFrame(resolve));
+                const cur = snapshot();
+                const settled = cur.svg_width > 0 && cur.svg_width === cur.plot_width
+                    && cur.d === prev.d && cur.svg_width === prev.svg_width;
+                stable = settled ? stable + 1 : 0;
+                prev = cur;
+                if (stable >= 2) return cur;
+            }
+            return prev;
+        }"""
+    )
+
+
+def _read_chart_data_table(page, *, chart_selector: str = '.chart[data-mark="line"]') -> list[list[str]]:
+    """Toggle a chart's built-in accessible Data view, read its rows, and switch back."""
+    fig = page.locator(chart_selector).first
+    toggle = fig.locator(".chart-bar button.quiet")
+    toggle.click()
+    rows = fig.locator(".chart-data tbody tr")
+    expect(rows.first).to_be_visible()
+    values = rows.evaluate_all(
+        "trs => trs.map(tr => [...tr.querySelectorAll('th,td')].map(el => el.textContent.trim()))"
+    )
+    toggle.click()
+    expect(fig.locator("svg path.line")).to_be_visible()
+    return values
+
+
 def examples(browser, folder):
     """Focus on the interactions a static mount or an aggregate check cannot see."""
     folder.mkdir()
@@ -155,12 +457,38 @@ def examples(browser, folder):
         if path.suffix in (".py", ".csv"):
             shutil.copyfile(path, folder / path.name)
     config = folder / "palier.toml"
-    with serve(folder / "retail.py") as url, client(browser, url) as page:
+    truth = retail_ground_truth(folder / "retail.csv")
+    ws_events: list[dict] = []
+
+    def record_frame(raw):
+        if isinstance(raw, str):
+            ws_events.append(json.loads(raw))
+
+    with serve(folder / "retail.py") as url, client(browser, url, on_frame=record_frame) as page:
         grid = page.locator(".scroller")
-        expect(grid).to_have_attribute("aria-rowcount", "361")
+        expect(grid).to_have_attribute("aria-rowcount", str(truth["total_rows"] + 1))
         expect(page.locator(".rows .cell").first).to_be_visible()
-        metrics = page.locator(".metric-value").all_text_contents()
-        curve = page.locator(".chart .line").first.get_attribute("d")
+        initial_elements: dict[str, dict] = {}
+        for event in ws_events:
+            if event.get("op") == "snapshot":
+                initial_elements = {item["id"]: item for item in event.get("elements", [])}
+            elif event.get("op") == "set" and "id" in event:
+                initial_elements[event["id"]] = event
+        daily_charts = [
+            item for item in initial_elements.values()
+            if item.get("kind") == "chart" and item.get("props", {}).get("mark") == "line"
+        ]
+        assert len(daily_charts) == 1, f"Expected one daily line chart, got {len(daily_charts)}"
+        daily_chart = daily_charts[0]
+        daily_chart_id = daily_chart["id"]
+        metric_ids = {item["id"] for item in initial_elements.values() if item.get("kind") == "metric"}
+        assert len(metric_ids) == len(truth["metrics"])
+
+        before_metrics = page.locator(".metric-value").all_text_contents()
+        assert before_metrics == truth["metrics"]
+        before_line = _wait_stable_line(page)
+
+        event_cursor = len(ws_events)
         city = page.locator(".chart .axis-layer").get_by_text("Lyon", exact=True).first
         city.hover()
         expect(page.locator(".pal-table.pal-impact")).to_have_count(1)
@@ -168,14 +496,46 @@ def examples(browser, folder):
         page.locator(".chart-selection").select_option(label="Lyon")
         scope = page.locator(".pal-scope")
         expect(scope).to_contain_text("Lyon")
-        expect(grid).to_have_attribute("aria-rowcount", "61")
+        expect(grid).to_have_attribute("aria-rowcount", str(truth["city_rows"] + 1))
         expect(page.locator(".rows .row").first).to_contain_text("Lyon")
-        assert metrics == page.locator(".metric-value").all_text_contents()
-        assert page.locator(".chart .line").first.get_attribute("d") == curve
+        visible_rows = page.locator(".rows .row").all_inner_texts()
+        assert visible_rows and all("Lyon" in row for row in visible_rows), visible_rows
+
+        after_metrics = page.locator(".metric-value").all_text_contents()
+        after_line = _wait_stable_line(page)
+        data_rows = _read_chart_data_table(page)
+        assert_retail_curve_contract(
+            before_line,
+            after_line,
+            expected_daily=truth["daily_revenue"],
+            expected_metrics=truth["metrics"],
+            actual_metrics=after_metrics,
+            expected_days=truth["daily_x"],
+            ws_daily_x=daily_chart["props"]["x"],
+            ws_daily_values=daily_chart["props"]["series"][0]["values"],
+            ws_post_select_frames=ws_events[event_cursor:],
+            daily_chart_id=daily_chart_id,
+            metric_ids=metric_ids,
+            data_table_rows=data_rows,
+        )
+
+        # Verify series invariance across layout widths (stacked 768px and wide 1440px).
+        for width, height in ((768, 1024), (1440, 920), (1280, 920)):
+            page.set_viewport_size({"width": width, "height": height})
+            resized_line = _wait_stable_line(page)
+            assert_retail_curve_contract(
+                before_line,
+                resized_line,
+                expected_daily=truth["daily_revenue"],
+                expected_metrics=truth["metrics"],
+                actual_metrics=page.locator(".metric-value").all_text_contents(),
+            )
+
         scope.press("Enter")
-        expect(grid).to_have_attribute("aria-rowcount", "361")
+        expect(grid).to_have_attribute("aria-rowcount", str(truth["total_rows"] + 1))
         page.locator(".pal-undo button").first.click()
         expect(scope).to_contain_text("Lyon")
+        expect(grid).to_have_attribute("aria-rowcount", str(truth["city_rows"] + 1))
         layout(page)
 
     with serve(folder / "sales_channels.py") as url, client(browser, url) as page:
@@ -192,7 +552,7 @@ def examples(browser, folder):
         expect(total).to_have_text("1,058")
         layout(page)
 
-    config.write_text('[ui]\nlocale = "fr"\ntheme = "contrast"\n')
+    config.write_text('[ui]\nlocale = "fr"\ntheme = "contrast"\n', encoding="utf-8")
     with serve(folder / "account_portfolio.py") as url, client(browser, url) as page:
         link = page.locator(".page-link")
         expect(link).to_contain_text("500 000")
@@ -226,7 +586,7 @@ def examples(browser, folder):
         expect(page.locator(".page-nav [aria-current]")).to_have_text("Synthèse")
         expect(link).to_contain_text("1 059")
 
-    config.write_text('[ui]\nlocale = "en"\n')
+    config.write_text('[ui]\nlocale = "en"\n', encoding="utf-8")
     with serve(folder / "billing_comparison.py") as url, client(browser, url) as page:
         expect(page.locator(".metric-value").first).to_have_text("30,589,052 €")
         expect(page.locator(".line[stroke-dasharray]")).to_have_count(1)

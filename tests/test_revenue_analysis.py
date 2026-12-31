@@ -61,7 +61,7 @@ def test_reconcile_postings_independently_for_all_months_and_segments(dataset):
 
 class App:
     def __init__(self, mount):
-        self.session, self.ops = mount((EXAMPLES / "revenue_investigation.py").read_text())
+        self.session, self.ops = mount((EXAMPLES / "revenue_investigation.py").read_text(encoding="utf-8"))
         self.verify()
 
     def verify(self):
@@ -203,7 +203,7 @@ with p.filters("Scope", span=3) as f:
 def test_twenty_lines_standalone_with_just_a_csv(tmp_path):
     pytest.importorskip("polars")
     script = EXAMPLES / "retail.py"
-    source = script.read_text()
+    source = script.read_text(encoding="utf-8")
     assert len(source.splitlines()) <= 20
     tree = ast.parse(source)
     assert not any(isinstance(n, ast.ImportFrom) for n in ast.walk(tree))
@@ -212,11 +212,11 @@ def test_twenty_lines_standalone_with_just_a_csv(tmp_path):
     assert not any(
         isinstance(n, ast.keyword) and n.arg in ("span", "theme", "height") for n in ast.walk(tree)
     )
-    (tmp_path / "retail.py").write_text(source)
+    (tmp_path / "retail.py").write_text(source, encoding="utf-8")
     (tmp_path / "retail.csv").write_bytes((EXAMPLES / "retail.csv").read_bytes())
     dest = tmp_path / "boutiques.html"
     result = export_script_to_html(tmp_path / "retail.py", dest, strict=True)
-    html = dest.read_text()
+    html = dest.read_text(encoding="utf-8")
     assert not result["warnings"] and result["charts"] == 2 and result["tables_meta"][0]["rows"] == 360
     assert "94,943.00 €" in html and "39.36 €" in html
     for css in ("pal-filters", "pal-grid pal-metrics", "pal-analysis"):

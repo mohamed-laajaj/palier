@@ -44,7 +44,7 @@ def test_export_folds_replaced_views_tabs_and_commands_without_analysis(native_a
         p.tabs({"Preview":lambda:p.text("preview"),"Danger":lambda:_capture.seen.append("hidden")},
                 key="tabs",lazy=True)
     """)
-    native_app.write_text('raise AssertionError("must use supplied source")')
+    native_app.write_text('raise AssertionError("must use supplied source")', encoding="utf-8")
     html, stats = exporter.export_html(source, str(native_app), query={"region": ["Sud"]}, strict=True)
     assert seen == ["mounted"]
     assert stats["version"] == __version__ and not stats["warnings"]
@@ -74,20 +74,21 @@ def test_export_arrow_filters_strict_clipping_and_lazy_parameters(native_app, mo
             p.bar(vue,x="region",y="v")
             t=p.table(vue,border=False)
             p.download("XLSX",data=t.filtered)
-    """)
+    """),
+        encoding="utf-8",
     )
     out = native_app.with_suffix(".html")
     meta = exporter.export_script_to_html(
         native_app, out, query={"region": ["B"], "pages": ["Details"]}, strict=True
     )
     assert (meta["tables"], meta["charts"], meta["tables_meta"][0]["total_rows"]) == (1, 1, 1)
-    html = out.read_text()
+    html = out.read_text(encoding="utf-8")
     assert "Not included" not in html and "<td>B</td>" in html and "disabled>XLSX" in html
     with pytest.raises(exporter.ExportScriptError, match="truncated"):
         exporter.export_script_to_html(
             native_app, out, query={"pages": ["Details"]}, strict=True, max_table_rows=1
         )
-    assert out.read_text() == html
+    assert out.read_text(encoding="utf-8") == html
 
 
 def test_export_first_stream_frame_and_cleanup(native_app, monkeypatch):
@@ -118,7 +119,7 @@ def test_export_async_timeout_failure_and_pending_do_not_publish(native_app):
             "import asyncio\n@p.query\nasync def q(): await asyncio.Event().wait()\np.text(q)",
         ),
     ]:
-        native_app.write_text("import palier as p\n" + script)
+        native_app.write_text("import palier as p\n" + script, encoding="utf-8")
         with pytest.raises(exporter.ExportScriptError, match=message):
             exporter.export_script_to_html(native_app, path, timeout=0.1)
         assert not path.exists()
@@ -127,7 +128,8 @@ def test_export_async_timeout_failure_and_pending_do_not_publish(native_app):
 def test_explicit_cli_export_without_configuration(tmp_path, monkeypatch, capsys):
     script = tmp_path / "app.py"
     script.write_text(
-        'import palier as p\nn=p.slider("N",key="n")\np.metric("Price",p.derived(lambda:n()*20))'
+        'import palier as p\nn=p.slider("N",key="n")\np.metric("Price",p.derived(lambda:n()*20))',
+        encoding="utf-8",
     )
     target = tmp_path / "report.html"
     with pytest.raises(SystemExit) as result:
@@ -145,4 +147,4 @@ def test_explicit_cli_export_without_configuration(tmp_path, monkeypatch, capsys
         )
     assert result.value.code == 0
     assert json.loads(capsys.readouterr().out)["version"] == __version__
-    assert 'class="metric-value">80</div>' in target.read_text()
+    assert 'class="metric-value">80</div>' in target.read_text(encoding="utf-8")

@@ -218,6 +218,6 @@ def test_twenty_lines_standalone_with_just_a_csv(tmp_path):
     result = export_script_to_html(tmp_path / "retail.py", dest, strict=True)
     html = dest.read_text(encoding="utf-8")
     assert not result["warnings"] and result["charts"] == 2 and result["tables_meta"][0]["rows"] == 360
-    assert "94,943.00 €" in html and "39.36 €" in html
+    assert "94,943.00\u00a0€" in html and "39.36\u00a0€" in html
     for css in ("pal-filters", "pal-grid pal-metrics", "pal-analysis"):
         assert f'class="{css}"' in html

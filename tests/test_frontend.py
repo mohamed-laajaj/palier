@@ -191,4 +191,4 @@ def test_utf8_sources_and_exports_succeed_under_cp1252_and_crlf(monkeypatch, tmp
     assert meta["charts"] == 2 and not meta["warnings"]
     with pytest.raises(UnicodeDecodeError):
         out.read_text()
-    assert "94,943.00 €" in out.read_text(encoding="utf-8")
+    assert "94,943.00\u00a0€" in out.read_text(encoding="utf-8")

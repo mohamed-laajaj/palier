@@ -40,9 +40,9 @@ def test_locale_and_number_style_are_independent(tmp_path, mount, project, page,
     doc, _ = export_html(script, str(tmp_path / "app.py"), strict=True)
     assert f'lang="{locale}" data-locale="{locale}" data-numbers="{style}"' in doc
     expected = (
-        ("12 345,67 €", "123 456 789 012 345 678,1234")
+        ("12 345,67\u00a0€", "123 456 789 012 345 678,1234")
         if style == "fr-FR"
-        else ("12,345.67 €", "123,456,789,012,345,678.1234")
+        else ("12,345.67\u00a0€", "123,456,789,012,345,678.1234")
     )
     for value in (*expected, "12,345.00 CAD"):
         assert f'class="metric-value">{value}</div>' in doc

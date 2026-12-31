@@ -1253,7 +1253,7 @@ def _metric_text(props: dict[str, Any], numbers: str) -> str:
         return text
     if props["number_kind"] == "EUR" and text.endswith(" €"):
         raw = text[:-2].replace(" ", "").replace(",", ".")
-        return _display_cell(raw, True, False, numbers) + " €"
+        return _display_cell(raw, True, False, numbers) + "\u00a0€"
     return _display_cell(text, True, False, numbers)
 
 

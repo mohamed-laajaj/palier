@@ -1,4 +1,4 @@
-Palier 1.0 — vues dynamiques, requêtes et commandes
+Palier 1.1 — vues dynamiques, requêtes et commandes
 ====================================================
 
 English: ../REACTIVITY.txt

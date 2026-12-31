@@ -16,7 +16,7 @@ Palier validates its runtime settings at startup in the CLI (`palier run`), the 
   - Non-integer text, decimals (for integer knobs), or out-of-range values fail startup.
 - **CLI precedence**: explicit `palier run` options (`--workers`, `--run-timeout`, `--isolate-sessions`, `--cancel-grace-ms`, `--inspect`) override the corresponding environment variables.
 - **Unrecognized `PALIER_*` variables**: Palier emits a warning on `stderr` listing **variable names only** (never values) and still starts. Application-owned variables such as `dsn_env` targets remain permitted. Sensitive values (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, or unrecognized variables) are never written to logs.
-- **Permissive authentication warnings**: Palier logs an explicit warning on `stderr` (with no secret or token values) at startup when `PALIER_AUTH_MODE=none` binds to a non-loopback address (including the default `Dockerfile` command on `0.0.0.0`), or when `PALIER_AUTH_MODE=jwt` uses HS256 (`PALIER_JWT_SECRET`) without `PALIER_JWT_REQUIRE_EXP=1`.
+- **Permissive authentication warnings**: Palier logs an explicit warning on `stderr` (with no secret or token values) at startup when `PALIER_AUTH_MODE=none` binds to a non-loopback address (including the default `Dockerfile` command on `0.0.0.0`), when `PALIER_AUTH_MODE=jwt` uses HS256 (`PALIER_JWT_SECRET`) without `PALIER_JWT_REQUIRE_EXP=1`, or when an HS256 secret is shorter than 32 bytes. Authentication secrets (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, `PALIER_JWKS_FILE`) are stripped from Python worker and isolated session environments.
 
 ## Execution, isolation, and timeout policy
 
@@ -53,9 +53,10 @@ To resolve a timeout/isolation conflict, choose one of:
 | `PALIER_CANCEL_GRACE_MS` | `--cancel-grace-ms` | integer `0..=60000` | `2000` | Milliseconds before forcibly terminating a blocked isolated interpreter |
 | `PALIER_CANCEL_ON_DISCONNECT` | — | boolean | `true` | Cancel in-flight work when the last browser tab disconnects |
 | `PALIER_WORKER_CHECKPOINT` | — | boolean | `true` (server) / `false` (standalone worker) | Retain bounded 64 KiB recovery state across worker restarts |
-| `PALIER_WATCH` | — | boolean | `true` | Reload sessions when script, `palier.toml`, or local imports change |
+| `PALIER_WATCH` | — | boolean | `true` on loopback, `false` otherwise | Reload sessions when script, `palier.toml`, or local imports change |
 | `PALIER_INSPECT` | `--inspect` | boolean | `false` | Emit reactive graph inspection metadata (`palier run` strips inherited `PALIER_INSPECT` and restricts `--inspect` to loopback) |
 | `PALIER_RESULT_MAX_BYTES` | — | integer `>= 1` | `2147483648` (2 GiB) | Per-Python-process disk budget in bytes for remote SQL Parquet snapshots |
+| `PALIER_MAX_PG_SNAPSHOTS` | — | integer `1..=1024` | `16` | Maximum concurrent PostgreSQL snapshot transactions per Python worker |
 | `PALIER_TELEMETRY_LOG` | — | file path | unset | Optional JSONL run-timing log path (mode `0600`, non-symlink) |
 
 ### Server capacity, HTTP, and authentication
@@ -63,7 +64,11 @@ To resolve a timeout/isolation conflict, choose one of:
 | Variable | Accepted values | Default | Purpose |
 |---|---|---|---|
 | `PALIER_MAX_SESSIONS` | integer `1..=100000` | `500` | Maximum tracked sessions (oldest detached session evicted first) |
-| `PALIER_MAX_CONNECTIONS` | integer `1..=100000` | `2048` | Maximum concurrent HTTP/WebSocket connections |
+| `PALIER_MAX_SESSIONS_PER_IP` | integer `0..=100000` (`0` disables) | `0` | Maximum sessions per client IP |
+| `PALIER_MAX_CONNECTIONS` | integer `1..=100000` | `2048` | Maximum concurrent HTTP/WebSocket connections (`/health` and `/ready` exempt; 15 s header read timeout) |
+| `PALIER_MAX_TABLE_BYTES` | integer `>= 0` (`0` disables) | `0` | Byte budget for cached local tables in Rust |
+| `PALIER_MAX_REMOTE_EXPORTS` | integer `1..=256` | `4` | Maximum concurrent streaming remote exports per instance |
+| `PALIER_MAX_REMOTE_PAGES` | integer `1..=256` | `8` | Maximum concurrent remote table page requests per instance |
 | `PALIER_SESSION_TTL_S` | integer `>= 1` | `600` | Seconds before an abandoned detached session expires |
 | `PALIER_WS_PING_S` | integer `>= 1` | `20` | WebSocket heartbeat interval in seconds |
 | `PALIER_SHUTDOWN_GRACE_S` | integer `>= 1` | `5` | Seconds shared by open HTTP requests and admitted commands. Worker cleanup can take another full period. |
@@ -79,6 +84,7 @@ To resolve a timeout/isolation conflict, choose one of:
 | `PALIER_JWT_ISSUER` | string | unset | Expected JWT `iss` claim |
 | `PALIER_JWT_AUDIENCE` | string | unset | Expected JWT `aud` claim |
 | `PALIER_JWT_REQUIRE_EXP` | boolean | `false` | Require an `exp` claim on HS256 JWTs (RS256/JWKS always requires `exp`) |
+| `PALIER_JWT_LEEWAY_S` | integer `0..=300` | `0` | Clock-skew tolerance in seconds for JWT `exp` and `nbf` |
 | `PALIER_METRICS_TOKEN` | opaque string (sensitive) | unset | Bearer token required on `/metrics` when set |
 
 ### Binary override and internal variables

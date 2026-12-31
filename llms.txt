@@ -8,7 +8,7 @@ Use @p.view for structure. Declare its guards outside; pass local signals to lea
 Use with p.sidebar: (no parentheses), with p.grid(2):, with p.card("Title"):; span is in grid columns.
 Use with p.filters("Title") as f: and optionally with f.more("More", summary=signal): inside it.
 Use with p.metrics(): to group KPIs and with p.analysis(): for related charts. Children need no spans.
-p.grid(3, min_width=260) fits up to three cells per row without spans. Use p.badge for a short status, p.callout for a message.
+p.grid(3, min_width=260) fits up to three cells per row without spans. Use p.badge for a short status, p.callout for a message, p.code/p.progress/p.image/p.expander for content, p.input(..., secret=True) for masked secrets.
 a,b=p.tabs(["A","B"]); use with a: / with b:. For lazy=True use @a / @b on render functions; keep_alive=True suspends hidden panels.
 Declare shared state above p.navigation({"Sales":sales,"Orders":orders},keep_alive=False) at root. Optional labels={"Orders":"Commandes"} leaves p.page_link("Orders") and --param page=Orders unchanged.
 Use distinct keys for mounted controls. p.select expects a list, signal or zero-argument options function.
@@ -27,8 +27,8 @@ Use p.line(..., color="period", reference="prior") for a dashed comparison. p.me
 A metric with bind=state and key="revenue" sets the string state to "revenue" on activation. Otherwise it is read-only.
 Use palier theme app.py to preview and save a project brand; palier theme alone stays offline. Page theme and locale override [ui] in palier.toml. p.locale() defaults to 'en'; set locale='fr' for French.
 Direct d.where(city=chart.selection) filters show their scope on tables, charts and measures. No extra widget is needed.
-Use agg="count" with y omitted to count categories. order="value" sorts bars descending, nulls last.
-A selectable table requires a unique row_key. p.download(data=t.filtered,...) uses its live sorted/search view.
+Use agg="count" with y omitted to count categories. order="value" sorts bars descending; order="data" preserves input order on local Dataset (line/area preserve string category order by default).
+A selectable table requires a unique row_key. p.download(data=t.filtered,...) uses its live sorted/search view (safe_formulas=True, excel_types="native"); or pass raw bytes/str/callable/signal with filename= and mime=.
 p.table: highlight=bar previews a local horizontal bar's x selection. remember_columns="app.table" stores hidden column names, never row values.
 SQL: install palier[duckdb], palier[postgres] or palier[bigquery]. Use p.data(p.sql.duckdb(...)) or a name from palier.toml [warehouses.name] (driver, table); [sources] maps names to local files.
 SQL cache keywords: scope="session"|"user"|"global", ttl=0, swr=0 (seconds or "5m"). SQL d.refresh() invalidates.
@@ -62,48 +62,48 @@ Yield from a.stream_openai(stream,turn) or a.bridge_agui(a.iter_sse(lines),turn,
 palier export html app.py -o app.html --param n=4 --strict freezes mounted panels and first stream frames. SQL may run, commands do not.
 ## Signatures (d = dataset)
 p.analysis(*, span=None)
-p.area(data, *, x, y, color=None, agg='sum', title=None, height=300, key=None, zoom_group=None, span=None, select=None, bind=None, format=None, unit=None, y_ref=None, label=None, stacked=True, cadence=None)
+p.area(data, *, x, y, color=None, agg='sum', title=None, height=300, key=None, order='auto', zoom_group=None, span=None, select=None, bind=None, format=None, unit=None, y_ref=None, label=None, stacked=True, cadence=None)
 p.badge(body, *, tone='neutral', span=None)
 p.bar(data, *, x, y=None, color=None, agg='sum', height=300, span=None, title=None, select=None, bind=None, key=None, order='x', zoom_group=None, horizontal=False, format=None, unit=None, y_ref=None, label=None, stacked=True)
 p.between(low, high=None)    p.bullet(data, *, x, y, target, format=None, unit=None, title=None, height=260, key=None, span=None, select=None, bind=None)
-p.button(label, *, command, args=(), disabled=False, key=None, variant='secondary', span=None)    p.callout(body, *, tone='info', span=None)
+p.button(label, *, command, args=(), disabled=False, key=None, variant='secondary', queue=False, span=None)    p.callout(body, *, tone='info', span=None)
 p.card(title=None, *, subtitle=None, span=None)
-p.chat(title='', *, key='chat', placeholder='', suggestions=(), attachments=False, max_bytes=8388608, height=440, timeout=120, span=None, store=None)
-p.chat_store(path)    p.col(name)    p.command(func=None, /, *, invalidates=())    p.component(js, *, props=None, fallback=None, key=None, span=None)
+p.chat(title='', *, key='chat', placeholder='', suggestions=(), attachments=False, max_bytes=8388608, height=440, timeout=120, span=None, store=None)    p.chat_store(path)
+p.code(body, *, language='', span=None)    p.col(name)    p.command(func=None, /, *, invalidates=())    p.component(js, *, props=None, fallback=None, key=None, span=None)
 p.count()    p.count_distinct(column)    p.data(source, **cache)
 p.date(label, value=None, *, min=None, max=None, range=False, bind=None, key=None, span=None, disabled=False, url=None)    p.derived(compute)
-p.download(label, *, data, format='xlsx', span=None)    p.filters(title=None, *, subtitle=None, span=None)
-p.form(label='Submit', *, on_submit, key=None, span=None)    p.grid(cols=12, *, gap='medium', min_width=None, align='stretch', span=None)    p.gt(value)
-p.gte(value)    p.heatmap(data, *, x, y, value, agg='sum', format=None, unit=None, title=None, height=300, key=None, span=None, select=None, bind=None)
+p.download(label, *, data, format='xlsx', filename=None, mime=None, safe_formulas=False, excel_types='text', span=None)    p.expander(label, *, expanded=False, span=None)
+p.filters(title=None, *, subtitle=None, span=None)    p.form(label='Submit', *, on_submit, key=None, span=None)
+p.grid(cols=12, *, gap='medium', min_width=None, align='stretch', span=None)    p.gt(value)    p.gte(value)
+p.heatmap(data, *, x, y, value, agg='sum', format=None, unit=None, title=None, height=300, key=None, span=None, select=None, bind=None)
 p.histogram(data, *, x, bins=12, format=None, unit=None, title=None, height=300, key=None, span=None, select=None, bind=None)
-p.input(label, value='', *, placeholder=None, max_chars=None, bind=None, key=None, span=None, disabled=False, url=None)
-p.line(data, *, x, y, color=None, agg='sum', height=300, span=None, title=None, cadence=None, zero=None, reference=None, key=None, zoom_group=None, select=None, bind=None, format=None, unit=None, y_ref=None, label=None, points=False)
+p.image(source, *, alt='', caption=None, width=None, span=None)
+p.input(label, value='', *, placeholder=None, max_chars=None, secret=False, bind=None, key=None, span=None, disabled=False, url=None)
+p.line(data, *, x, y, color=None, agg='sum', height=300, span=None, title=None, cadence=None, zero=None, reference=None, key=None, order='auto', zoom_group=None, select=None, bind=None, format=None, unit=None, y_ref=None, label=None, points=False)
 p.locale()    p.lt(value)    p.lte(value)    p.markdown(body, *, span=None)    p.max(column)    p.mean(column)    p.median(column)
-p.metric(label, value, *, format=None, delta=None, delta_color='normal', sparkline=None, chart_type='line', span=None, bind=None, key=None)
-p.metrics(*, span=None)    p.min(column)    p.navigation(pages, *, default=None, key='page', keep_alive=False, labels=None)    p.ne(value)
+p.metric(label, value, *, format=None, delta=None, delta_color='normal', sparkline=None, chart_type='line', span=None, bind=None, key=None)    p.metrics(*, span=None)
+p.min(column)    p.navigation(pages, *, default=None, key='page', keep_alive=False, labels=None)    p.ne(value)
 p.number(label, value=None, *, min=None, max=None, step=None, bind=None, key=None, span=None, disabled=False, url=None)
-p.page(*, title='Palier', layout='centered', theme=None, locale=None)    p.page_link(page, *, label=None, span=None)
-p.plotly(fig, *, height=360, span=None, key=None)    p.quantile(column, q)
+p.page(*, title='Palier', layout='centered', theme=None, locale=None)    p.page_link(page, *, label=None, span=None)    p.plotly(fig, *, height=360, span=None, key=None)
+p.progress(value=None, *, label='', span=None)    p.quantile(column, q)
 p.query(func=None, /, *, inputs=None, cache_key=None, scope='session', ttl=0, stale_while_revalidate=0)
 p.scatter(data, *, x, y, color=None, size=None, title=None, height=300, key=None, zoom_group=None, span=None, format=None, unit=None, y_ref=None, label=None, select=None, bind=None)
 p.select(label, options, *, value=None, multiple=False, empty='all', bind=None, key=None, span=None, disabled=False, url=None)
-p.slider(label, min=0, max=100, value=None, step=None, *, bind=None, key=None, span=None, disabled=False, url=None)
-p.state(value, *, url=None, key=None)    p.stream(func=None, /, *, inputs=None)    p.sum(column)
+p.slider(label, min=0, max=100, value=None, step=None, *, bind=None, key=None, span=None, disabled=False, url=None)    p.state(value, *, url=None, key=None)
+p.stream(func=None, /, *, inputs=None)    p.sum(column)
 p.table(data, *, row_key=None, key=None, height=360, border=True, span=None, searchable=True, remote=False, max_local_bytes=None, target_batch_bytes=None, highlight=None, remember_columns=None)
 p.tabs(labels, *, default=0, lazy=False, keep_alive=False, key=None, span=None)    p.text(body, *, span=None)
 p.textarea(label, value='', *, placeholder=None, height=120, max_chars=None, bind=None, key=None, span=None, disabled=False, url=None)
 p.title(body, *, level=1, span=None)    p.toggle(label, value=False, *, bind=None, key=None, span=None, disabled=False, url=None)
 p.upload(label, *, key=None, max_bytes=10485760, span=None, disabled=False)    p.view(render)
 p.waterfall(data, *, x, y, start=0, start_label=None, end_label=None, format=None, unit=None, title=None, height=300, key=None, span=None, select=None, bind=None)
-p.sql.duckdb(table='_query', *, database, max_rows=100000, policy=None, **cache)
-p.sql.postgres(table='_query', *, dsn, max_rows=100000, policy=None, **cache)
+p.sql.duckdb(table='_query', *, database, max_rows=100000, policy=None, **cache)    p.sql.postgres(table='_query', *, dsn, max_rows=100000, policy=None, **cache)
 p.sql.bigquery(table='_query', *, project=None, location=None, maximum_bytes_billed=None, read_api='auto', snapshot='auto', max_rows=100000, policy=None, **cache)
 p.sql.query(conn, statement, params=())    d.where(**filters)    d.select(*columns)    d.distinct(column)    d.count_distinct(column)    d.median(column)
-d.quantile(column, q)    d.with_columns(**named)    d.sort(*columns, descending=False, nulls_last=True)    d.limit(rows)    d.group_by(*columns)
-d.count()    d.sum(column)    d.mean(column)    d.min(column)    d.max(column)    d.aggregate(**named)    d.to_arrow()    d.to_polars()    d.to_pandas()
-sql_dataset.refresh()    bot.on_message(func=None, /, *, capture=None)    bot.block(fn)    turn.snapshot(table)
-turn.block(renderer, *, summary='', **kwargs)    turn.status(message)    turn.source(label, *, detail='', url=None)
-turn.propose(label, *, command, args=(), title='', detail='', tone='default', key=None)
+d.quantile(column, q)    d.with_columns(**named)    d.sort(*columns, descending=False, nulls_last=True)    d.limit(rows)    d.group_by(*columns)    d.count()
+d.sum(column)    d.mean(column)    d.min(column)    d.max(column)    d.aggregate(**named)    d.to_arrow()    d.to_polars()    d.to_pandas()    sql_dataset.refresh()
+bot.on_message(func=None, /, *, capture=None)    bot.block(fn)    turn.snapshot(table)    turn.block(renderer, *, summary='', **kwargs)    turn.status(message)
+turn.source(label, *, detail='', url=None)    turn.propose(label, *, command, args=(), title='', detail='', tone='default', key=None)
 
 ## quote
 ```python

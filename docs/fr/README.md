@@ -27,7 +27,7 @@ Utilisez un environnement virtuel avec Python 3.11 ou plus récent :
 python -m pip install palier
 ```
 
-Les paquets binaires pour macOS (Apple silicon), Windows (x86-64) et Linux (manylinux x86-64) incluent le serveur Rust. Pour compiler depuis les sources, installez Rust puis lancez :
+Les paquets binaires pour macOS (Apple silicon), Windows (x86-64), Linux (manylinux x86-64) et Linux ARM64 (manylinux aarch64) incluent le serveur Rust. Pour compiler depuis les sources, installez Rust puis lancez :
 
 ```sh
 git clone --branch v1.1.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
@@ -55,7 +55,9 @@ La page est prioritaire. Utilisez `p.locale()` pour vos libellés. Les valeurs d
 
 - Lisez les signaux dans `@p.derived` pour un calcul ou `@p.view` pour la structure. Utilisez `p.query` et `p.stream` pour lire, `p.command` pour écrire. [Guide du moteur](REACTIVITY.txt).
 - `p.navigation` et `p.tabs(..., lazy=True)` démontent les panneaux quittés, sauf avec `keep_alive=True`. Dans ce cas, les panneaux visités sont conservés et suspendus.
-- `p.table(..., row_key="id")` donne une sélection stable. `p.download(..., data=table.filtered)` reprend la recherche et le tri du tableau. [Grandes tables SQL](REMOTE_TABLES.md). [Types de cellules XLSX](REPORTS.md).
+- Utilisez `p.code`, `p.progress`, `p.image`, `p.expander` et `p.input(..., secret=True)` en complément des graphiques, indicateurs et formulaires.
+- `p.table(..., row_key="id")` donne une sélection stable. `p.download(..., data=table.filtered)` reprend la recherche et le tri du tableau (avec `safe_formulas=True` en CSV et `excel_types="native"` en XLSX), ou accepte des octets/chaînes bruts avec `filename=`. [Grandes tables SQL](REMOTE_TABLES.md). [Types de cellules XLSX](REPORTS.md).
+- Les sessions vivent dans la mémoire du serveur et ne sont pas répliquées entre instances : utilisez une instance dimensionnée avec `--workers` ou configurez l’affinité de session sur votre répartiteur de charge. [Exploitation](OPERATIONS.md).
 - `p.chat` délègue les réponses à votre fonction. Les démos utilisent des calculs et des flux simulés, sans fournisseur requis. [Guide du chat](CHAT.md).
 
 ```sh
@@ -85,6 +87,6 @@ Dans le dépôt, lancez `palier run examples/reactive/<fichier>`. La roue n’in
 | `chat.py`, `chat_actions.py`, `chat_history.py` | Devis, confirmations et historique local | Base |
 | `chat_analytics.py`, `chat_integrations.py`, `chat_sales.py` | Tableaux, flux simulés et calcul SQL | `data` ; `duckdb` pour les ventes |
 
-Pour contribuer, installez `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` puis lancez `bash scripts/devloop.sh --full`. Pour construire les distributions : `uv run --no-project tools/native/build_wheel.py`. Les tests de navigateur nécessitent Playwright, Chromium et WebKit.
+Pour contribuer, consultez [CONTRIBUTING.md](../../CONTRIBUTING.md), installez `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` puis lancez `bash scripts/devloop.sh --full`. Pour construire les distributions : `uv run --no-project tools/native/build_wheel.py`. Les tests de navigateur nécessitent Playwright, Chromium et WebKit.
 
 [Compatibilité](COMPATIBILITY.md) · [Exploitation](OPERATIONS.md) · [Dépendances](DEPENDENCIES.md) · [Erreurs applicatives](ERRORS.md) · [Configuration d’exécution](CONFIGURATION.md)

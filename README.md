@@ -27,7 +27,7 @@ Use Python 3.11 or newer in a virtual environment:
 python -m pip install palier
 ```
 
-Wheels for macOS (Apple silicon), Windows (x86-64) and Linux (manylinux x86-64) include the Rust server. To build from source instead, install Rust and run:
+Wheels for macOS (Apple silicon), Windows (x86-64), Linux (manylinux x86-64) and Linux ARM64 (manylinux aarch64) include the Rust server. To build from source instead, install Rust and run:
 
 ```sh
 git clone --branch v1.1.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
@@ -44,7 +44,9 @@ The [template and Plotly guide](https://github.com/mohamed-laajaj/palier/blob/ma
 - Pass a signal directly to an output. Read it with `value()` inside `@p.derived` for calculations or `@p.view` for structure. A top-level Python `if` runs at mount, not on every click.
 - Use `p.query` for reads, `p.stream` for successive results and `p.command` for writes. Validate authorization and make durable writes idempotent in the application.
 - Use `p.tabs(..., lazy=True)` or `p.navigation(...)` for on-demand views. Set `keep_alive=True` to suspend previously visited panels rather than unmounting them. Put shared filters above the panels and use distinct keys.
-- Use `p.table(data, row_key="id")` for stable selections. Pass `table.filtered` to `p.download` to export search and sort, not just selected rows. For large SQL results, see [remote tables](https://github.com/mohamed-laajaj/palier/blob/main/docs/REMOTE_TABLES.md). See [XLSX cell types](https://github.com/mohamed-laajaj/palier/blob/main/docs/REPORTS.md).
+- Use `p.code`, `p.progress`, `p.image`, `p.expander` and `p.input(..., secret=True)` alongside charts, metrics and forms.
+- Use `p.table(data, row_key="id")` for stable selections. Pass `table.filtered` to `p.download` to export search and sort (with optional `safe_formulas=True` for CSV and `excel_types="native"` for XLSX), or pass raw `bytes`/`str` with `filename=`. For large SQL results, see [remote tables](https://github.com/mohamed-laajaj/palier/blob/main/docs/REMOTE_TABLES.md). See [XLSX cell types](https://github.com/mohamed-laajaj/palier/blob/main/docs/REPORTS.md).
+- Sessions live in the server's RAM and are not replicated across instances: run a single instance sized with `--workers`, or configure sticky sessions at your load balancer. See [operations](https://github.com/mohamed-laajaj/palier/blob/main/docs/OPERATIONS.md).
 - Add `p.chat` for a conversation with your own handler. The included demos are local simulations, not hosted AI services. See [chat](https://github.com/mohamed-laajaj/palier/blob/main/docs/CHAT.md).
 
 ## Language and appearance
@@ -88,6 +90,6 @@ Run `palier run examples/reactive/<file>` from the repository. The wheel does no
 
 ## Development
 
-From a checkout with Rust, Node.js and uv, install `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` and run `bash scripts/devloop.sh --full`. Build with `uv run --no-project tools/native/build_wheel.py`. Use `python tools/native/check_wheel.py dist/palier-1.1.0-*.whl` for an isolated installation test. Browser tests also need Playwright, Chromium and WebKit.
+From a checkout with Rust, Node.js and uv, see [CONTRIBUTING.md](https://github.com/mohamed-laajaj/palier/blob/main/CONTRIBUTING.md), install `python -m pip install -e ".[dev,postgres,bigquery,plotly]"` and run `bash scripts/devloop.sh --full`. Build with `uv run --no-project tools/native/build_wheel.py`. Use `python tools/native/check_wheel.py dist/palier-1.1.0-*.whl` for an isolated installation test. Browser tests also need Playwright, Chromium and WebKit.
 
 [Compatibility](https://github.com/mohamed-laajaj/palier/blob/main/docs/COMPATIBILITY.md) · [Operations](https://github.com/mohamed-laajaj/palier/blob/main/docs/OPERATIONS.md) · [Container deployment and notices](https://github.com/mohamed-laajaj/palier/blob/main/docs/DEPLOYMENT.md) · [Dependency support](https://github.com/mohamed-laajaj/palier/blob/main/docs/DEPENDENCIES.md) · [Application errors](https://github.com/mohamed-laajaj/palier/blob/main/docs/ERRORS.md) · [Runtime configuration](https://github.com/mohamed-laajaj/palier/blob/main/docs/CONFIGURATION.md) · [Reactive runtime](https://github.com/mohamed-laajaj/palier/blob/main/docs/REACTIVITY.txt) · [Migration](https://github.com/mohamed-laajaj/palier/blob/main/docs/MIGRATION.md) · [Apache 2.0](https://github.com/mohamed-laajaj/palier/blob/main/LICENSE) · [Geist font license](https://github.com/mohamed-laajaj/palier/blob/main/server/web/fonts/OFL.txt)

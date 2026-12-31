@@ -68,7 +68,7 @@ PALIER_WATCH=0 TMPDIR=/srv/palier/tmp /srv/palier/current/bin/palier run --no-uv
 ```
 
 - `--no-uv` conserve l’environnement que vous avez figé. Sinon, `uv` peut résoudre les dépendances PEP 723 au démarrage. Sous POSIX, envoyez un seul `SIGTERM` au processus `palier run` que vous avez lancé : `uv` le transmet au lanceur imbriqué. Viser tout le groupe peut forcer l’arrêt. Testez ensemble votre superviseur et votre lanceur.
-- `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions. Dès réception de la demande d’arrêt, les workers ignorent les rechargements en attente, mais ne peuvent pas annuler un rechargement déjà commencé. Cela ne fige pas le code. Un worker redémarré et chaque nouvelle session avec `--isolate-sessions` ou `--run-timeout` relisent les fichiers. Utilisez un répertoire immuable par version ; sinon deux versions peuvent servir en même temps.
+- `PALIER_WATCH=0` évite qu’un fichier modifié recharge toutes les sessions (par défaut, la surveillance est active sur la boucle locale et désactivée hors boucle locale). Dès réception de la demande d’arrêt, les workers ignorent les rechargements en attente, mais ne peuvent pas annuler un rechargement déjà commencé. Cela ne fige pas le code. Un worker redémarré et chaque nouvelle session avec `--isolate-sessions` ou `--run-timeout` relisent les fichiers. Utilisez un répertoire immuable par version ; sinon deux versions peuvent servir en même temps.
 - Donnez à chaque instance un `TMPDIR` privé et existant (`TMP` ou `TEMP` sous Windows). Si le dossier manque, le démarrage échoue avec une erreur `upload_dir`.
 - `palier run` crée un dossier privé pour les envois et les résultats paginés. Il supprime uniquement ce dossier à la sortie de `palier-server`, même après un `SIGKILL` du serveur. Il ne parcourt jamais `TMPDIR` et ne déduit rien des PID. Pour une supervision séparée, utilisez `tools/operations/instance_tmp.py` ou un service systemd avec `PrivateTmp=yes` et `KillMode=control-group` :
 
@@ -105,7 +105,7 @@ PALIER_PROXY_SECRET="$(cat /run/secrets/palier-proxy)" \
 
 - Définissez les deux réglages de confiance quand c’est possible. Hors boucle locale, le mode `headers` refuse de démarrer sans au moins un des deux.
 - Sur la boucle locale sans aucun des deux, tout processus local peut se donner n’importe quelle identité.
-- Une entrée de proxy de confiance vaut pour une seule famille d’adresses. Un serveur à l’écoute sur `::` peut voir un proxy IPv4 comme `::ffff:10.0.0.5`, que `10.0.0.5/32` ne reconnaît pas.
+- Les adresses IPv6 mappées IPv4 (comme `::ffff:10.0.0.5` lors d’une écoute sur `::`) sont normalisées en IPv4 avant comparaison avec `PALIER_TRUSTED_PROXIES`.
 - Si le proxy doit joindre Palier par la boucle locale, il doit envoyer `Host: 127.0.0.1:8600` et un `Origin` correspondant. Le contrôle d’origine de Palier ne protège alors plus rien : le proxy doit refuser lui-même les origines étrangères.
 
 ### Ce que le proxy doit faire
@@ -122,7 +122,7 @@ PALIER_PROXY_SECRET="$(cat /run/secrets/palier-proxy)" \
 
 3. Envoyer `X-Palier-Proxy-Secret` quand un secret est configuré.
 4. Conserver le `Host` et l’`Origin` du navigateur, et transmettre la mise à niveau WebSocket sur `/ws`.
-5. Remplacer `X-Forwarded-For` au lieu de le compléter. Sa première valeur identifie les clients anonymes pour la limite de débit.
+5. Remplacer `X-Forwarded-For` au lieu de le compléter. Lorsque `PALIER_TRUSTED_PROXIES` est défini, Palier parcourt `X-Forwarded-For` de droite à gauche en ignorant les proxys de confiance pour identifier l’IP cliente (limite de débit et plafond de sessions par IP).
 6. Bloquer `/metrics`, ou définir `PALIER_METRICS_TOKEN`.
 
 Un point de départ pour nginx, **non exécuté** pour ce guide. `$login` doit venir de votre module d’authentification. nginx n’envoie pas un en-tête dont la valeur est vide.
@@ -169,17 +169,22 @@ Une saisie locale encore en file peut reprendre si l’identité et le contrôle
 | Objet | Défaut | Réglage |
 |---|---|---|
 | Sessions par instance. À saturation, la plus anciennement déconnectée est supprimée ; si toutes sont connectées, 503 | 500 | `PALIER_MAX_SESSIONS` |
+| Sessions par adresse IP cliente (0 désactive le plafond par IP) | 0 (désactivé) | `PALIER_MAX_SESSIONS_PER_IP` |
 | Durée de conservation d’une session déconnectée | 600 s | `PALIER_SESSION_TTL_S` |
-| Connexions simultanées. `/health` et `/ready` **comptent aussi** | 2048 | `PALIER_MAX_CONNECTIONS` |
-| Requêtes par seconde pour les pages de table, les exports de table et les envois, par utilisateur, adresse cliente ou session. Rafale : deux fois le débit, au moins 10 | illimité | `PALIER_RATE_LIMIT_RPS` |
+| Connexions simultanées. `/health` et `/ready` sont **exemptés** pour rester joignables à saturation | 2048 | `PALIER_MAX_CONNECTIONS` |
+| Délai de lecture des en-têtes HTTP (protection slowloris) | 15 s | fixe |
+| Budget mémoire du cache de tables locales en Rust (0 désactive l’éviction par taille) | 0 (désactivé) | `PALIER_MAX_TABLE_BYTES` |
+| Requêtes par seconde pour les pages de table, les exports de table, les ressources et les envois, par utilisateur, adresse cliente ou session. Rafale : deux fois le débit, au moins 10 | illimité | `PALIER_RATE_LIMIT_RPS` |
 | WebSockets ouverts en même temps sur une session. Le suivant reçoit 503 | 16 | fixe |
 | Un fichier envoyé | 10 Mio, au plus 100 Mio | `p.upload(max_bytes=...)` |
 | Envois conservés en même temps | 200 Mio par session, 512 Mio par instance | fixe |
 | Résultats SQL paginés sur disque | 2 Gio par processus Python | `PALIER_RESULT_MAX_BYTES` |
-| Exports simultanés de tables paginées | 4 par instance, 2 par session | fixe |
+| Transactions snapshot PostgreSQL simultanées par worker | 16 | `PALIER_MAX_PG_SNAPSHOTS` |
+| Exports simultanés de tables paginées | 4 par instance, 2 par session | `PALIER_MAX_REMOTE_EXPORTS` |
+| Requêtes simultanées de pages de tables distantes | 8 par instance | `PALIER_MAX_REMOTE_PAGES` |
 | Texte et pièces jointes du chat | voir [Fichiers et limites](CHAT.md#fichiers-et-limites) | |
 
-Palier ne borne pas le processeur, la mémoire totale, le nombre de clics, la durée d’un calcul sans `--run-timeout`, les octets lus par une base, ni la taille des fichiers de chat et de télémétrie. Utilisez les limites du système ou du conteneur, la limitation de débit du proxy, les délais de requête des bases et, pour BigQuery, `maximum_bytes_billed`. Avec `--isolate-sessions`, chaque session est un processus : ajustez `PALIER_MAX_SESSIONS` à votre mémoire.
+Palier ne borne pas le processeur, la mémoire totale, le nombre de clics, la durée d’un calcul sans `--run-timeout`, les octets lus par une base, ni la taille des fichiers de chat et de télémétrie. Utilisez les limites du système ou du conteneur, la limitation de débit du proxy, les délais de requête des bases et, pour BigQuery, `maximum_bytes_billed`. Avec `--isolate-sessions`, chaque session est un processus : ajustez `PALIER_MAX_SESSIONS` à votre mémoire. Pour du code Python synchrone intensif en CPU, lancez plusieurs `--workers` (processus Python séparés) et placez les entrées/sorties lentes dans `@p.query` ou `@p.command`.
 
 ## Réglages
 
@@ -197,6 +202,7 @@ Les réglages oui/non lisent `1`, `true`, `yes`, `on` et `0`, `false`, `no`, `of
 | `PALIER_JWT_ISSUER` | absent | Valeur exigée de `iss` |
 | `PALIER_JWT_AUDIENCE` | absent | Valeur exigée de `aud` |
 | `PALIER_JWT_REQUIRE_EXP` | désactivé | Exiger `exp` sur les JWT HS256 (RS256/JWKS exige toujours `exp`) |
+| `PALIER_JWT_LEEWAY_S` | 0 | Tolérance d’horloge en secondes pour `exp` et `nbf`, de 0 à 300 |
 | `PALIER_METRICS_TOKEN` | absent | Jeton Bearer de `/metrics`. Sans lui, seules les requêtes locales directes passent |
 | `PALIER_BASE_PATH` | racine | Préfixe tel que `/reports/` : lettres, chiffres, `-` et `_` |
 | `PALIER_FRAME_ANCESTORS` | aucun | `'self'` ou origines, séparées par des espaces, autorisées à intégrer l’application |
@@ -207,7 +213,12 @@ Les réglages oui/non lisent `1`, `true`, `yes`, `on` et `0`, `false`, `no`, `of
 |---|---|---|
 | `PALIER_WORKERS` | 1 | Processus Python, de 1 à 32. Équivaut à `--workers` |
 | `PALIER_MAX_SESSIONS` | 500 | De 1 à 100000 |
-| `PALIER_MAX_CONNECTIONS` | 2048 | De 1 à 100000 |
+| `PALIER_MAX_SESSIONS_PER_IP` | 0 (désactivé) | Nombre maximal de sessions par IP cliente, de 0 à 100000 |
+| `PALIER_MAX_CONNECTIONS` | 2048 | De 1 à 100000 (`/health` et `/ready` exemptés) |
+| `PALIER_MAX_TABLE_BYTES` | 0 (désactivé) | Budget mémoire en octets pour les tables locales en cache Rust (0 désactive l’éviction) |
+| `PALIER_MAX_REMOTE_EXPORTS` | 4 | Exports distants en flux simultanés par instance, de 1 à 256 |
+| `PALIER_MAX_REMOTE_PAGES` | 8 | Requêtes simultanées de pages distantes par instance, de 1 à 256 |
+| `PALIER_MAX_PG_SNAPSHOTS` | 16 | Transactions snapshot PostgreSQL simultanées par worker, de 1 à 1024 |
 | `PALIER_SESSION_TTL_S` | 600 | Secondes, au moins 1 |
 | `PALIER_RATE_LIMIT_RPS` | 0 (désactivé) | Zéro ou plus |
 | `PALIER_RESULT_MAX_BYTES` | 2147483648 | Octets par processus Python, au moins 1 |
@@ -228,7 +239,7 @@ Les réglages oui/non lisent `1`, `true`, `yes`, `on` et `0`, `false`, `no`, `of
 
 | Variable | Défaut | Rôle |
 |---|---|---|
-| `PALIER_WATCH` | activé | Recharge les sessions quand le script, `palier.toml` ou un import local change |
+| `PALIER_WATCH` | activé sur boucle locale, désactivé hors boucle locale | Recharge les sessions quand le script, `palier.toml` ou un import local change |
 | `PALIER_WORKER_CHECKPOINT` | activé | Restaure les contrôles après la panne d’un worker |
 | `PALIER_TELEMETRY_LOG` | absent | Chemin d’un journal par calcul. Voir [Journaux](#journaux-et-expurgation) |
 | `PALIER_SERVER` | serveur fourni | Chemin d’un autre exécutable serveur. Laissez-la absente |
@@ -350,7 +361,7 @@ Pour restaurer :
 3. Copiez la sauvegarde sous le nom d’origine, propriété du compte de service, avec les droits 0600.
 4. Démarrez, ouvrez l’historique et retrouvez la dernière conversation attendue.
 
-La base ne porte pas de numéro de schéma : gardez la sauvegarde prise avant chaque mise à jour. Un `p.ChatStore` personnalisé a sa propre procédure.
+La base SQLite du chat porte la version de schéma `PRAGMA user_version = 1` ; gardez tout de même la sauvegarde prise avant chaque mise à jour. Un `p.ChatStore` personnalisé a sa propre procédure.
 
 ## Reprendre après un incident
 
@@ -373,7 +384,7 @@ Redémarrez le service, comparez l’empreinte conservée et passez les contrôl
 
 ## Image de conteneur
 
-Le `Dockerfile` du dépôt écoute sur `0.0.0.0` avec `PALIER_AUTH_MODE=none`, laisse la surveillance des fichiers active, et sa sonde appelle `/ready` sans tenir compte de `PALIER_BASE_PATH`. Corrigez ces points avant de l’exposer. L’image n’a été ni construite ni exécutée pour ce guide.
+Le `Dockerfile` du dépôt écoute sur `0.0.0.0` avec `PALIER_AUTH_MODE=none` (la surveillance des fichiers est désactivée par défaut hors boucle locale, et `docker_healthcheck.py` respecte `PALIER_BASE_PATH`). Réglez `PALIER_AUTH_MODE` (`headers` ou `jwt`) et les paramètres de confiance avant de l’exposer. L’image n’a été ni construite ni exécutée pour ce guide.
 
 ## Contrôler votre déploiement
 

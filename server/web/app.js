@@ -99,9 +99,13 @@ function acceptsPending(entry, value, contract) {
 
 function dropObsoleteEdits() {
   for (const [id, value] of Object.entries(unsent)) {
+    if (id === "__palier_popstate__") continue;
     const entry = elements.get(id);
+    // A subsequent edit can intentionally override the navigation even
+    // when it happens to match the old screen.
+    const overridesLink = unsent.__palier_popstate__ && entry?.data.props.url_bound;
     if (!acceptsPending(entry, value, offlineContracts.get(id)?.contract) ||
-        JSON.stringify(entry.data.props.value) === JSON.stringify(value)) delete unsent[id];
+        (!overridesLink && JSON.stringify(entry.data.props.value) === JSON.stringify(value))) delete unsent[id];
   }
   offlineContracts.clear();
 }
@@ -1036,7 +1040,7 @@ function replayWhenReady(info) {
 
 let filtersReady = false, filterSearch = location.search;
 function syncFilters(params, replace = false) {
-  if (!params) return;
+  if (!params || unsent.__palier_popstate__) return;
   const url = new URL(location.href);
   for (const [name, values] of Object.entries(params)) {
     url.searchParams.delete(name);
@@ -1046,19 +1050,20 @@ function syncFilters(params, replace = false) {
   filterSearch = location.search;
   filtersReady = true;
 }
-addEventListener("popstate", () => {
+function followLocation() {
   // Changing just the page fragment must not send a second, competing filter transaction.
   if (!filtersReady || filterSearch === location.search) return;
-  if (nativeUnavailable()) {
-    filterSearch = location.search;
-    discardPreviousLink();
-    return;
-  }
   filterSearch = location.search;
+  discardPreviousLink();
+  if (socket?.readyState !== WebSocket.OPEN) return; // connect() reads the address
   const params = new URLSearchParams(location.search);
   const fields = Object.fromEntries([...params.keys()].map(k => [k, params.getAll(k)]));
-  send("__palier_popstate__", fields);
-});
+  // The handshake used the old link. Keep this explicit navigation until
+  // the first complete view, alongside any unrelated offline edits.
+  if (needsStateReplay || !views.current) unsent.__palier_popstate__ = fields;
+  else send("__palier_popstate__", fields);
+}
+addEventListener("popstate", followLocation);
 
 const receive = {
   query: message => syncFilters(message.params),
@@ -1152,6 +1157,7 @@ function setOffline(offline) {
 
 function connect() {
   // History.replaceState may also change the address without a popstate.
+  delete unsent.__palier_popstate__; // the new handshake carries the current link
   if (filterSearch !== location.search) {
     discardPreviousLink();
     filterSearch = location.search;
@@ -1174,6 +1180,7 @@ function connect() {
   };
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data);
+    if (needsStateReplay) followLocation();
     if (conversations.receive(message)) return;
     views.receive(message, item => receive[item.op]?.(item), (reason, queued) => {
       if (reason === "protocol_version") {

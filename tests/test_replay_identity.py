@@ -654,6 +654,36 @@ if (scenario === "interrupted_reload_keeps_edit" || scenario === "interrupted_re
   assert.deepEqual(last.sent.map(m => m["k:note"]), ["12"]);
 }
 
+if (scenario === "back_during_mount" || scenario === "replace_during_mount") {
+  await import(appUrl);
+  const ws = sockets.at(-1);
+  hello(ws, "1".repeat(32), false, CTX_A);
+  snap(ws, "g1", 1, [noteEl("10"), regionEl()]);
+  ws.recv({op:"query", params:{region:["Nord"]}});
+  ws.close();
+  const field = findInput("k:note");
+  field.value = "12";
+  field.dispatch("change");
+  const region = main.children.find(n => n.dataset.id === "k:region").querySelector("select");
+  region.value = "Sud";
+  region.dispatch("change");
+  flushTimersMin(250);
+  const fresh = sockets.at(-1);
+  hello(fresh, "2".repeat(32), false, CTX_A);
+  fresh.recv({op:"snapshot", elements:[], page:null, run:{busy:true, native:stamp("g2", 0)}});
+  history.replaceState(null, "", "/?region=Est");
+  if (scenario === "back_during_mount") for (const fn of listeners.get("popstate") ?? []) fn({});
+  fresh.recv({op:"query", params:{region:["Nord"]}});
+  fresh.recv({op:"set", ...noteEl("10")});
+  fresh.recv({op:"set", ...regionEl()});
+  fresh.recv({op:"run", run:{busy:false, native:{...stamp("g2", 1), base:0}}});
+  assert.equal(location.search, "?region=Est");
+  assert.equal(fresh.sent.length, 1);
+  assert.deepEqual(fresh.sent[0].__palier_popstate__, {region:["Est"]});
+  assert.equal(fresh.sent[0]["k:region"], undefined);
+  assert.equal(fresh.sent[0]["k:note"], "12");
+}
+
 if (scenario === "navigation_during_handshake") {
   await import(appUrl);
   const ws = sockets.at(-1);
@@ -959,6 +989,8 @@ def _run_node(scenario: str) -> None:
         "interrupted_reload_keeps_edit",
         "interrupted_restart_keeps_edit",
         "navigation_during_handshake",
+        "back_during_mount",
+        "replace_during_mount",
         "same_account_slider_remount_preserves_last_value",
         "diff_context_blocks_delayed_slider_tick",
         "diff_context_purges_all_vectors",

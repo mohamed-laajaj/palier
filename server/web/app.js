@@ -1053,10 +1053,13 @@ function replayWhenReady(info) {
   if (restart || reload) flush();
 }
 
-let filtersReady = false, filterSearch = location.search;
+let filtersReady = false, filterSearch = location.search, historyIntent = null;
 function syncFilters(params, replace = false) {
   // A commit still in flight when Back was pressed no longer owns the address.
   if (!params || unsent.__palier_popstate__ || views.outgoing[0]?.__palier_popstate__) return;
+  // The browser already selected this entry. Echoing a default from a
+  // later-mounted filter would truncate Forward. A new edit owns its own URL.
+  if (historyIntent && historyIntent === views.sent) return;
   const url = new URL(location.href);
   for (const [name, values] of Object.entries(params)) {
     url.searchParams.delete(name);
@@ -1154,6 +1157,9 @@ function flush() {
   if (needsStateReplay || socket?.readyState !== WebSocket.OPEN || nativeUnavailable()) return;
   const batch = Object.keys(unsent).length ? { ...unsent } : null;
   const accepted = views.send(batch, payload => {
+    const navigationOnly = payload.__palier_popstate__ &&
+      !Object.keys(payload).some(id => elements.get(id)?.data.props.url_bound);
+    historyIntent = navigationOnly ? payload.__palier_event__.id : null;
     socket.send(JSON.stringify(payload));
     markTransmitted(payload);
     feedback.sent(payload);

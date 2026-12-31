@@ -2,13 +2,35 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
+from decimal import Decimal
 from typing import Any
 
 import pyarrow as pa
 
 from .errors import PalierError
 from .hashing import DOMAIN_TABLE, Hasher
+
+
+def _is_missing(value: Any, pd: Any = None) -> bool:
+    """Return True for scalar missing markers without tripping on non-scalar objects."""
+    if value is None:
+        return True
+    if isinstance(value, float):
+        return math.isnan(value)
+    if isinstance(value, Decimal):
+        return value.is_nan()
+    if pd is not None:
+        return bool(pd.api.types.is_scalar(value) and pd.isna(value))
+    if type(value).__module__.startswith("numpy") and getattr(value, "ndim", 0) == 0:
+        import numpy as np
+
+        if isinstance(value, np.floating):
+            return bool(np.isnan(value))
+        if isinstance(value, (np.datetime64, np.timedelta64)):
+            return bool(np.isnat(value))
+    return False
 
 
 def _numpy_col_to_arrow(arr: Any) -> pa.Array:
@@ -18,7 +40,7 @@ def _numpy_col_to_arrow(arr: Any) -> pa.Array:
         try:
             return pa.array(items)
         except (pa.ArrowInvalid, pa.ArrowTypeError):
-            return pa.array([None if x is None else str(x) for x in items])
+            return pa.array([None if _is_missing(x) else str(x) for x in items], type=pa.string())
     try:
         return pa.array(arr)
     except (pa.ArrowInvalid, pa.ArrowTypeError):
@@ -136,8 +158,18 @@ def _from_pandas(frame: Any, index: bool) -> pa.Table:
     try:
         return pa.Table.from_pandas(frame, preserve_index=False).replace_schema_metadata()
     except (pa.ArrowInvalid, pa.ArrowTypeError):  # columns of mixed types
-        mixed = {c: frame[c].astype(str) for c in frame.columns if frame[c].dtype == object}
-        return pa.Table.from_pandas(frame.assign(**mixed), preserve_index=False).replace_schema_metadata()
+        arrays = []
+        for name in frame.columns:
+            series = frame[name]
+            try:
+                arr = pa.Array.from_pandas(series)
+            except (pa.ArrowInvalid, pa.ArrowTypeError):
+                arr = pa.array(
+                    [None if _is_missing(v, pd) else str(v) for v in series.tolist()],
+                    type=pa.string(),
+                )
+            arrays.append(arr)
+        return pa.Table.from_arrays(arrays, names=list(frame.columns))
 
 
 def ipc_buffer(table: pa.Table) -> tuple[str, pa.Buffer]:

@@ -169,6 +169,8 @@ def run_smoke(root: Path = ROOT) -> None:
         "tests/test_warehouse_results.py::test_duckdb_budget_and_actual_ipc_guard_do_not_rescan",
         "tests/test_warehouse_projection.py",
         "tests/test_reactive_export.py",
+        "tests/test_runtime_corrections.py::test_division_does_not_round_each_decimal_or_divide_by_zero",
+        "tests/test_null_decimal_contract.py",
         "tests/test_release.py",
     ]
     proc = subprocess.run([sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", *tests], cwd=root, check=False)

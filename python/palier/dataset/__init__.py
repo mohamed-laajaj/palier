@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Context, Decimal, InvalidOperation
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,56 @@ def _polars() -> Any:
     except ImportError as exc:
         raise ImportError("p.data requires Polars. Install palier[data].") from exc
     return polars
+
+
+@lru_cache(maxsize=1)
+def _decimal_is_in_mode() -> str:
+    """Detect the fastest lossless Decimal membership strategy supported by the installed Polars."""
+    pl = _polars()
+    sample = pl.DataFrame({"x": [Decimal("0.00")]}, schema_overrides={"x": pl.Decimal(12, 2)}).lazy()
+    try:
+        sample.filter(pl.col("x").is_in([Decimal("0.00")])).collect()
+        return "list"
+    except pl.exceptions.InvalidOperationError:
+        pass
+    try:
+        rhs = pl.Series([Decimal("0.00")], dtype=pl.Decimal(12, 2)).implode()
+        sample.filter(pl.col("x").is_in(rhs)).collect()
+        return "implode"
+    except pl.exceptions.InvalidOperationError:
+        return "string"
+
+
+def _exact_decimal_choices(choices: list[Any], dtype: Any) -> list[Decimal]:
+    """Filter and rescale numeric constants without rounding finer scales or overflowing Decimal128."""
+    # Use the column's precision, not the caller's arithmetic context (which
+    # can be narrower, or trap Inexact). Never round a key to another key.
+    ctx = Context(prec=dtype.precision or 38)
+    quantum = Decimal((0, (1,), -dtype.scale))
+    exact: dict[Decimal, None] = {}
+    for value in choices:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value))
+        if not dec.is_finite():
+            continue
+        try:
+            scaled = dec.quantize(quantum, context=ctx)
+        except InvalidOperation:
+            continue  # would overflow the column
+        if scaled == dec:
+            exact[scaled.copy_abs() if scaled.is_zero() else scaled] = None
+    return list(exact)
+
+
+def _decimal_membership(pl: Any, field: Any, choices: list[Decimal], dtype: Any) -> Any:
+    if not choices:
+        return pl.lit(False)
+    mode = _decimal_is_in_mode()
+    if mode == "list":
+        return field.is_in(choices)
+    if mode == "implode":
+        return field.is_in(pl.Series(choices, dtype=dtype).implode())
+    labels = [format(value, f".{dtype.scale}f") for value in choices]
+    return field.cast(pl.String).is_in(labels)
 
 
 def _condition(condition: Any) -> Any:
@@ -73,9 +124,14 @@ def _predicate(field: Any, value: Any, dtype: Any = None) -> Any:
             elif dtype.is_float():
                 choices = [float(v) for v in choices]
             elif dtype.is_decimal():
-                choices = [Decimal(str(v)) for v in choices]
+                exact = _exact_decimal_choices(choices, dtype)
+                expr = _decimal_membership(pl, field, exact, dtype)
+                return expr | field.is_null() if include_null else expr
         expr = field.is_in(choices) if choices else pl.lit(False)
         return expr | field.is_null() if include_null else expr
+    if dtype is not None and dtype.is_decimal() and type(value) in (float, int, Decimal):
+        exact = _exact_decimal_choices([value], dtype)
+        return field == pl.lit(exact[0]) if exact else pl.lit(False)
     return field == pl.lit(value)
 
 
@@ -351,7 +407,8 @@ class Dataset(Analytics):
         def apply(plan: Plan) -> Plan:
             for column, condition in filters.items():
                 value = _condition(condition)
-                dtype = plan.lazy.collect_schema()[column] if isinstance(value, tuple) and value else None
+                need_dtype = (isinstance(value, tuple) and bool(value)) or type(value) in (float, int, Decimal)
+                dtype = plan.lazy.collect_schema().get(column) if need_dtype else None
                 lazy = plan.lazy.filter(_predicate(_polars().col(column), value, dtype))
                 # Preserve Parquet sharing for resolved comparison operands.
                 # A range and an IN tuple must never share the same row plan.

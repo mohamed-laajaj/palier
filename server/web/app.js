@@ -186,13 +186,17 @@ const plain = (create) => (props) => {
   };
 };
 
+const LEADING_DELTA = /^([-+−])?\s*(\d+(?:\s\d{3}(?!\d)|[.,]\d+)*)/;
+
 function deltaView(props, prefix = "") {
-  const text = props.delta?.trim();
+  const text = props.delta == null ? "" : String(props.delta).trim();
   if (!text) return null;
-  if (!/^[-+−]?\s*\d/.test(text) || /^[-+−]?\s*0+(?:[.,]0+)?(?:\s*[%€$£])?$/.test(text)) {
+  // Direction follows the leading displayed numeric token, whatever the unit or suffix.
+  const match = LEADING_DELTA.exec(text);
+  if (!match || !/[1-9]/.test(match[2])) {
     return h("div", { class: `${prefix}delta neutral` }, text);
   }
-  const falling = /^[-−]/.test(text);
+  const falling = match[1] === "-" || match[1] === "−";
   const good = props.delta_color === "off" ? "neutral" : falling === (props.delta_color === "inverse") ? "good" : "bad";
   return h("div", { class: `${prefix}delta ${good}` }, `${falling ? "↓" : "↑"} ${text.replace(/^[-+−]\s*/, "")}`);
 }

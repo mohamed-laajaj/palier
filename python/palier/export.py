@@ -1086,13 +1086,22 @@ def _render_table_html(
     )
 
 
+# Match deltaView in app.js: use the displayed mantissa, not its exponent or units.
+_LEADING_DELTA = re.compile(
+    r"^([-+−])?\s*([0-9]+(?:\s[0-9]{3}(?![0-9])|[.,][0-9]+)*)"
+)
+
+
 def _delta_html(delta: Any, delta_color: str, cls_prefix: str = "delta") -> str:
-    if delta is None or str(delta) == "":
+    if delta is None:
         return ""
     raw = str(delta).strip()
-    if not re.match(r"^[-+−]?\s*\d", raw) or re.fullmatch(r"[-+−]?\s*0+(?:[.,]0+)?(?:\s*[%€$£])?", raw):
+    if not raw:
+        return ""
+    match = _LEADING_DELTA.match(raw)
+    if match is None or not re.search(r"[1-9]", match.group(2)):
         return f'<div class="{cls_prefix} neutral">{_escape(raw)}</div>'
-    falling = raw.startswith(("-", "−"))
+    falling = match.group(1) in ("-", "−")
     if delta_color == "off":
         tone = "neutral"
     elif falling == (delta_color == "inverse"):
@@ -1100,7 +1109,7 @@ def _delta_html(delta: Any, delta_color: str, cls_prefix: str = "delta") -> str:
     else:
         tone = "bad"
     arrow = "↓" if falling else "↑"
-    shown = raw.lstrip("+-−")
+    shown = re.sub(r"^[-+−]\s*", "", raw)
     return f'<div class="{cls_prefix} {tone}">{arrow} {_escape(shown)}</div>'
 
 

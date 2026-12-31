@@ -28,9 +28,9 @@ from tools.native.check_wheel import serve as serve_cli
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples/reactive"
 SCRIPT = """import palier as p
 from decimal import Decimal
-p.metric("Total", Decimal("12345.67"), format="EUR")
-p.metric("Exact", Decimal("123456789012345678.1234"))
-p.metric("Source", "12,345.00 CAD")
+p.metric("Total", Decimal("12345.67"), format="EUR", delta="0.00 pts")
+p.metric("Exact", Decimal("123456789012345678.1234"), delta="−0,00 %")
+p.metric("Source", "12,345.00 CAD", delta="+0.01 pts")
 p.table(p.data([{"id":"A", "value":1}, {"id":"B", "value":2}]), row_key="id", key="records")
 """
 
@@ -45,6 +45,8 @@ def check_locale(page, language, *, offline=False):
             "12,345.00 CAD",
         ]
     )
+    expect(page.locator(".metric .delta")).to_have_text(["0.00 pts", "−0,00 %", "↑ 0.01 pts"])
+    expect(page.locator(".metric .delta.neutral")).to_have_count(2)
     search = "Rechercher dans le tableau" if fr else ("Filter table rows" if offline else "Search table")
     field = page.get_by_role("searchbox", name=search)
     field.fill("B")

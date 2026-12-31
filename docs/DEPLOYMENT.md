@@ -1,5 +1,7 @@
 # Container Deployment and Distributed Third-Party Notices
 
+[Français](fr/DEPLOYMENT.md) · [Operations](OPERATIONS.md)
+
 This guide documents two distribution-level contracts of Palier:
 
 1. The container readiness probe in `Dockerfile` (`PALIER_BASE_PATH` and configured port).

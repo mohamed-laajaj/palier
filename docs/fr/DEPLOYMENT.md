@@ -1,5 +1,7 @@
 # Déploiement conteneurisé et notices tierces distribuées
 
+[English](../DEPLOYMENT.md) · [Exploitation](OPERATIONS.md)
+
 Ce guide documente deux contrats de distribution de Palier :
 
 1. La sonde de disponibilité du `Dockerfile` (`PALIER_BASE_PATH` et port configuré).

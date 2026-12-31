@@ -156,6 +156,7 @@ function slider(props, ctx) {
   const shown = h("output", { class: "slider-value" });
   const input = h("input", { type: "range", id, oninput: () => { show(); send(Number(input.value)); } });
   const track = h("div", { class: "slider single" }, input);
+  const node = field(props, track, id, shown);
   function show() {
     const value = Number(input.value);
     shown.textContent = value.toLocaleString(numberLocale(), {maximumFractionDigits: 20});
@@ -164,12 +165,14 @@ function slider(props, ctx) {
     track.style.setProperty("--to", max === min ? 0 : (value - min) / (max - min));
   }
   function update(next) {
+    if (next.label !== props.label) node.querySelector("label").replaceChildren(...inline(next.label));
+    props = next;
     Object.assign(input, { min: next.min, max: next.max, step: next.step, disabled: next.disabled });
     if (document.activeElement !== input || !input.matches(":active")) input.value = next.value;
     show();
   }
   update(props);
-  return { node: field(props, track, id, shown), update, formatNumbers: show };
+  return { node, update, formatNumbers: show };
 }
 
 function textual(tag, type) {

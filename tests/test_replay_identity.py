@@ -571,12 +571,15 @@ if (scenario === "same_account_slider_remount_preserves_last_value") {
   assert.equal(ws.sent.length, 1);
   assert.equal(ws.sent[0]["k:level"], 11);
 
-  // Remount the same slider with a changed label for the SAME user inside the 50ms window.
+  // Change the label for the same user inside the 50ms window.
   ws.recv({ op: "run", run: { busy: true, native: stamp("g1", 1) } });
   ws.recv({ op: "set", ...sliderEl(11, "Quantity (11)") });
   ws.recv({ op: "run", run: { busy: false, native: { ...stamp("g1", 2), base: 1, event: ws.sent[0].__palier_event__.id } } });
 
-  // The pending last value (12) must still flush for the same account after remount.
+  // Replacing a focused range input during a gesture loses the very next key or drag.
+  assert.equal(findInput("k:level"), levelIn, "a label change must keep the active range input");
+  assert.equal(main.querySelector("label").firstChild.textContent, "Quantity (11)");
+  // The pending last value (12) must still flush for the same account.
   flushTimers(100);
   assert.equal(ws.sent.length, 2, "same-account slider remount must not drop the pending last value");
   assert.equal(ws.sent[1]["k:level"], 12);

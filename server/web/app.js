@@ -591,7 +591,10 @@ function sameView(prev, data) {
     (!data.widget || !!prev.props.filter_sources === !!data.props.filter_sources);
   if (!data.widget || !Object.hasOwn(widgets, data.kind)) return true;
   if (data.kind === "slider" && Array.isArray(prev.props.value) !== Array.isArray(data.props.value)) return false;
-  return CONTROL_ATTRIBUTES.every((key) => JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
+  // Relabelling a range input while a key or pointer is down must not detach it.
+  return CONTROL_ATTRIBUTES.every(key =>
+    (data.kind === "slider" && key === "label") ||
+    JSON.stringify(prev.props[key]) === JSON.stringify(data.props[key]));
 }
 
 const VALUE_CONSTRAINTS = [

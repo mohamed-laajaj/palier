@@ -143,23 +143,24 @@ def _detail(error: BaseException) -> str:
         # Ordinary Python adapters may translate a failed formula several
         # times. Follow only visible causes, stopping at the first stand-in:
         # its rendered detail already contains everything below that point.
-        chain = [error]
+        rendered = traceback.TracebackException.from_exception(error)
+        current, frame = error, rendered
         seen = {id(error)}
         while True:
-            current = chain[-1]
-            prior = current.__cause__
+            prior, link = current.__cause__, frame.__cause__
             if prior is None and not current.__suppress_context__:
-                prior = current.__context__
-            if prior is None or id(prior) in seen:
+                prior, link = current.__context__, frame.__context__
+            if prior is None or link is None or id(prior) in seen:
                 break
             saved = prior.__dict__.get("_palier_forwarded")
             if isinstance(saved, Failure) and saved.detail:
-                return "\nWhile reading that result:\n\n".join(
-                    [saved.detail, *("".join(traceback.format_exception(exc, chain=False)) for exc in reversed(chain))]
-                )
+                # Cut only this link in the detached snapshot. chain=False
+                # would also hide the causes of unrelated group members.
+                frame.__cause__ = frame.__context__ = None
+                return saved.detail + "\nWhile reading that result:\n\n" + "".join(rendered.format())
             seen.add(id(prior))
-            chain.append(prior)
-        return "".join(traceback.format_exception(error))
+            current, frame = prior, link
+        return "".join(rendered.format())
     except Exception:  # noqa: BLE001 - a diagnostic must not replace the failure that it describes
         return ""
 

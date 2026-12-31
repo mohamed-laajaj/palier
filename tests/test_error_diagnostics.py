@@ -601,6 +601,27 @@ def test_frozen_cause_keeps_diagnostics_but_not_the_providers_locals(monkeypatch
         runtime.close()
 
 
+def test_inspection_keeps_the_cause_of_a_group_member_next_to_a_frozen_failure(monkeypatch):
+    from palier.diagnostics import follow, freeze_failure
+
+    monkeypatch.setenv("PALIER_INSPECT", "1")
+    try:
+        raise LookupError("original price")
+    except LookupError as source:
+        price = follow(LookupError(), freeze_failure(source), None)
+    try:
+        try:
+            raise KeyError("original unit")
+        except KeyError as unit:
+            raise ValueError("invalid unit") from unit
+    except ValueError as member:
+        group = ExceptionGroup("invalid quote", [member])
+        group.__cause__ = price
+    detail = trace(group).detail
+    for message in ("original price", "original unit", "invalid unit"):
+        assert detail.count(message) >= 1
+
+
 def test_sync_queries_capture_their_failure_before_thread_handoff(visit, journal):
     _, frames = visit("""
 issue = ValueError("private")

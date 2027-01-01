@@ -1,4 +1,4 @@
-"""Worker protocol: one thread per session, or one supervised process in isolated mode."""
+"""Worker protocol: sharded actor thread pool per worker, or one supervised process in isolated mode."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from .config import load_project
 from .dataset.parquet import source_revision as _file_revision
 from .diagnostics import Journal, claim, observing, report, without_frames
 from .errors import PalierError
-from .knobs import env_bool, env_str, resolve_isolation, validate_worker_env
+from .knobs import env_bool, env_int, env_str, resolve_isolation, validate_worker_env
 from .reactive.identity import APP_MODULE_PREFIX
 from .ui.jobs import WorkerLoop
 from .ui.session import Program, ReactiveSession
@@ -55,15 +55,92 @@ class Pipe:
             raise PalierError(
                 f"Serialized UI frame ({len(data) // (1024 * 1024)} MiB) exceeds the 1 GiB server frame limit."
             )
+        view = memoryview(blob)
         with self._lock:
-            self._out.write(HEADER.pack(len(data), len(blob)) + data)
-            self._out.write(blob)
+            self._out.write(HEADER.pack(len(data), len(view)) + data)
+            chunk = 4 << 20
+            for off in range(0, len(view), chunk):
+                self._out.write(view[off : off + chunk])
             self._out.flush()
-        return HEADER.size + len(data) + len(blob)
+        return HEADER.size + len(data) + len(view)
 
 
-class Runner(threading.Thread):
-    """Owns one session. Messages wait in a queue while the script runs."""
+class _ActorShard:
+    """One reusable OS thread executing pinned session actors in strict FIFO slices."""
+
+    def __init__(self, index: int) -> None:
+        self.index = index
+        self._ready: queue.SimpleQueue[Runner | None] = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self.load = 0
+
+    def submit(self, runner: Runner) -> None:
+        if self._thread is None:
+            with self._lock:
+                if self._thread is None:
+                    thread = threading.Thread(
+                        target=self._loop,
+                        daemon=True,
+                        name=f"palier-runner-{self.index}",
+                    )
+                    self._thread = thread
+                    thread.start()
+        self._ready.put(runner)
+
+    def _loop(self) -> None:
+        while True:
+            runner = self._ready.get()
+            if runner is None:
+                return
+            runner._step()
+
+
+class _ActorPool:
+    """Bounded set of sharded OS threads preserving single-thread affinity per session.
+
+    Pinning each session to one reusable shard thread guarantees:
+    1. Runtime._check_thread() and thread-affine libraries (sqlite3, contextvars)
+       always observe the exact same OS thread for a session's entire lifetime.
+    2. OS thread count and Polars/mimalloc allocator arenas stay strictly bounded
+       regardless of how many concurrent sessions connect.
+    """
+
+    def __init__(self, size: int) -> None:
+        self._shards = [_ActorShard(i) for i in range(max(1, size))]
+        self._lock = threading.Lock()
+        self._next = 0
+
+    def assign(self) -> _ActorShard:
+        with self._lock:
+            n = len(self._shards)
+            start = self._next % n
+            self._next += 1
+            chosen = min(
+                (self._shards[(start + offset) % n] for offset in range(n)),
+                key=lambda s: s.load,
+            )
+            chosen.load += 1
+            return chosen
+
+    def release(self, shard: _ActorShard) -> None:
+        with self._lock:
+            shard.load = max(0, shard.load - 1)
+
+
+def _default_runner_threads() -> int:
+    if env_bool("PALIER_ISOLATED_CHILD"):
+        return 1
+    configured = env_int("PALIER_RUNNER_THREADS", default=0, minimum=0, maximum=64)
+    if configured > 0:
+        return configured
+    return min(16, max(4, os.cpu_count() or 4))
+
+
+class Runner:
+    """Actor owning one session, pinned to a single reusable shard thread."""
+
+    _SLICE_LIMIT = 4
 
     def __init__(
         self,
@@ -79,8 +156,8 @@ class Runner(threading.Thread):
         query=None,
         journal: Journal | None = None,
         stopping: threading.Event | None = None,
+        pool: _ActorPool | None = None,
     ):
-        super().__init__(daemon=True, name=f"session-{sid[:6]}")
         self.sid, self.pipe = sid, pipe
         self._on_exit = on_exit
         self._closed = threading.Event()
@@ -89,6 +166,15 @@ class Runner(threading.Thread):
         self.trace_id: str | None = trace_id
         self.inbox: queue.Queue = queue.Queue(maxsize=512)
         self._journal = journal
+        self._pool = pool if pool is not None else _ActorPool(1)
+        self._shard = self._pool.assign()
+        self._state_lock = threading.Lock()
+        self._started = False
+        self._scheduled = False
+        self._mounted = False
+        self._finalized = False
+        self._draining = False
+        self._done = threading.Event()
         # Loopback alone does not prove development: a proxy can sit in front.
         self._inspect = env_bool("PALIER_INSPECT")
         self.session = ReactiveSession(
@@ -103,6 +189,27 @@ class Runner(threading.Thread):
         self._event_id: str | None = None
         from .ui.remote import RemoteReads
         self.reads = RemoteReads(self._emit, self._observe)
+
+    def start(self) -> None:
+        with self._state_lock:
+            self._started = True
+        self._schedule()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._done.wait(timeout)
+
+    def is_alive(self) -> bool:
+        return not self._done.is_set()
+
+    def _schedule(self) -> None:
+        with self._state_lock:
+            if not self._started or self._finalized or self._scheduled:
+                return
+            self._scheduled = True
+        self._shard.submit(self)
+
+    def _has_pending_work(self) -> bool:
+        return not self.inbox.empty() or (self.session.ready and not self._closed.is_set())
 
     def _wake(self) -> None:
         self.enqueue("ready", None)
@@ -126,6 +233,7 @@ class Runner(threading.Thread):
 
     def enqueue(self, kind: str, payload: Any) -> bool:
         """Bound queued work. Never merge intents with different revisions."""
+        accepted = False
         with self.inbox.mutex:
             q = self.inbox.queue
             cap = self.inbox.maxsize
@@ -134,17 +242,21 @@ class Runner(threading.Thread):
                 q.append((kind, payload))
                 self.inbox.unfinished_tasks += 1
                 self.inbox.not_empty.notify()
-                return True
-            if kind == "resume" and payload is None and any(k in ("resume", "events") for k, _ in q):
-                return True
-            # Shed a redundant 'resume' slot to make room while keeping all discrete actions intact.
-            for idx, (k, _v) in enumerate(q):
-                if k == "resume" and _v is None:
-                    del q[idx]
-                    q.append((kind, payload))
-                    self.inbox.not_empty.notify()
-                    return True
-            return False
+                accepted = True
+            elif kind == "resume" and payload is None and any(k in ("resume", "events") for k, _ in q):
+                accepted = True
+            else:
+                # Shed a redundant 'resume' slot to make room while keeping all discrete actions intact.
+                for idx, (k, _v) in enumerate(q):
+                    if k == "resume" and _v is None:
+                        del q[idx]
+                        q.append((kind, payload))
+                        self.inbox.not_empty.notify()
+                        accepted = True
+                        break
+        if accepted:
+            self._schedule()
+        return accepted
 
     def _decode_events(self, payload: Any) -> dict:
         if isinstance(payload, tuple):
@@ -213,60 +325,98 @@ class Runner(threading.Thread):
                 self.inbox.put_nowait(("close", None))
             except queue.Full:
                 pass  # ok: runner will observe self._closed on next wakeup
+        self._schedule()
 
-    def run(self) -> None:
-        with observing(self._observe):
-            try:
-                self._run()
-            except BaseException as exc:  # noqa: BLE001 - the default thread hook would print the message
-                report(exc)
-
-    def _run(self) -> None:
-        draining = False
+    def _pop_next(self) -> tuple[str, Any] | None:
         try:
-            if not self._closed.is_set():
-                self._timed(self.session.run)
-            while not self._closed.is_set():
-                if self.inbox.empty() and self.session.ready:
-                    # The bounded inbox may have been full at wake-up.
-                    kind, value = "ready", None
-                else:
-                    kind, value = self.inbox.get()
-                if self._closed.is_set() or kind == "close":
-                    break
-                if kind == "events":
-                    self._events(self._decode_events(value))
-                elif kind == "upload" and isinstance(value, tuple):
-                    self._upload(*value)
-                elif kind == "ready" and self.session.ready:
-                    self._background = True
-                    try:
-                        if self.session.pump_chat():
-                            self._timed(self.session.mount_blocks, chat_mount=True)
-                        if self.session.screen and self.session.screen.jobs.ready:
-                            self._timed(self.session.drain)
-                    finally:
-                        self._background = False
-                elif kind == "pause":
-                    self.session.pause()
-                elif kind == "resume" and (value is not None or self.session.last_cancelled or self.session.paused):
-                    self._timed(self.session.resume, value)
-                elif kind == "reload" and not self._stopping.is_set():
-                    self._timed(self.session.reload, value)
-                elif kind == "drain":
-                    draining = True
-                if draining and not self._command_pending():
-                    # The normal ready path delivers async results before this
-                    # acknowledgement. It is not a receipt for a remote effect.
-                    self._emit({"op": "drained"})
-                    draining = False
-        finally:
+            return self.inbox.get_nowait()
+        except queue.Empty:
+            if self.session.ready and not self._closed.is_set():
+                return ("ready", None)
+            return None
+
+    def _dispatch(self, kind: str, value: Any) -> None:
+        if kind == "events":
+            self._events(self._decode_events(value))
+        elif kind == "upload" and isinstance(value, tuple):
+            self._upload(*value)
+        elif kind == "ready" and self.session.ready:
+            self._background = True
+            try:
+                if self.session.pump_chat():
+                    self._timed(self.session.mount_blocks, chat_mount=True)
+                if self.session.screen and self.session.screen.jobs.ready:
+                    self._timed(self.session.drain)
+            finally:
+                self._background = False
+        elif kind == "pause":
+            self.session.pause()
+        elif kind == "resume" and (value is not None or self.session.last_cancelled or self.session.paused):
+            self._timed(self.session.resume, value)
+        elif kind == "reload" and not self._stopping.is_set():
+            self._timed(self.session.reload, value)
+        elif kind == "drain":
+            self._draining = True
+
+    def _finalize(self) -> None:
+        with self._state_lock:
+            if self._finalized:
+                return
+            self._finalized = True
+        try:
             try:
                 self.session.program.broker.worker.submit(self.reads.close)
                 self.session.close()
             finally:
+                self._pool.release(self._shard)
                 if self._on_exit is not None:
                     self._on_exit(self.sid, self)
+        finally:
+            self._done.set()
+
+    def _run(self) -> None:
+        if not self._mounted:
+            self._mounted = True
+            if not self._closed.is_set():
+                self._timed(self.session.run)
+        processed = 0
+        while not self._closed.is_set() and processed < self._SLICE_LIMIT:
+            item = self._pop_next()
+            if item is None:
+                break
+            processed += 1
+            kind, value = item
+            if kind == "close":
+                self._closed.set()
+                break
+            self._dispatch(kind, value)
+            if self._draining and not self._command_pending():
+                # The normal ready path delivers async results before this
+                # acknowledgement. It is not a receipt for a remote effect.
+                self._emit({"op": "drained"})
+                self._draining = False
+
+    def _step(self) -> None:
+        with observing(self._observe):
+            try:
+                self._run()
+                if self._closed.is_set():
+                    self._finalize()
+            except BaseException as exc:  # noqa: BLE001 - the default thread hook would print the message
+                report(exc)
+                self._closed.set()
+                self._finalize()
+            finally:
+                requeue = False
+                with self._state_lock:
+                    if self._finalized:
+                        self._scheduled = False
+                    elif self._closed.is_set() or self._has_pending_work():
+                        requeue = True
+                    else:
+                        self._scheduled = False
+                if requeue:
+                    self._shard.submit(self)
 
     def _command_pending(self) -> bool:
         screen = self.session.screen
@@ -567,12 +717,16 @@ class Worker:
         self._absent_modules: set[Path] = set()
         self._extra_watched: dict[Path, tuple[int, ...] | None] = {}
         self.runners: dict[str, Runner] = {}
+        self._runner_pool = _ActorPool(_default_runner_threads())
         self._stopping = threading.Event()
         self._restarting = threading.Lock()
         self._async_worker = WorkerLoop()
         self.program, self._entry_revision = self._load_program()
         if self.watching:
             _IMPORT_WATCHER.register(self)
+        from . import _prewarm_public_api
+
+        _prewarm_public_api()
 
     def _load_program(self) -> tuple[Program, _Revision]:
         """Compile the entry script once and bind the watch revision to those exact bytes."""
@@ -617,6 +771,9 @@ class Worker:
         with self._restarting:
             if self._stopping.is_set():
                 return
+            from .ui.resource import clear_resources
+
+            clear_resources()
             self._evict_local_modules()
             self._module_paths.clear()
             with self._watch_lock:
@@ -685,6 +842,7 @@ class Worker:
                 journal=self.journal,
                 stopping=self._stopping,
                 restore=message.get("restore") if env_bool("PALIER_WORKER_CHECKPOINT") else None,
+                pool=self._runner_pool,
             )
             self.runners[sid].start()
         elif sid in self.runners:
@@ -937,6 +1095,13 @@ def _isolate_sessions() -> bool:
 
 def main() -> None:
     os.environ.setdefault("MPLBACKEND", "Agg")
+    # Cap Polars Rayon threads across multi-worker deployments when the operator
+    # has not explicitly configured POLARS_MAX_THREADS, avoiding oversubscription.
+    if "POLARS_MAX_THREADS" not in os.environ:
+        workers = env_int("PALIER_WORKERS", default=1, minimum=1, maximum=32)
+        if workers > 1:
+            cores = os.cpu_count() or 4
+            os.environ["POLARS_MAX_THREADS"] = str(max(2, cores // workers))
     path = Path(sys.argv[1]).resolve()
     # Only this invocation belongs to a supervisor. An app may launch another
     # Palier process with the very same environment; it needs its own policy.

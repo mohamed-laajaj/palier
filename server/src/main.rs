@@ -76,6 +76,8 @@ const KNOWN_PALIER_ENV_VARS: &[&str] = &[
     "PALIER_BASE_PATH",
     "PALIER_CANCEL_GRACE_MS",
     "PALIER_CANCEL_ON_DISCONNECT",
+    "PALIER_DETACH_LIVE_S",
+    "PALIER_DUCKDB_IDLE_S",
     "PALIER_EXPORT_IDLE_MS",
     "PALIER_FRAME_ANCESTORS",
     "PALIER_INSPECT",
@@ -101,6 +103,7 @@ const KNOWN_PALIER_ENV_VARS: &[&str] = &[
     "PALIER_RESULT_DIR",
     "PALIER_RESULT_MAX_BYTES",
     "PALIER_RUN_TIMEOUT_S",
+    "PALIER_RUNNER_THREADS",
     "PALIER_SERVER",
     "PALIER_SESSION_TTL_S",
     "PALIER_SHUTDOWN_GRACE_S",
@@ -268,7 +271,10 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
     let max_remote_exports = env_usize_strict("PALIER_MAX_REMOTE_EXPORTS", 4, 1, 256)?;
     let max_remote_pages = env_usize_strict("PALIER_MAX_REMOTE_PAGES", 8, 1, 256)?;
     let _max_pg_snapshots = env_usize_strict("PALIER_MAX_PG_SNAPSHOTS", 16, 1, 1024)?;
+    let _runner_threads = env_usize_strict("PALIER_RUNNER_THREADS", 0, 0, 64)?;
+    let _duckdb_idle_s = env_f64_nonneg_strict("PALIER_DUCKDB_IDLE_S", 15.0)?;
     let session_ttl = Duration::from_secs(env_u64_strict("PALIER_SESSION_TTL_S", 600, 1)?);
+    let detach_live = Duration::from_secs(env_u64_strict("PALIER_DETACH_LIVE_S", 30, 0)?);
     let ws_ping_interval = Duration::from_secs(env_u64_strict("PALIER_WS_PING_S", 20, 1)?);
     let cancel_on_disconnect = env_bool_strict("PALIER_CANCEL_ON_DISCONNECT", true)?;
     let worker_checkpoint = env_bool_strict("PALIER_WORKER_CHECKPOINT", true)?;
@@ -396,6 +402,7 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
         max_remote_exports,
         max_remote_pages,
         session_ttl,
+        detach_live,
         export_idle,
         ws_ping_interval,
         cancel_on_disconnect,
@@ -672,6 +679,9 @@ async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut sweeper_shutdown = app.shutdown_watch();
     let mut sweep_every =
         Duration::from_secs(30).min((app.config.session_ttl / 2).max(Duration::from_secs(1)));
+    if !app.config.detach_live.is_zero() && app.config.detach_live < app.config.session_ttl {
+        sweep_every = sweep_every.min((app.config.detach_live / 2).max(Duration::from_millis(250)));
+    }
     if let Some(timeout) = app.config.run_timeout {
         // Detect a blocked interpreter promptly; a 30 s sweep interval would
         // otherwise dwarf the cancellation grace on long runs.

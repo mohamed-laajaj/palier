@@ -32,6 +32,7 @@ enum Recovery {
     #[default]
     Running,
     Waiting,
+    Hibernated,
     Restoring,
 }
 
@@ -203,7 +204,37 @@ impl Session {
     }
 
     pub fn waiting_for_worker(&self) -> bool {
-        self.recovery == Recovery::Waiting
+        matches!(self.recovery, Recovery::Waiting | Recovery::Hibernated)
+    }
+
+    pub fn is_hibernated(&self) -> bool {
+        self.recovery == Recovery::Hibernated
+    }
+
+    pub fn should_hibernate(&self, after: std::time::Duration) -> bool {
+        self.recovery == Recovery::Running
+            && self.checkpoint.is_some()
+            && !self.has_cancellable_work()
+            && self.left_at.is_some_and(|left| left.elapsed() >= after)
+    }
+
+    /// Release heavy UI/table/asset memory after the short live detach grace while
+    /// retaining the bounded checkpoint so returning browsers restore seamlessly.
+    pub fn hibernate(&mut self) -> usize {
+        let freed_uploads = self.clear_uploads();
+        self.pending = None;
+        self.retiring = None;
+        self.chat.reset();
+        self.elements.clear();
+        self.tables.clear();
+        self.view_bytes = 0;
+        self.assets.clear();
+        self.page = Value::Null;
+        self.query = RawValue::from_string("null".into()).expect("valid json");
+        self.recovery = Recovery::Hibernated;
+        self.run_started_at = None;
+        self.last_run = json!({"busy": true, "recovering": true});
+        freed_uploads
     }
 
     pub fn prepare_recovery(&mut self) -> bool {

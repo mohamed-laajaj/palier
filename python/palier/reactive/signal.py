@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from copy import copy
@@ -16,9 +17,8 @@ from inspect import (
 )
 from struct import pack
 from time import perf_counter_ns
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 
-from ..dataset.selection import Selection, _Predicate
 from ..diagnostics import Failure, Refusal, follow, freeze_failure
 from .owner import Owner, ReactiveError, current_owner, evaluating
 
@@ -62,13 +62,21 @@ class _LiveGuardRead(BaseException):
     """Retry an effectful structural read outside a prospective menu snapshot."""
 
 
+def _safe_scalar_types() -> tuple[type, ...]:
+    sel_mod = sys.modules.get("palier.dataset.selection")
+    pred_cls = getattr(sel_mod, "_Predicate", None)
+    if pred_cls is None:
+        return (bool, int, str, bytes, date, type(None))
+    return (bool, int, str, bytes, date, pred_cls, type(None))
+
+
 def _same(before: object, after: object, depth: int = 0, budget: list[int] | None = None) -> bool:
     # Never ask an array, a frame or user code to compute a truth value. An
     # explicit write of an opaque payload is a new revision, even on aliasing.
     kind = type(before)
     if kind is not type(after):
         return False
-    if kind is bool or kind is int or kind is str or kind is bytes or before is None or kind is _Predicate:
+    if kind is bool or kind is int or kind is str or kind is bytes or before is None:
         return before == after
     if kind is date:
         return before == after
@@ -78,9 +86,13 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
         return a.tzinfo is b.tzinfo and a.fold == b.fold and a.replace(tzinfo=None) == b.replace(tzinfo=None)
     if kind is Decimal:
         return cast(Decimal, before).as_tuple() == cast(Decimal, after).as_tuple()
-    if kind is Selection:
-        left_sel, right_sel = cast(Selection[Any], before), cast(Selection[Any], after)
-        return left_sel.empty == right_sel.empty and _same(left_sel.keys, right_sel.keys, depth + 1, budget)
+    sel_mod = sys.modules.get("palier.dataset.selection")
+    if sel_mod is not None:
+        if kind is sel_mod._Predicate:
+            return before == after
+        if kind is sel_mod.Selection:
+            left_sel, right_sel = cast(Any, before), cast(Any, after)
+            return left_sel.empty == right_sel.empty and _same(left_sel.keys, right_sel.keys, depth + 1, budget)
     if kind is tuple:
         left, right = cast(tuple[Any, ...], before), cast(tuple[Any, ...], after)
         if budget is None:
@@ -89,6 +101,27 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
             return False
         budget[0] -= len(left)
         return all(_same(x, y, depth + 1, budget) for x, y in zip(left, right, strict=True))
+    if kind is dict:
+        # Never swallow in-place mutations (d["k"] = 2; s.set(d)): compare only distinct dicts.
+        if before is after:
+            return False
+        left_map, right_map = cast(dict[Any, Any], before), cast(dict[Any, Any], after)
+        if budget is None:
+            budget = [256]
+        if depth >= 8 or len(left_map) != len(right_map) or len(left_map) > budget[0]:
+            return False
+        budget[0] -= len(left_map)
+        safe = _safe_scalar_types()
+        if not (all(type(k) in safe for k in left_map) and all(type(k) in safe for k in right_map)):
+            return False
+        right_typed = {(type(k), k): v for k, v in right_map.items()}
+        if len(right_typed) != len(left_map):
+            return False
+        for k, v in left_map.items():
+            tk = (type(k), k)
+            if tk not in right_typed or not _same(v, right_typed[tk], depth + 1, budget):
+                return False
+        return True
     if kind is frozenset:
         left_set, right_set = cast(frozenset[Any], before), cast(frozenset[Any], after)
         if budget is None:
@@ -96,7 +129,7 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
         if depth >= 8 or len(left_set) != len(right_set) or len(left_set) > budget[0]:
             return False
         budget[0] -= len(left_set)
-        safe = (bool, int, str, bytes, date, _Predicate, type(None))
+        safe = _safe_scalar_types()
         if not (all(type(x) in safe for x in left_set) and all(type(y) in safe for y in right_set)):
             return False
         return {(type(x), x) for x in left_set} == {(type(y), y) for y in right_set}
@@ -105,15 +138,21 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
     return before is after and before is _PENDING
 
 
+EqualsFn = Callable[[Any, Any], bool] | Literal[False] | None
+
+
 class Signal(Generic[T]):
     kind = "state"
 
-    def __init__(self, value: object) -> None:
+    def __init__(self, value: object, *, equals: EqualsFn = None) -> None:
+        if equals is not None and equals is not False and not callable(equals):
+            raise TypeError("equals must be None, False, or a callable(before, after).")
         self.owner = current_owner()
         runtime = self.owner.runtime
         self.id = next(runtime._ids)
         self.version = 0
         self._value = value
+        self._equals: EqualsFn = equals
         self._stale = False
         self._error: tuple[Exception, Failure | None, BaseException | None] | None = None
         self._users: set[Derived[Any]] = set()
@@ -213,8 +252,17 @@ class Signal(Generic[T]):
         """Only fixed-vocabulary metadata, never a value or exception."""
         return {}
 
+    def _equal(self, before: object, after: object) -> bool:
+        if before is _EMPTY or after is _EMPTY or before is _PENDING or after is _PENDING:
+            return before is after and before is _PENDING
+        if self._equals is False:
+            return False
+        if self._equals is not None:
+            return bool(self._equals(before, after))
+        return _same(before, after)
+
     def _replace(self, value: object, error: Exception | None = None) -> bool:
-        if error is None and self._error is None and _same(self._value, value):
+        if error is None and self._error is None and self._equal(self._value, value):
             return False
         self._value = value
         # Bind the occurrence to this revision, including through rollback.
@@ -240,8 +288,8 @@ class State(Signal[T]):
 
     p.state and the controls return one.
     """
-    def __init__(self, value: T) -> None:
-        super().__init__(value)
+    def __init__(self, value: T, *, equals: EqualsFn = None) -> None:
+        super().__init__(value, equals=equals)
         self._guards: list[tuple[Owner, Callable[[T], T]]] = []
 
     def _pull(self) -> None:
@@ -273,10 +321,10 @@ class Derived(Signal[T]):
 
     kind = "derived"
 
-    def __init__(self, compute: Callable[[], T]) -> None:
+    def __init__(self, compute: Callable[[], T], *, equals: EqualsFn = None) -> None:
         if iscoroutinefunction(compute) or isasyncgenfunction(compute):
             raise ReactiveError("@derived is synchronous; read an async source instead.")
-        super().__init__(_EMPTY)
+        super().__init__(_EMPTY, equals=equals)
         self._compute: Callable[[], T] | None = compute
         self._inputs: dict[Signal[Any], int] = {}
         self._dirty = True

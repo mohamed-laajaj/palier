@@ -24,6 +24,8 @@ pub type ShutdownWatch = watch::Receiver<bool>;
 
 /// How long a disconnected user can come back and find their screen intact (default).
 pub const KEEP: Duration = Duration::from_secs(600);
+/// How long a detached session stays live in Python RAM before hibernating to its checkpoint.
+pub const DEFAULT_DETACH_LIVE: Duration = Duration::from_secs(30);
 /// Uploads larger than 256 KiB spool to a `0600` temp file instead of copying over the pipe.
 pub const DISK_UPLOAD_THRESHOLD: usize = 256 * 1024;
 const MAX_SESSION_UPLOAD_BYTES: usize = 200 << 20; // 200 MiB active quota per session
@@ -211,6 +213,7 @@ pub struct ServerConfig {
     pub max_remote_exports: usize,
     pub max_remote_pages: usize,
     pub session_ttl: Duration,
+    pub detach_live: Duration,
     pub export_idle: Duration,
     pub ws_ping_interval: Duration,
     pub cancel_on_disconnect: bool,
@@ -254,6 +257,7 @@ impl Default for ServerConfig {
             max_remote_exports: crate::remote::DEFAULT_REMOTE_EXPORTS,
             max_remote_pages: crate::remote::DEFAULT_REMOTE_PAGES,
             session_ttl: KEEP,
+            detach_live: DEFAULT_DETACH_LIVE,
             export_idle: Duration::from_secs(30),
             ws_ping_interval: Duration::from_secs(20),
             cancel_on_disconnect: true,
@@ -758,17 +762,18 @@ impl App {
                     if let Some(removed) = sessions.remove(&victim_sid) {
                         self.release_global_upload(removed.upload_bytes());
                     }
-                    let idx = self
+                    if let Some(idx) = self
                         .session_worker
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&victim_sid)
-                        .unwrap_or(0);
+                    {
+                        self.decrement_worker_load(idx);
+                    }
                     self.session_ips
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&victim_sid);
-                    self.decrement_worker_load(idx);
                     self.remote.close_session(&victim_sid);
                     true
                 } else {
@@ -918,6 +923,7 @@ impl App {
                                 replay_context: replay_context.clone(),
                             };
                         }
+                        let hibernated = session.is_hibernated();
                         let sync = session.needs_sync(!query.is_empty());
                         let Some(pair) = session.try_attach(sync) else {
                             return Err(io::Error::new(
@@ -925,17 +931,33 @@ impl App {
                                 "maximum WebSocket connections reached for session",
                             ));
                         };
-                        Some((pair, session.waiting_for_worker(), sync))
+                        let assigned_worker = if hibernated {
+                            let Some(idx) = self.pick_least_loaded_worker() else {
+                                session.detach();
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "no Python worker is ready",
+                                ));
+                            };
+                            self.session_worker
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(wanted_sid.clone(), idx);
+                            self.worker_loads[idx].fetch_add(1, Ordering::Relaxed);
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        Some((pair, session.waiting_for_worker(), sync, assigned_worker))
                     }
                 } else {
                     None
                 }
             };
-            if let Some(((snapshot, updates), waiting, sync)) = attached {
+            if let Some(((snapshot, updates), waiting, sync, assigned_worker)) = attached {
+                let target_worker = assigned_worker.unwrap_or_else(|| self.worker_for(&wanted_sid));
                 if waiting
-                    && let Err(error) = self
-                        .restore_session(self.worker_for(&wanted_sid), &wanted_sid)
-                        .await
+                    && let Err(error) = self.restore_session(target_worker, &wanted_sid).await
                 {
                     drop(updates);
                     self.leave(&wanted_sid);
@@ -983,9 +1005,10 @@ impl App {
                         self.release_global_upload(removed_sess.upload_bytes());
                     }
                     ips.remove(&victim_sid);
-                    let victim_worker = map.remove(&victim_sid).unwrap_or(0);
-                    self.decrement_worker_load(victim_worker);
-                    evicted.push((victim_sid, victim_worker));
+                    if let Some(victim_worker) = map.remove(&victim_sid) {
+                        self.decrement_worker_load(victim_worker);
+                        evicted.push((victim_sid, victim_worker));
+                    }
                 }
             }
             while sessions.len() >= self.config.max_sessions {
@@ -1003,9 +1026,10 @@ impl App {
                     self.release_global_upload(removed_sess.upload_bytes());
                 }
                 ips.remove(&victim_sid);
-                let victim_worker = map.remove(&victim_sid).unwrap_or(0);
-                self.decrement_worker_load(victim_worker);
-                evicted.push((victim_sid, victim_worker));
+                if let Some(victim_worker) = map.remove(&victim_sid) {
+                    self.decrement_worker_load(victim_worker);
+                    evicted.push((victim_sid, victim_worker));
+                }
             }
 
             let worker_idx = self.pick_least_loaded_worker().ok_or_else(|| {
@@ -1151,6 +1175,7 @@ impl App {
         let (
             active_sessions,
             detached_sessions,
+            hibernated_sessions,
             total_sessions,
             recovering_sessions,
             checkpoint_bytes,
@@ -1158,9 +1183,10 @@ impl App {
             let sessions = self.sessions();
             let total = sessions.len();
             let active = sessions.values().filter(|s| s.is_attached()).count();
+            let hibernated = sessions.values().filter(|s| s.is_hibernated()).count();
             let recovering = sessions.values().filter(|s| s.recovering()).count();
             let bytes: usize = sessions.values().map(Session::checkpoint_bytes).sum();
-            (active, total - active, total, recovering, bytes)
+            (active, total - active, hibernated, total, recovering, bytes)
         };
         let (table_cas_entries, table_cas_bytes, table_cas_logical_bytes) = {
             let cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
@@ -1193,6 +1219,7 @@ impl App {
             "active_sessions": active_sessions,
             "active_remote_exports": self.remote.active_exports(),
             "detached_sessions": detached_sessions,
+            "hibernated_sessions": hibernated_sessions,
             "total_sessions": total_sessions,
             "max_sessions": self.config.max_sessions,
             "workers": self.workers.len(),
@@ -1230,6 +1257,9 @@ impl App {
              # HELP palier_detached_sessions Detached sessions retained within TTL.\n\
              # TYPE palier_detached_sessions gauge\n\
              palier_detached_sessions {}\n\
+             # HELP palier_hibernated_sessions Detached sessions hibernated to a lightweight checkpoint.\n\
+             # TYPE palier_hibernated_sessions gauge\n\
+             palier_hibernated_sessions {}\n\
              # HELP palier_total_sessions Total sessions in memory.\n\
              # TYPE palier_total_sessions gauge\n\
              palier_total_sessions {}\n\
@@ -1281,6 +1311,7 @@ impl App {
             get_u64("active_sessions"),
             get_u64("active_remote_exports"),
             get_u64("detached_sessions"),
+            get_u64("hibernated_sessions"),
             get_u64("total_sessions"),
             get_u64("table_cas_entries"),
             get_u64("table_cas_bytes"),
@@ -1854,9 +1885,11 @@ impl App {
         }
     }
 
-    /// Forget sessions nobody came back to, cancel timed-out runs, and prune dead Weak CAS pointers.
+    /// Forget abandoned sessions, hibernate detached live sessions past `detach_live`,
+    /// cancel timed-out runs, and prune dead Weak CAS pointers.
     pub async fn sweep(&self) {
         let ttl = self.config.session_ttl;
+        let detach_live = self.config.detach_live;
         let run_timeout = self.config.run_timeout;
         let (gone, timed_out): (Vec<(String, usize)>, Vec<String>) = {
             let mut sessions = self.sessions();
@@ -1869,7 +1902,7 @@ impl App {
                 .filter(|(_, session)| session.is_abandoned(ttl))
                 .map(|(sid, _)| sid.clone())
                 .collect();
-            let mut removed = Vec::with_capacity(ids.len());
+            let mut to_close = Vec::with_capacity(ids.len());
             for sid in ids {
                 self.remote.close_session(&sid);
                 if let Some(removed_sess) = sessions.remove(&sid) {
@@ -1879,9 +1912,28 @@ impl App {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .remove(&sid);
-                let idx = map.remove(&sid).unwrap_or(0);
-                self.decrement_worker_load(idx);
-                removed.push((sid, idx));
+                if let Some(idx) = map.remove(&sid) {
+                    self.decrement_worker_load(idx);
+                    to_close.push((sid, idx));
+                }
+            }
+            if !detach_live.is_zero() && detach_live < ttl {
+                let hib_ids: Vec<String> = sessions
+                    .iter()
+                    .filter(|(_, session)| session.should_hibernate(detach_live))
+                    .map(|(sid, _)| sid.clone())
+                    .collect();
+                for sid in hib_ids {
+                    self.remote.close_session(&sid);
+                    if let Some(session) = sessions.get_mut(&sid) {
+                        let freed = session.hibernate();
+                        self.release_global_upload(freed);
+                    }
+                    if let Some(idx) = map.remove(&sid) {
+                        self.decrement_worker_load(idx);
+                        to_close.push((sid, idx));
+                    }
+                }
             }
             let mut timed_out = Vec::new();
             if let Some(limit) = run_timeout {
@@ -1895,7 +1947,7 @@ impl App {
                     }
                 }
             }
-            (removed, timed_out)
+            (to_close, timed_out)
         };
         for (sid, idx) in &gone {
             if let Err(error) = self.tell(*idx, &ToWorker::Close { sid }).await {
@@ -2738,5 +2790,66 @@ mod tests {
             .unwrap();
         assert!(!resumed);
         assert_ne!(sid1, sid2);
+    }
+
+    #[tokio::test]
+    async fn hibernation_releases_tables_and_restores_on_rejoin() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(
+            stdins,
+            ServerConfig {
+                detach_live: Duration::from_millis(50),
+                session_ttl: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        app.apply(
+            FromWorker::Table {
+                sid: sid.clone(),
+                name: "t-hib".into(),
+            },
+            bytes,
+        );
+        app.apply(
+            FromWorker::Checkpoint {
+                sid: sid.clone(),
+                state: Some(
+                    serde_json::value::RawValue::from_string(r#"{"n":42}"#.into()).unwrap(),
+                ),
+            },
+            Vec::new(),
+        );
+        assert_eq!(app.metrics()["table_cas_entries"], 1);
+        drop(rx);
+        app.leave(&sid);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        app.sweep().await;
+        let m = app.metrics();
+        assert_eq!(m["hibernated_sessions"], 1);
+        assert_eq!(m["table_cas_entries"], 0);
+        assert_eq!(m["worker_loads"], json!([0]));
+        assert!(m["checkpoint_bytes"].as_u64().unwrap() > 0);
+        assert!(app.session_exists(&sid));
+
+        // Rejoining re-assigns a worker and transitions out of hibernation cleanly.
+        let (sid2, resumed, _, _rx2) = app
+            .join(Some(sid.clone()), HashMap::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(sid2, sid);
+        assert!(resumed);
+        assert_eq!(app.metrics()["hibernated_sessions"], 0);
+        assert_eq!(app.metrics()["worker_loads"], json!([1]));
     }
 }

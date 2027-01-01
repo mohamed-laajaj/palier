@@ -74,9 +74,13 @@ def test_structural_same_skips_redundant_downstream_recompute():
     assert not _same(p.Selection(("a",)), p.Selection(("b",)))
     assert _same(frozenset({1, 2}), frozenset({1, 2}))
     assert _same(("x", 1), ("x", 1))
-    # Mutable containers stay conservative so in-place callers are never missed.
+    # Lists and aliased dicts stay conservative so in-place callers are never missed;
+    # distinct equal scalar-keyed dicts short-circuit downstream recomputation.
     assert not _same([1, 2], [1, 2])
-    assert not _same({"a": 1}, {"a": 1})
+    same_ref = {"a": 1}
+    assert not _same(same_ref, same_ref)
+    assert _same({"a": 1}, {"a": 1})
+    assert not _same({1: "a"}, {True: "a"})
 
     runs = 0
     rt = Runtime()

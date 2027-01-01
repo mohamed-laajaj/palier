@@ -1,0 +1,3 @@
+"""Single source of truth for the Palier package version (zero heavy imports)."""
+
+__version__ = "1.2.0"

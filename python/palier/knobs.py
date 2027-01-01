@@ -28,6 +28,8 @@ KNOWN_ENV_VARS: frozenset[str] = frozenset({
     "PALIER_BASE_PATH",
     "PALIER_CANCEL_GRACE_MS",
     "PALIER_CANCEL_ON_DISCONNECT",
+    "PALIER_DETACH_LIVE_S",
+    "PALIER_DUCKDB_IDLE_S",
     "PALIER_EXPORT_IDLE_MS",
     "PALIER_FRAME_ANCESTORS",
     "PALIER_INSPECT",
@@ -53,6 +55,7 @@ KNOWN_ENV_VARS: frozenset[str] = frozenset({
     "PALIER_RESULT_DIR",
     "PALIER_RESULT_MAX_BYTES",
     "PALIER_RUN_TIMEOUT_S",
+    "PALIER_RUNNER_THREADS",
     "PALIER_SERVER",
     "PALIER_SESSION_TTL_S",
     "PALIER_SHUTDOWN_GRACE_S",
@@ -224,6 +227,8 @@ def validate_worker_env(environ: Mapping[str, str] | None = None) -> bool:
         environ=env,
     )
     env_int("PALIER_MAX_PG_SNAPSHOTS", default=16, minimum=1, maximum=1024, environ=env)
+    env_int("PALIER_RUNNER_THREADS", default=0, minimum=0, maximum=64, environ=env)
+    env_float("PALIER_DUCKDB_IDLE_S", default=15.0, minimum=0.0, environ=env)
     return isolated
 
 
@@ -243,6 +248,7 @@ def validate_runtime_env(environ: Mapping[str, str] | None = None) -> tuple[bool
     env_int("PALIER_MAX_REMOTE_EXPORTS", default=4, minimum=1, maximum=256, environ=env)
     env_int("PALIER_MAX_REMOTE_PAGES", default=8, minimum=1, maximum=256, environ=env)
     env_int("PALIER_SESSION_TTL_S", default=600, minimum=1, environ=env)
+    env_int("PALIER_DETACH_LIVE_S", default=30, minimum=0, environ=env)
     env_int("PALIER_WS_PING_S", default=20, minimum=1, environ=env)
     env_int("PALIER_SHUTDOWN_GRACE_S", default=5, minimum=1, environ=env)
     env_int("PALIER_EXPORT_IDLE_MS", default=30_000, minimum=1, environ=env)

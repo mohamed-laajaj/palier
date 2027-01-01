@@ -2,6 +2,16 @@
 
 [Français](fr/MIGRATION.md) · [Runtime guide](REACTIVITY.txt)
 
+## From Palier 1.2 to 1.3
+
+The Python and dependency floors are unchanged. Check these defaults before upgrading:
+
+1. **Session isolation.** Sessions can share a thread. Do not store user data in `threading.local()` or imported module globals. Use session state instead. Reserve `@p.resource` for thread-safe values independent of the current user. A blocking call can delay other sessions on the same thread. See [worker sizing](SIZING.md).
+2. **Reconnects.** After a disconnect, Palier can release an idle session's live view after 30 seconds if the latest revision has a complete checkpoint. Mount code may run again on restore. Keep side effects in commands. Set `PALIER_DETACH_LIVE_S=0` to disable hibernation. The detached session still expires after `PALIER_SESSION_TTL_S` (600 seconds by default); a checkpoint does not survive a server restart.
+3. **DuckDB files.** Prefer immutable, versioned files for [direct paging](REMOTE_TABLES.md#duckdb). Refresh a stale view after HTTP 410. If the file can change and you need a stable result, pass `snapshot=True` to `p.sql.duckdb`. Other projections, including explicit sorts and limits, may still need temporary disk space. Read-only connections stay open for 15 seconds when idle. For immediate replacement, especially on Windows, set `PALIER_DUCKDB_IDLE_S=0` and wait for all readers to finish.
+4. **Reactive equality.** If your app relies on every write notifying observers, pass `equals=False` to `p.state` or `p.derived`. Distinct small dictionaries with equal supported values and matching key types and order can now suppress notifications. The existing `p.derived(compute=...)` form remains valid.
+5. **Operations.** Review [limits and quotas](OPERATIONS.md#limits-and-quotas). A local table that exceeds the available cache budget can show an error instead of a broken link. Monitor `publication_failures` and `hibernation_blocked`. If `lost_events` increases, check application receipts before retrying a command.
+
 ## From Palier 1.1 to 1.2
 
 Palier 1.2.0 keeps the 1.x stable Python API compatible while tightening runtime defaults and sanitization. Check these behavioral changes when upgrading from 1.1.0:

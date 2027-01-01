@@ -9,6 +9,16 @@ import pytest
 from palier.reactive import ReactiveError, Runtime, watch
 
 
+def test_derived_accepts_the_compute_keyword():
+    runtime = Runtime()
+    with runtime.mount():
+        units = p.state(2)
+        total = p.derived(compute=lambda: units() * 10)
+    assert total.peek() == 20
+    units.set(3)
+    assert total.peek() == 30
+
+
 def test_diamond_and_multiple_sources_stabilize_before_any_publication():
     runtime = Runtime()
     seen = []

@@ -39,8 +39,8 @@ def serve(script, *, inspect=False):
             end = time.monotonic() + 30
             while proc.poll() is None and time.monotonic() < end:
                 try:
-                    endpoint = "/health"
-                    with urllib.request.urlopen(base + endpoint, timeout=1) as response:
+                    # The HTTP listener can be live before Python can accept a session.
+                    with urllib.request.urlopen(base + "/ready", timeout=1) as response:
                         if response.status == 200:
                             break
                 except OSError:

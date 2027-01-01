@@ -276,7 +276,6 @@ def state(
 @overload
 def derived(
     compute: Callable[[], T],
-    /,
     *,
     equals: EqualsFn = None,
 ) -> Derived[T]: ...
@@ -285,7 +284,6 @@ def derived(
 @overload
 def derived(
     compute: None = None,
-    /,
     *,
     equals: EqualsFn = None,
 ) -> Callable[[Callable[[], T]], Derived[T]]: ...
@@ -293,7 +291,6 @@ def derived(
 
 def derived(
     compute: Callable[[], T] | None = None,
-    /,
     *,
     equals: EqualsFn = None,
 ) -> Derived[T] | Callable[[Callable[[], T]], Derived[T]]:

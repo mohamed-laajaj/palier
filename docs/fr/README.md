@@ -30,7 +30,7 @@ python -m pip install palier
 Les paquets binaires pour macOS (Apple silicon), Windows (x86-64), Linux (manylinux x86-64) et Linux ARM64 (manylinux aarch64) incluent le serveur Rust. Pour compiler depuis les sources, installez Rust puis lancez :
 
 ```sh
-git clone --branch v1.2.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
+git clone --branch v1.3.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
 cd palier
 python -m pip install ".[data,duckdb,plotly]"
 ```

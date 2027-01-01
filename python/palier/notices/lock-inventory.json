@@ -1,7 +1,7 @@
 {
   "schema": "palier-third-party-inventory/v1",
-  "cargo_toml_sha256": "83db24368975f791a079a99ad63dc2d1e1023be04f750e37b1f6a8eed560a1ce",
-  "cargo_lock_sha256": "922de83d4a5b8c42fd19957d620b073c881b876d7e30d400c6c4241cd0ee3f81",
+  "cargo_toml_sha256": "2da280e1f9db6f6afde96cdae6fefeea5ae89dfe572cd2414878390576257502",
+  "cargo_lock_sha256": "bd00ead6ff0e38183a5340df0c9df90fe441e0e055e987d06baf891098968b7b",
   "ofl_sha256": "1781d2806a07d91c4edf4740b88449fab7d0eadad53f7c351b94cd4d4eb8c00f",
   "bundled_assets": [
     {

@@ -2,6 +2,14 @@
 
 [English](../../CHANGELOG.md) · [Prise en main](README.md)
 
+## 1.3.0 — 1er janvier 2027
+
+- Chaque worker partagé utilise désormais un nombre borné de threads au lieu d’en créer un par session. Chaque session reste sur le même thread et conserve son propre contexte Python. Avec `@p.resource`, les sessions d’un même worker peuvent partager une valeur qui supporte les accès concurrents.
+- Après 30 secondes de déconnexion, Palier peut libérer le moteur Python et la vue Rust d’une session inactive si son point de reprise est complet et à jour. Les reconnexions simultanées partagent une seule restauration, sans rejouer les commandes. Voir le [guide de dimensionnement](SIZING.md).
+- Les tables distantes DuckDB éligibles se lisent directement dans le fichier, sans copie Parquet privée. Un changement détecté du fichier invalide la référence (HTTP 410). Utilisez `snapshot=True` pour figer un résultat. Les connexions en lecture seule sont réutilisées par fichier.
+- Ajout de `equals=` à `p.state` et `p.derived`. Deux petits dictionnaires égaux peuvent éviter des recalculs sans masquer les changements d’ordre ou de type des clés. La CLI diffère le chargement de PyArrow. Les histogrammes utilisent les opérations vectorisées d’Arrow lorsqu’elles préservent les effectifs par classe.
+- Le serveur vérifie la disponibilité des tables et des fichiers avant de publier une vue. Les exports XLSX directs de DuckDB contrôlent les horodatages de toutes les lignes filtrées avant l’envoi des en-têtes. De nouvelles métriques signalent les obstacles à l’hibernation, les échecs de publication et les événements dont l’issue reste incertaine. Voir les [notes de migration](MIGRATION.md#de-palier-12-vers-13).
+
 ## 1.2.0 — 1er janvier 2027
 
 - Ajout de `p.code`, `p.progress`, `p.image`, `p.expander` et `p.input(..., secret=True)` pour les champs masqués (jamais enregistrés dans le stockage navigateur ni dans l’URL).

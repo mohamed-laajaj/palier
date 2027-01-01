@@ -178,3 +178,26 @@ def test_guide_example_mounts(path, code, tmp_path, mount):
             return
     assert not [op for op in ops if op.get("kind") == "error"]
     assert any(op["op"] == "set" for op in ops)
+
+
+def test_guide_indexes_list_all_guides_and_readme_preview_exists():
+    en_index = (ROOT / "docs/README.md").read_text(encoding="utf-8")
+    en_guides = {
+        p.name for p in (ROOT / "docs").iterdir() if p.is_file() and p.suffix in {".md", ".txt"} and p.name != "README.md"
+    }
+    missing_en = sorted(name for name in en_guides if f"({name})" not in en_index)
+    assert not missing_en, f"docs/README.md is missing guides: {missing_en}"
+
+    fr_index = (ROOT / "docs/fr/GUIDES.md").read_text(encoding="utf-8")
+    fr_guides = {
+        p.name
+        for p in (ROOT / "docs/fr").iterdir()
+        if p.is_file() and p.suffix in {".md", ".txt"} and p.name not in {"README.md", "GUIDES.md", "BRAND.md", "CHANGELOG.md"}
+    }
+    missing_fr = sorted(name for name in fr_guides if f"({name})" not in fr_index)
+    assert not missing_fr, f"docs/fr/GUIDES.md is missing guides: {missing_fr}"
+
+    preview = ROOT / "docs/assets/sales-app.png"
+    assert preview.is_file() and preview.stat().st_size > 10_000
+    assert "docs/assets/sales-app.png" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "../assets/sales-app.png" in (ROOT / "docs/fr/README.md").read_text(encoding="utf-8")

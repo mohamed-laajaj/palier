@@ -56,7 +56,7 @@ include = [
     "/tools/native/third_party_notices.py", "/tools/native/docker_healthcheck.py",
     "/server/Cargo.toml", "/server/Cargo.lock", "/server/src", "/server/web",
     "/assets/studio", "/brand", "/docs/DEBUG_ONLY_CHECKS.md",
-    "/docs/fr/", "/docs/CHARTS.md", "/docs/EXAMPLES.md", "/docs/REPORTS.md", "/docs/STUDIO.md", "/CHANGELOG.md",
+    "/docs/fr/", "/docs/README.md", "/docs/CHARTS.md", "/docs/EXAMPLES.md", "/docs/REPORTS.md", "/docs/STUDIO.md", "/CHANGELOG.md",
     "/llms.txt", "/SECURITY.md", "/docs/REACTIVITY.txt", "/docs/MIGRATION.md", "/docs/THREAT_MODEL.md", "/docs/REMOTE_TABLES.md",
     "/docs/COMPATIBILITY.md", "/docs/DEPLOYMENT.md", "/docs/OPERATIONS.md", "/docs/CONFIGURATION.md", "/docs/ERRORS.md", "/docs/MODULES.md", "/docs/DEPENDENCIES.md",
     "/docs/SIZING.md", "/docs/CHAT.md", "/docs/CHAT_ARCHITECTURE.md",

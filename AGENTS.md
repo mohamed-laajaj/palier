@@ -21,7 +21,7 @@ Help Python developers turn data into trustworthy apps without a frontend build 
 ## Change and verify
 
 - Keep each branch and PR focused on one outcome; keep unrelated refactors out. Avoid growing monolithic modules (`server/src/http.rs`, `tables.rs`, `app.rs`, `python/palier/export.py`) when a responsibility can be cleanly isolated.
-- Add a focused regression test next to related tests. Keep English and French user docs in sync when public behavior changes, and keep `llms.txt` aligned with `palier docs --llm`.
+- Add a focused regression test next to related tests. Follow the two-tier EN/FR doc rule in [CONTRIBUTING.md](CONTRIBUTING.md), and keep `llms.txt` aligned with `palier docs --llm`.
 - Start with the narrowest relevant test. For a quick local pass after setup, run `bash scripts/devloop.sh --landing` (see [CONTRIBUTING.md](CONTRIBUTING.md) for full checks).
 - Do not spawn parallel review agents by default; reserve independent contradiction or qualification for engine, public API, data/SQL, multi-session, or release changes.
 

@@ -56,5 +56,5 @@ python -m pytest -q
 
 - **Dependencies**: keep runtime dependencies minimal. Do not add upper version caps in `pyproject.toml`. If you change `server/Cargo.lock`, run `python tools/native/third_party_notices.py --write`.
 - **Compatibility**: follow [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). Do not break stable `p.*` signatures in `1.x`.
-- **Documentation**: keep `docs/` and `docs/fr/` in sync for any setting, CLI option, or public API change.
+- **Documentation (two-tier EN/FR)**: keep Tier 1 entry & contract docs (`README.md`, `docs/README.md`, `docs/EXAMPLES.md`, `docs/COMPATIBILITY.md`, `CHANGELOG.md` and their `docs/fr/` counterparts) in sync in the same PR. For Tier 2 reference guides (`OPERATIONS`, `SIZING`, `REMOTE_TABLES`, `CHAT_ARCHITECTURE`, etc.), update English immediately and batch-sync French before a release PR (noting the synchronized version at the top when needed).
 - **Security**: report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).

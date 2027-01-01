@@ -71,7 +71,7 @@ def serve(palier: str, folder: Path, env: dict, *, studio: bool):
             end = time.monotonic() + 30
             while server.poll() is None and time.monotonic() < end:
                 try:
-                    with urllib.request.urlopen(url + ("/project" if studio else "/health"), timeout=1) as response:
+                    with urllib.request.urlopen(url + ("/project" if studio else "/ready"), timeout=1) as response:
                         if response.status == 200:
                             break
                 except OSError:

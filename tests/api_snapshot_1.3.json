@@ -1,0 +1,2734 @@
+{
+  "version": "1.3.0",
+  "exports": [
+    "ALL",
+    "CancelToken",
+    "ChatBlock",
+    "ChatProposal",
+    "ChatSnapshot",
+    "ChatStore",
+    "ChatTurn",
+    "ChatView",
+    "Command",
+    "Context",
+    "Derived",
+    "NULL",
+    "Query",
+    "Resource",
+    "Selection",
+    "State",
+    "Theme",
+    "UploadedFile",
+    "analysis",
+    "area",
+    "badge",
+    "bar",
+    "between",
+    "bullet",
+    "button",
+    "callout",
+    "card",
+    "chat",
+    "chat_store",
+    "code",
+    "col",
+    "command",
+    "component",
+    "count",
+    "count_distinct",
+    "data",
+    "date",
+    "derived",
+    "download",
+    "expander",
+    "filters",
+    "form",
+    "grid",
+    "gt",
+    "gte",
+    "heatmap",
+    "histogram",
+    "image",
+    "input",
+    "line",
+    "locale",
+    "lt",
+    "lte",
+    "markdown",
+    "max",
+    "mean",
+    "median",
+    "metric",
+    "metrics",
+    "min",
+    "navigation",
+    "ne",
+    "number",
+    "page",
+    "page_link",
+    "plotly",
+    "progress",
+    "quantile",
+    "query",
+    "resource",
+    "scatter",
+    "select",
+    "sidebar",
+    "slider",
+    "sql",
+    "state",
+    "stream",
+    "sum",
+    "table",
+    "tabs",
+    "text",
+    "textarea",
+    "title",
+    "toggle",
+    "upload",
+    "view",
+    "waterfall"
+  ],
+  "parameters": {
+    "bot.block": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "fn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "bot.on_message": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "func",
+        "kind": "POSITIONAL_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "capture",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.abridge_agui": [
+      {
+        "name": "events",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "tools",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "custom",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_tool_calls",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_args_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.aiter_sse": [
+      {
+        "name": "lines",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "cancel_token",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_event_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.anthropic_messages": [
+      {
+        "name": "messages",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "context",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "include_summaries",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "include_actions",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.astream_anthropic": [
+      {
+        "name": "stream",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "chat_adapters.astream_gemini": [
+      {
+        "name": "stream",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "chat_adapters.astream_openai": [
+      {
+        "name": "stream",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "chat_adapters.bridge_agui": [
+      {
+        "name": "events",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "tools",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "custom",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_tool_calls",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_args_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.gemini_contents": [
+      {
+        "name": "messages",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "context",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "include_summaries",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "include_actions",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.iter_sse": [
+      {
+        "name": "lines",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "cancel_token",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_event_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.openai_messages": [
+      {
+        "name": "messages",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "system",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "context",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "include_summaries",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "include_actions",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "chat_adapters.stream_anthropic": [
+      {
+        "name": "stream",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "chat_adapters.stream_gemini": [
+      {
+        "name": "stream",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "chat_adapters.stream_openai": [
+      {
+        "name": "stream",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "turn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.aggregate": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "named",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.count": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.count_distinct": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.distinct": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.group_by": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "columns",
+        "kind": "VAR_POSITIONAL",
+        "has_default": false
+      }
+    ],
+    "d.limit": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "rows",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.max": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.mean": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.median": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.min": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.quantile": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "q",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.select": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "columns",
+        "kind": "VAR_POSITIONAL",
+        "has_default": false
+      }
+    ],
+    "d.sort": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "columns",
+        "kind": "VAR_POSITIONAL",
+        "has_default": false
+      },
+      {
+        "name": "descending",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "nulls_last",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "d.sum": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.to_arrow": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.to_pandas": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.to_polars": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.where": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "filters",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "d.with_columns": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "named",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.analysis": [
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.area": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "y",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "color",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "agg",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "order",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "zoom_group",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "y_ref",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "stacked",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "cadence",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.badge": [
+      {
+        "name": "body",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "tone",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.bar": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "y",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "color",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "agg",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "order",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "zoom_group",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "horizontal",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "y_ref",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "stacked",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.between": [
+      {
+        "name": "low",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "high",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      }
+    ],
+    "p.bullet": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "y",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "target",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.button": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "command",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "args",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "variant",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "queue",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.callout": [
+      {
+        "name": "body",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "tone",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.card": [
+      {
+        "name": "title",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "subtitle",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.chat": [
+      {
+        "name": "title",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "placeholder",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "suggestions",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "attachments",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "timeout",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "store",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.chat_store": [
+      {
+        "name": "path",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.code": [
+      {
+        "name": "body",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "language",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.col": [
+      {
+        "name": "name",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.command": [
+      {
+        "name": "func",
+        "kind": "POSITIONAL_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "invalidates",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.component": [
+      {
+        "name": "js",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "props",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "fallback",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.count": [],
+    "p.count_distinct": [
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.data": [
+      {
+        "name": "source",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "cache",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.date": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "min",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "range",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.derived": [
+      {
+        "name": "compute",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "equals",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.download": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "data",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "filename",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "mime",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "safe_formulas",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "excel_types",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.expander": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "expanded",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.filters": [
+      {
+        "name": "title",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "subtitle",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.form": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "on_submit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.grid": [
+      {
+        "name": "cols",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "gap",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "min_width",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "align",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.gt": [
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.gte": [
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.heatmap": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "y",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "agg",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.histogram": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "bins",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.image": [
+      {
+        "name": "source",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "alt",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "caption",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "width",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.input": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "placeholder",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_chars",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "secret",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.line": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "y",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "color",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "agg",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "cadence",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "zero",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "reference",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "order",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "zoom_group",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "y_ref",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "points",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.locale": [],
+    "p.lt": [
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.lte": [
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.markdown": [
+      {
+        "name": "body",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.max": [
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.mean": [
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.median": [
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.metric": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "delta",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "delta_color",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "sparkline",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "chart_type",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.metrics": [
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.min": [
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.navigation": [
+      {
+        "name": "pages",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "default",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "keep_alive",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "labels",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.ne": [
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.number": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "min",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "step",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.page": [
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "layout",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "theme",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "locale",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.page_link": [
+      {
+        "name": "page",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.plotly": [
+      {
+        "name": "fig",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.progress": [
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.quantile": [
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "q",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.query": [
+      {
+        "name": "func",
+        "kind": "POSITIONAL_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "inputs",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "cache_key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "scope",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "ttl",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "stale_while_revalidate",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.resource": [
+      {
+        "name": "factory",
+        "kind": "POSITIONAL_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "close",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.scatter": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "y",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "color",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "size",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "zoom_group",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "y_ref",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.select": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "options",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "multiple",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "empty",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.slider": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "min",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "max",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "step",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.sql.bigquery": [
+      {
+        "name": "table",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "project",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "location",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "maximum_bytes_billed",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "read_api",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "snapshot",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_rows",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "policy",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "cache",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.sql.duckdb": [
+      {
+        "name": "table",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "database",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "max_rows",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "policy",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "snapshot",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "cache",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.sql.postgres": [
+      {
+        "name": "table",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "dsn",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "max_rows",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "policy",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "cache",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.sql.query": [
+      {
+        "name": "conn",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "statement",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "params",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      }
+    ],
+    "p.state": [
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "equals",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.stream": [
+      {
+        "name": "func",
+        "kind": "POSITIONAL_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "inputs",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.sum": [
+      {
+        "name": "column",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.table": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "row_key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "border",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "searchable",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "remote",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_local_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "target_batch_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "highlight",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "remember_columns",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.tabs": [
+      {
+        "name": "labels",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "default",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "lazy",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "keep_alive",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.text": [
+      {
+        "name": "body",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.textarea": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "placeholder",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_chars",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.title": [
+      {
+        "name": "body",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "level",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.toggle": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "value",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.upload": [
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "max_bytes",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "disabled",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "p.view": [
+      {
+        "name": "render",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "p.waterfall": [
+      {
+        "name": "data",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "x",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "y",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "start",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "start_label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "end_label",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "format",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "unit",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "height",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "span",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "select",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "bind",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "sql_dataset.refresh": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "turn.block": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "renderer",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "summary",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "kwargs",
+        "kind": "VAR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "turn.propose": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "command",
+        "kind": "KEYWORD_ONLY",
+        "has_default": false
+      },
+      {
+        "name": "args",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "title",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "detail",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "tone",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "key",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "turn.snapshot": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "table",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ],
+    "turn.source": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "label",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "detail",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      },
+      {
+        "name": "url",
+        "kind": "KEYWORD_ONLY",
+        "has_default": true
+      }
+    ],
+    "turn.status": [
+      {
+        "name": "self",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      },
+      {
+        "name": "message",
+        "kind": "POSITIONAL_OR_KEYWORD",
+        "has_default": false
+      }
+    ]
+  }
+}

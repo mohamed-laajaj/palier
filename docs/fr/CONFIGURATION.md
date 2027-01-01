@@ -48,6 +48,8 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 | Variable | Option CLI | Valeurs acceptées | Défaut | Rôle |
 |---|---|---|---|---|
 | `PALIER_WORKERS` | `--workers` | entier `1..=32` | `1` | Nombre de slots worker Python supervisés par Rust |
+| `PALIER_RUNNER_THREADS` | — | entier `0..=64` (`0` = auto) | `0` (`min(16, max(4, cœurs))`) | Nombre maximal de threads acteurs partitionnés par worker Python |
+| `PALIER_DUCKDB_IDLE_S` | — | flottant fini `>= 0` (`0` désactive le pool) | `15.0` | Secondes d’inactivité avant fermeture d’une connexion maître DuckDB en lecture seule |
 | `PALIER_ISOLATE_SESSIONS` | `--isolate-sessions` | booléen | auto (`true` si délai `> 0`, sinon `false`) | Exécuter chaque session dans un processus Python dédié |
 | `PALIER_RUN_TIMEOUT_S` | `--run-timeout` | entier `>= 0` (`0` désactive) | `0` | Durée maximale d’un tour en secondes avant annulation |
 | `PALIER_CANCEL_GRACE_MS` | `--cancel-grace-ms` | entier `0..=60000` | `2000` | Millisecondes avant arrêt forcé d’un interpréteur isolé bloqué |
@@ -70,6 +72,7 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 | `PALIER_MAX_REMOTE_EXPORTS` | entier `1..=256` | `4` | Nombre maximal d’exports distants en flux simultanés par instance |
 | `PALIER_MAX_REMOTE_PAGES` | entier `1..=256` | `8` | Nombre maximal de requêtes simultanées de pages distantes par instance |
 | `PALIER_SESSION_TTL_S` | entier `>= 1` | `600` | Durée en secondes avant expiration d’une session détachée |
+| `PALIER_DETACH_LIVE_S` | entier `>= 0` (`0` désactive) | `30` | Durée en secondes avant hibernation d’une session détachée vers son checkpoint de 64 Kio |
 | `PALIER_WS_PING_S` | entier `>= 1` | `20` | Intervalle de battement WebSocket en secondes |
 | `PALIER_SHUTDOWN_GRACE_S` | entier `>= 1` | `5` | Délai en secondes partagé par les requêtes HTTP ouvertes et les commandes admises. L’arrêt des workers peut ensuite prendre autant de temps. |
 | `PALIER_EXPORT_IDLE_MS` | entier `>= 1` | `30000` | Délai d’inactivité en millisecondes des exports distants en flux |

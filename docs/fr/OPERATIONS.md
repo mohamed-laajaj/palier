@@ -171,6 +171,7 @@ Une saisie locale encore en file peut reprendre si l’identité et le contrôle
 | Sessions par instance. À saturation, la plus anciennement déconnectée est supprimée ; si toutes sont connectées, 503 | 500 | `PALIER_MAX_SESSIONS` |
 | Sessions par adresse IP cliente (0 désactive le plafond par IP) | 0 (désactivé) | `PALIER_MAX_SESSIONS_PER_IP` |
 | Durée de conservation d’une session déconnectée | 600 s | `PALIER_SESSION_TTL_S` |
+| Délai avant l’hibernation d’une session détachée sur son point de reprise de 64 Kio (0 désactive l’hibernation) | 30 s | `PALIER_DETACH_LIVE_S` |
 | Connexions simultanées. `/health` et `/ready` sont **exemptés** pour rester joignables à saturation | 2048 | `PALIER_MAX_CONNECTIONS` |
 | Délai de lecture des en-têtes HTTP (protection slowloris) | 15 s | fixe |
 | Budget mémoire du cache de tables locales en Rust (0 désactive l’éviction par taille) | 0 (désactivé) | `PALIER_MAX_TABLE_BYTES` |
@@ -212,6 +213,7 @@ Les réglages oui/non lisent `1`, `true`, `yes`, `on` et `0`, `false`, `no`, `of
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `PALIER_WORKERS` | 1 | Processus Python, de 1 à 32. Équivaut à `--workers` |
+| `PALIER_RUNNER_THREADS` | 0 (auto) | Threads d’acteurs réutilisés par worker, de 0 (`min(16, max(4, nb_cœurs))`) à 64 |
 | `PALIER_MAX_SESSIONS` | 500 | De 1 à 100000 |
 | `PALIER_MAX_SESSIONS_PER_IP` | 0 (désactivé) | Nombre maximal de sessions par IP cliente, de 0 à 100000 |
 | `PALIER_MAX_CONNECTIONS` | 2048 | De 1 à 100000 (`/health` et `/ready` exemptés) |
@@ -220,6 +222,8 @@ Les réglages oui/non lisent `1`, `true`, `yes`, `on` et `0`, `false`, `no`, `of
 | `PALIER_MAX_REMOTE_PAGES` | 8 | Requêtes simultanées de pages distantes par instance, de 1 à 256 |
 | `PALIER_MAX_PG_SNAPSHOTS` | 16 | Transactions snapshot PostgreSQL simultanées par worker, de 1 à 1024 |
 | `PALIER_SESSION_TTL_S` | 600 | Secondes, au moins 1 |
+| `PALIER_DETACH_LIVE_S` | 30 | Secondes pendant lesquelles une session détachée reste vivante en Python avant d’hiberner sur son point de reprise (0 désactive l’hibernation) |
+| `PALIER_DUCKDB_IDLE_S` | 15 | Secondes pendant lesquelles une connexion DuckDB en lecture seule du pool reste ouverte avant de libérer le verrou fichier (0 désactive le pool) |
 | `PALIER_RATE_LIMIT_RPS` | 0 (désactivé) | Zéro ou plus |
 | `PALIER_RESULT_MAX_BYTES` | 2147483648 | Octets par processus Python, au moins 1 |
 

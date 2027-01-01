@@ -171,6 +171,7 @@ A queued local edit can resume when both identity and control match. An edit alr
 | Sessions per instance. When full, the longest disconnected one is dropped; if all are connected, 503 | 500 | `PALIER_MAX_SESSIONS` |
 | Sessions per client IP (0 disables the per-IP cap) | 0 (off) | `PALIER_MAX_SESSIONS_PER_IP` |
 | Time a disconnected session is kept | 600 s | `PALIER_SESSION_TTL_S` |
+| Grace period before a detached session hibernates to its 64 KiB checkpoint (0 disables hibernation) | 30 s | `PALIER_DETACH_LIVE_S` |
 | Concurrent connections. `/health` and `/ready` are **exempt** so probes still succeed at saturation | 2048 | `PALIER_MAX_CONNECTIONS` |
 | HTTP request header read timeout (slowloris protection) | 15 s | fixed |
 | Table cache byte budget in Rust (0 disables size eviction) | 0 (off) | `PALIER_MAX_TABLE_BYTES` |
@@ -212,6 +213,7 @@ Yes/no settings read `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`. Any
 | Variable | Default | Meaning |
 |---|---|---|
 | `PALIER_WORKERS` | 1 | Python worker processes, 1 to 32. Same as `--workers` |
+| `PALIER_RUNNER_THREADS` | 0 (auto) | Reusable actor shard threads per worker, 0 (`min(16, max(4, cpu_count))`) to 64 |
 | `PALIER_MAX_SESSIONS` | 500 | 1 to 100000 |
 | `PALIER_MAX_SESSIONS_PER_IP` | 0 (off) | Maximum sessions per client IP, 0 to 100000 |
 | `PALIER_MAX_CONNECTIONS` | 2048 | 1 to 100000 (`/health` and `/ready` exempt) |
@@ -220,6 +222,8 @@ Yes/no settings read `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`. Any
 | `PALIER_MAX_REMOTE_PAGES` | 8 | Concurrent remote table page requests per instance, 1 to 256 |
 | `PALIER_MAX_PG_SNAPSHOTS` | 16 | Concurrent PostgreSQL snapshot transactions per worker, 1 to 1024 |
 | `PALIER_SESSION_TTL_S` | 600 | Seconds, at least 1 |
+| `PALIER_DETACH_LIVE_S` | 30 | Seconds a detached session stays live in Python before hibernating to its checkpoint (0 disables hibernation) |
+| `PALIER_DUCKDB_IDLE_S` | 15 | Seconds an idle pooled read-only DuckDB connection stays open before releasing its file lock (0 disables pooling) |
 | `PALIER_RATE_LIMIT_RPS` | 0 (off) | Zero or more |
 | `PALIER_RESULT_MAX_BYTES` | 2147483648 | Bytes per Python process, at least 1 |
 

@@ -87,6 +87,10 @@ Un résultat supplanté avant publication est libéré dès le départ de son de
 
 ### DuckDB
 
+Les sources `p.sql.duckdb("orders", database="orders.duckdb")` sur fichier mutualisent une connexion maître `read_only=True` par chemin et ouvrent un curseur léger par requête, en libérant automatiquement le verrou OS après `PALIER_DUCKDB_IDLE_S` secondes d’inactivité (défaut `15`, ou `0` pour fermer après chaque requête) ou lors d’un `.refresh()`.
+
+Par défaut (`snapshot=False`), une table distante sur table de base DuckDB sur fichier pagine, filtre, trie et exporte en flux directement via des curseurs DuckDB sans spooling Parquet sur disque ; si le fichier est modifié ou remplacé atomiquement (`(inode, mtime, size)`), les lectures suivantes échouent explicitement en HTTP 410 au lieu de mélanger deux versions. Passez `snapshot=True` (ou utilisez `p.sql.query(...)` / `:memory:`) pour figer un instantané Parquet privé sur disque afin que les exports continuent de servir les lignes d’origine même si un écrivain externe modifie la base juste après.
+
 En mode automatique, `EXPLAIN` fournit une estimation avant lecture. Faute d’estimation exploitable, le moteur choisit le mode distant. Si la projection dépasse la prévision, les lots déjà lus et la suite du **même lecteur Arrow** alimentent un Parquet temporaire privé. Il n’y a pas de deuxième exécution de la projection.
 
 Le worker termine ce fichier avant la première page. Il conserve au plus deux variantes récentes de tri et recherche par résultat. Les demandes identiques attendent le même calcul ; les pages des autres variantes restent disponibles. Prévoyez du disque pour le fichier, les variantes, les lecteurs encore ouverts et les tris temporaires. Une modification ultérieure de la source ne modifie pas le fichier.

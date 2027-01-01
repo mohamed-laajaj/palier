@@ -77,7 +77,11 @@ Local materialized tables and remote paged tables do not share every quota. See 
 
 ### DuckDB
 
-Automatic mode estimates with `EXPLAIN`. An unusable estimate takes the remote path. If the estimate is too low, the reader preserves the rows already fetched and spills rather than rerunning the query. A private Parquet result supplies subsequent reads and variants.
+File-backed `p.sql.duckdb("orders", database="orders.duckdb")` sources pool one read-only master connection per path and spawn a lightweight cursor per query, releasing the OS file lock automatically after `PALIER_DUCKDB_IDLE_S` idle seconds (default `15`, or `0` to close after each query) or on `.refresh()`.
+
+By default (`snapshot=False`), remote tables on a file-backed base table page, filter, sort and stream exports directly through DuckDB cursors with zero Parquet spooling on disk; if the file changes or is atomically replaced (`(inode, mtime, size)`), pending pages fail closed with HTTP 410 instead of silently mixing versions. Pass `snapshot=True` (or use `p.sql.query(...)` / `:memory:`) to freeze a private point-in-time Parquet snapshot on disk so exports keep serving the original rows even if an external writer mutates the database file immediately afterwards.
+
+Automatic mode estimates with `EXPLAIN`. An unusable estimate takes the remote path. If the estimate is too low, the reader preserves the rows already fetched and spills rather than rerunning the query.
 
 Palier marks DuckDB `TIMESTAMP_NS` fields so the grid, CSV and local HTML show `infinity` and `-infinity` rather than dates in 2262 or 1677. XLSX rejects a view containing either value before sending the file. Use `CAST(ts AS VARCHAR)` to keep the literal or `WHERE isfinite(ts)` to omit those rows. Ordinary Arrow timestamps at the same endpoints remain dates. If you convert the data yourself, preserve the field metadata or cast in SQL first.
 

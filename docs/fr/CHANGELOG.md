@@ -2,6 +2,15 @@
 
 [English](../../CHANGELOG.md) · [Prise en main](README.md)
 
+## 1.2.0 — 1er janvier 2027
+
+- Ajout de `p.code`, `p.progress`, `p.image`, `p.expander` et `p.input(..., secret=True)` pour les champs masqués (jamais enregistrés dans le stockage navigateur ni dans l’URL).
+- Extension de `p.download` aux contenus bruts (`bytes`, `str`, appelables ou signaux) avec `filename=` et `mime=`, neutralisation facultative des formules CSV (`safe_formulas=True`) et types Excel natifs (`excel_types="native"`).
+- Durcissement du serveur Rust : compression DEFLATE des exports XLSX en flux, délai de lecture des en-têtes HTTP de 15 s, exemption de `/health` et `/ready` vis-à-vis de la limite de connexions, et quotas d’exploitation `PALIER_MAX_SESSIONS_PER_IP`, `PALIER_MAX_TABLE_BYTES`, `PALIER_MAX_REMOTE_EXPORTS`, `PALIER_MAX_REMOTE_PAGES`, `PALIER_JWT_LEEWAY_S` et `PALIER_MAX_PG_SNAPSHOTS`.
+- Retrait des secrets d’authentification (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, `PALIER_JWKS_FILE`) de l’environnement des workers Python et des sessions isolées, avertissement au démarrage si un secret HS256 fait moins de 32 octets, `PALIER_WATCH` désactivé par défaut hors boucle locale, et filtrage renforcé des CSS personnalisés et des URI Markdown/images en direct comme à l’export HTML.
+- Passage du moteur réactif à une évaluation itérative (sans limite de récursion Python sur les chaînes profondes), corrections de cas limites Arrow/Dataset, reprise sur arrêt de worker, mise en page mobile et accessibilité (`prefers-reduced-motion`, repères `<header>`/`<main>`, anneaux de focus).
+- Ajout des roues binaires officielles Linux ARM64 (`manylinux_2_28_aarch64`), adoption de la politique de stabilité 1.x dans la [compatibilité](COMPATIBILITY.md) et contrôle systématique `ruff`, `mypy`, `cargo fmt`, `cargo clippy` et notices tierces en CI. Voir les [notes de migration](MIGRATION.md#de-palier-11-vers-12).
+
 ## 1.1.0 — 31 décembre 2026
 
 - Une commande n’utilise plus un devis invalidé pendant que son panneau était masqué. Si la lecture est en attente ou périmée, l’action peut être refusée. Attendez la valeur actualisée et vérifiez le reçu avant de recommencer.

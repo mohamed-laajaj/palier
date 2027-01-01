@@ -37,7 +37,7 @@ An untyped input such as a PyArrow table inferred as `Any` or `Unknown` can make
 
 ### Migration, contributions and publication
 
-- [Migrating Palier](MIGRATION.md) covers upgrades from 1.0.x to 1.1.0 as well as development builds and earlier prototypes. Palier is not a drop-in Streamlit runtime.
+- [Migrating Palier](MIGRATION.md) covers upgrades across 1.x releases (1.0 to 1.1 and 1.1 to 1.2) as well as development builds and earlier prototypes. Palier is not a drop-in Streamlit runtime.
 - To contribute, follow [CONTRIBUTING.md](../CONTRIBUTING.md).
 - Section 5 of the license applies to contributions: unless you state otherwise, what you submit for inclusion is under the same license.
 - Private vulnerability reporting is enabled on the repository; see [SECURITY.md](../SECURITY.md).

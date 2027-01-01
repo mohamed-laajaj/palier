@@ -47,7 +47,7 @@ from .ui.plots import bullet, heatmap, histogram, scatter, waterfall
 from .ui.query import Query, query, stream
 from .ui.view import view
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 T = TypeVar("T")
 __all__ = [

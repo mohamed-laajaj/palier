@@ -37,7 +37,7 @@ Si le fournisseur de données renvoie `Any` ou `Unknown` (par exemple une table 
 
 ### Migration, contributions et publication
 
-- [Migrer vers Palier](MIGRATION.md) couvre le passage de 1.0.x à 1.1.0 ainsi que les versions de développement et les prototypes antérieurs. Palier ne remplace pas directement Streamlit.
+- [Migrer vers Palier](MIGRATION.md) couvre les mises à jour 1.x (1.0 vers 1.1 et 1.1 vers 1.2) ainsi que les versions de développement et les prototypes antérieurs. Palier ne remplace pas directement Streamlit.
 - Pour contribuer, suivez [CONTRIBUTING.md](../../CONTRIBUTING.md).
 - La section 5 de la licence s’applique aux contributions : sauf mention contraire de votre part, ce que vous proposez à l’intégration est sous la même licence.
 - Le signalement privé de vulnérabilités est activé sur le dépôt ; voir [SECURITY.md](../../SECURITY.md).

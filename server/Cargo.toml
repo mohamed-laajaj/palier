@@ -1,6 +1,6 @@
 [package]
 name = "palier-server"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Sessions, screen replay and Arrow tables for palier apps"
 

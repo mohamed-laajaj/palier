@@ -20,8 +20,13 @@ SETTING = re.compile(r"(?<![A-Za-z0-9_])PALIER_[A-Z0-9_]+")
 
 def _names(*paths: Path) -> set[str]:
     # Rust unit-test modules invent settings on purpose (typo detection): not the product.
-    return {name for path in paths
-            for name in SETTING.findall(path.read_text(encoding="utf-8").split("#[cfg(test)]\nmod ", 1)[0])}
+    out: set[str] = set()
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        if text.lstrip().startswith("#![cfg(test)]"):
+            continue
+        out.update(SETTING.findall(text.split("#[cfg(test)]\nmod ", 1)[0]))
+    return out
 
 
 def _product() -> set[str]:

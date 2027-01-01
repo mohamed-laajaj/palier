@@ -140,6 +140,8 @@ def _strip_rust_comments_and_strings(source: str) -> str:
 def scan_rust_source(source: str, rel_path: str) -> dict[tuple[str, str], int]:
     """Count `debug_assert*!` invocations per `(rel_path, enclosing_fn_or_file)` excluding test code."""
     cleaned = _strip_rust_comments_and_strings(source)
+    if re.match(r"^\s*#!\[\s*cfg\(\s*test\s*\)\s*\]", cleaned):
+        return {}
     counts: Counter[tuple[str, str]] = Counter()
 
     brace_depth = 0

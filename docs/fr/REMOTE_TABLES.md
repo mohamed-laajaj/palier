@@ -89,6 +89,8 @@ Un résultat supplanté avant publication est libéré dès le départ de son de
 
 Utilisez `p.table(p.data(p.sql.duckdb("orders", database="orders-v42.duckdb")), remote=True, row_key="id")`. Chaque requête emprunte un curseur en lecture seule. `PALIER_DUCKDB_MAX_PATHS` limite le pool à 16 chemins par processus par défaut. Les connexions inactives expirent après `PALIER_DUCKDB_IDLE_S` (15 s ; 0 ferme au dernier usage). Une génération retirée bloque la réouverture du même chemin jusqu’au départ du dernier lecteur.
 
+Sous Windows, même une connexion DuckDB inactive peut bloquer le remplacement du fichier. Pour le remplacer au même chemin dès la fin des lectures, réglez `PALIER_DUCKDB_IDLE_S=0` et attendez la fermeture de tous les lecteurs.
+
 Avec `snapshot=False`, seules les tables physiques non qualifiées, sans colonne générée, valeur par défaut, tri explicite, limite ni SQL libre, peuvent être lues en direct. Palier vérifie que la clé est sans valeur nulle et strictement croissante dans l’ordre source. Le mode direct évite le Parquet applicatif, pas les calculs ni les fichiers temporaires de tri. Sinon, un instantané privé préserve l’ordre source ; les clés invalides sont refusées.
 
 Préférez des fichiers immuables versionnés. Un changement détecté par l’inode, la date de modification ou la taille fait expirer la référence directe (HTTP 410), sans réexécution silencieuse. Les métadonnées ne prouvent pas l’immuabilité. Utilisez `snapshot=True` pour une source mutable. En XLSX direct, les colonnes concernées sont vérifiées sur **toutes les lignes filtrées** avant l’envoi des en-têtes, sur le même curseur. Le CSV n’impose pas cette passe.

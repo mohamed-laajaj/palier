@@ -318,8 +318,9 @@ def test_duckdb_ro_pool_idle_release_and_file_rotation(tmp_path, monkeypatch):
     writer.execute("INSERT INTO items VALUES (3, 'c'), (4, 'd')")
     writer.close()
 
+    monkeypatch.setenv("PALIER_DUCKDB_IDLE_S", "0")
     assert asyncio.run(read_count()) == 4
-    psql.close_duckdb_pools(db_path)
+    assert str(db_path.resolve()) not in psql._DUCKDB_POOL
 
 
 @requires_server
@@ -346,7 +347,10 @@ def test_direct_duckdb_remote_table_zero_spool_paging_and_export(tmp_path):
     port = _free_port()
     proc = subprocess.Popen(
         [str(SERVER), "127.0.0.1", str(port), sys.executable, str(app_py)],
-        env=_base_env(TMPDIR=str(spool_dir), TEMP=str(spool_dir), TMP=str(spool_dir)),
+        # We replace the file immediately after export. An idle handle blocks this on Windows.
+        env=_base_env(
+            TMPDIR=str(spool_dir), TEMP=str(spool_dir), TMP=str(spool_dir), PALIER_DUCKDB_IDLE_S="0"
+        ),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

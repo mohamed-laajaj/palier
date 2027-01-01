@@ -138,3 +138,46 @@ def test_plotly_doc_examples_strict_export_and_floor_boundary(tmp_path: Path):
     else:
         html, stats = export_html(express_code, str(script), strict=True)
         assert stats["charts"] == 1 and not stats["warnings"] and "plotly" in html.lower()
+
+
+def test_readme_install_precedes_first_app_and_shows_csv_path():
+    for path, csv_hint in (
+        (ROOT / "README.md", 'p.data("sales.csv")'),
+        (ROOT / "docs" / "fr" / "README.md", 'p.data("ventes.csv")'),
+    ):
+        text = path.read_text(encoding="utf-8")
+        install_pos = text.index("## Installation")
+        first_python = text.index("```python")
+        first_run = text.index("palier run")
+        assert install_pos < first_python < first_run, f"{path}: installation must come before first app"
+        assert "palier init" in text and "--template sales" in text and csv_hint in text
+
+
+def test_sales_template_switches_to_local_csv_in_one_line(tmp_path: Path):
+    pytest.importorskip("polars")
+    project = tmp_path / "my_sales"
+    with pytest.raises(SystemExit) as exc:
+        main(["init", str(project), "--template", "sales"])
+    assert exc.value.code == 0
+
+    app_file = project / "app.py"
+    source = app_file.read_text(encoding="utf-8")
+    assert "import polars" not in source
+    assert 'p.data("sales.csv")' in source
+
+    (project / "sales.csv").write_text(
+        "region,product,sales\nNorth,A,10\nNorth,A,15\nNorth,B,30\nSouth,A,42\n",
+        encoding="utf-8",
+    )
+    swapped = re.sub(r'^sales = p\.data\(.*\)$', 'sales = p.data("sales.csv")', source, count=1, flags=re.MULTILINE)
+    assert swapped != source
+    app_file.write_text(swapped, encoding="utf-8")
+
+    north_html, north_stats = export_html(
+        swapped, str(app_file), query={"region": ["North"], "product": ["A"]}, strict=True
+    )
+    south_html, south_stats = export_html(
+        swapped, str(app_file), query={"region": ["South"], "product": ["A"]}, strict=True
+    )
+    assert north_stats["tables"] == 1 and not north_stats["warnings"] and ">25<" in north_html
+    assert south_stats["tables"] == 1 and not south_stats["warnings"] and ">42<" in south_html

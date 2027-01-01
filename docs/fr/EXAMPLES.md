@@ -12,7 +12,7 @@ L’installation de base de `palier` reste minimale (`pyarrow>=26.0.1` seul, san
 |---|---|---|
 | `quote` (défaut) | `python -m pip install palier` | Fonctionne sur l’installation de base (`pyarrow>=26.0.1`, sans `numpy`). |
 | `async` | `python -m pip install palier` | Fonctionne sur l’installation de base (`pyarrow>=26.0.1`, sans `numpy`). |
-| `sales` | `python -m pip install "palier[data]"` | Utilise `polars>=1` (vérifié dès `polars==1.0.0`, sans `numpy`). Si `polars` est absent lors de `palier init`, la commande affiche la ligne d’installation requise avant `palier run`. |
+| `sales` | `python -m pip install "palier[data]"` | Utilise `polars>=1` (vérifié dès `polars==1.0.0`, sans `numpy`). Démarre avec des données d’exemple en mémoire et bascule sur un fichier local en remplaçant `p.data(...)` par `p.data("sales.csv")`. Si `polars` est absent lors de `palier init`, la commande affiche la ligne d’installation requise avant `palier run`. |
 
 ## Figures Plotly (`p.plotly`)
 

@@ -448,8 +448,9 @@ class Screen:
                         if already_resident:
                             yield {"op": "table", "ref": props["ref"], "blob": b""}
                         else:
-                            self.runtime.work.table_bytes += len(blob)
-                            yield {"op": "table", "ref": props["ref"], "blob": blob}
+                            raw_blob = blob() if callable(blob) else blob
+                            self.runtime.work.table_bytes += len(raw_blob)
+                            yield {"op": "table", "ref": props["ref"], "blob": raw_blob}
                 self._tables[ident] = props["ref"]
                 if root is not None:
                     self.table_roots[ident] = root

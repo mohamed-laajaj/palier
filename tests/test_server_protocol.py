@@ -79,7 +79,7 @@ def test_remote_snapshot_pagination_selection_and_http_credit(tmp_path):
         @p.view
         def content():
             if live():
-                data=p.data(p.sql.duckdb("samples",database="data.db"))
+                data=p.data(p.sql.duckdb("samples",database="data.db",snapshot=True))
                 result=p.table(data.sort("id"),row_key="id",key="table",remote=True)
                 p.text(p.derived(lambda: str(result.selection().keys)))
     """

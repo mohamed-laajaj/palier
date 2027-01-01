@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import os
 import threading
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
+from contextlib import suppress
+from dataclasses import dataclass
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,19 +19,23 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..dataset.decimals import portable, storage_schema
-from ..tables import is_duckdb_timestamp
+from ..dataset.sql import checkout_duckdb_cursor
+from ..tables import duckdb_schema, duckdb_table, is_duckdb_timestamp
 from ._filters import decimal_key, numeric_text, predicates
 from .jobs import Context
 from .results import (
     MAX_VIEWS,
     POSITION,
     TILE,
+    DirectResult,
+    Expired,
     Reader,
     ResultHandle,
     _encode,
     _ExcelLimit,
     _ident,
     check_excel_text,
+    view_key,
 )
 from .screen import Props
 from .spool import Snapshot, Spool
@@ -290,3 +298,209 @@ class DuckDBResult(ResultHandle):
 
     async def pull(self, reader: Reader) -> tuple[Props, Any]:
         return await asyncio.to_thread(reader.read)
+
+
+@dataclass(frozen=True)
+class _DirectDuckView:
+    where: str
+    order: str
+    params: tuple[Any, ...]
+    rows: int
+
+
+class DirectDuckDBResult(DirectResult):
+    """Zero-spool cursor-backed remote table over a read-only file-backed DuckDB base table."""
+
+    backend = "duckdb"
+
+    def __init__(
+        self,
+        database: Path,
+        file_sig: tuple[int, int, int],
+        base_sql: str,
+        base_params: tuple[Any, ...],
+        schema: pa.Schema,
+        rows: int,
+        key: str | None,
+    ) -> None:
+        super().__init__(schema, key, rows)
+        self.database = database
+        self.file_sig = file_sig
+        self.base_sql = base_sql
+        self.base_params = base_params
+        self.views: OrderedDict[tuple[Any, ...], _DirectDuckView] = OrderedDict()
+
+    @classmethod
+    def open(
+        cls,
+        database: Path,
+        statement: Any,
+        con: Any,
+        key: str | None,
+        ctx: Context,
+    ) -> DirectDuckDBResult:
+        ctx.cancel_token.raise_if_cancelled()
+        st = os.stat(database)
+        file_sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        base_sql = statement.sql
+        base_params = tuple(statement.params)
+        schema_rel = con.sql(f"SELECT * FROM ({base_sql}) AS _palier_src LIMIT 0", params=list(base_params))
+        with schema_rel.to_arrow_reader(1) as reader:
+            schema = duckdb_schema(reader.schema)
+        ctx.cancel_token.raise_if_cancelled()
+        if key:
+            if key not in schema.names:
+                raise ValueError(f"Unknown row_key {key!r}.")
+            k = _ident(key)
+            counts = con.execute(
+                f"SELECT count(*), count({k}), count(DISTINCT {k}) FROM ({base_sql}) AS _palier_src",
+                list(base_params),
+            ).fetchone()
+            total, non_null, distinct = int(counts[0]), int(counts[1]), int(counts[2])
+            if non_null != total or distinct != total:
+                raise ValueError("Remote row_key values must be unique and non-null.")
+        else:
+            total = int(
+                con.execute(
+                    f"SELECT count(*) FROM ({base_sql}) AS _palier_src",
+                    list(base_params),
+                ).fetchone()[0]
+            )
+        return cls(database, file_sig, base_sql, base_params, schema, total, key)
+
+    def _check_fresh(self) -> None:
+        try:
+            st = os.stat(self.database)
+        except OSError as exc:
+            raise Expired from exc
+        if (st.st_ino, st.st_mtime_ns, st.st_size) != self.file_sig:
+            raise Expired
+
+    def _prepare_cursor(self, con: Any) -> None:
+        if any(numeric_text(f) or pa.types.is_decimal256(f.type) for f in self.base.schema):
+            con.create_function("palier_decimal_key", decimal_key, ["VARCHAR"], "VARCHAR")
+
+    def _compile_view(self, request: Props) -> tuple[str, str, tuple[Any, ...]]:
+        params: list[Any] = list(self.base_params)
+        text, filters = request.get("q") or "", request.get("filters", [])
+        terms = predicates("duckdb", self.base.schema, [_ident(n) for n in self.names], text, filters, params)
+        where = " WHERE " + " AND ".join(terms) if terms else ""
+        sort, desc = request.get("sort"), bool(request.get("desc", False))
+        order_parts: list[str] = []
+        if sort is not None:
+            field = _ident(self.names[sort])
+            if numeric_text(self.base.schema.field(sort)):
+                field = f"palier_decimal_key({field})"
+            elif pa.types.is_decimal256(self.base.schema.field(sort).type):
+                field = f"CAST(replace({field}, '.', '') AS BIGNUM)"
+            order_parts.append(field + (" DESC" if desc else " ASC") + " NULLS LAST")
+        if self.key:
+            order_parts.append(_ident(self.key) + (" DESC" if desc else " ASC"))
+        order = (" ORDER BY " + ", ".join(order_parts)) if order_parts else ""
+        return where, order, tuple(params)
+
+    async def resolve(self, reader: Reader) -> _DirectDuckView:
+        token = view_key(reader.request)
+        with self.ready:
+            cached = self.views.get(token)
+            if cached is not None:
+                self.views.move_to_end(token)
+                self._check_fresh()
+                return cached
+        where, order, params = self._compile_view(reader.request)
+        if not where:
+            self._check_fresh()
+            view = _DirectDuckView(where, order, params, self.base.rows)
+        else:
+            def count_rows() -> int:
+                self._check_fresh()
+                con, release = checkout_duckdb_cursor(self.database)
+                try:
+                    self._prepare_cursor(con)
+                    with self.ready:
+                        if reader.stopped.is_set():
+                            raise ValueError("Cancelled")
+                        reader.connection = con
+                    return int(
+                        con.execute(
+                            f"SELECT count(*) FROM ({self.base_sql}) AS _palier_src{where}",
+                            list(params),
+                        ).fetchone()[0]
+                    )
+                finally:
+                    with self.ready:
+                        reader.connection = None
+                    release()
+
+            rows = await asyncio.to_thread(count_rows)
+            view = _DirectDuckView(where, order, params, rows)
+        with self.ready:
+            self.views[token] = view
+            while len(self.views) > MAX_VIEWS:
+                self.views.popitem(last=False)
+        return view
+
+    async def fetch_page(self, reader: Reader, view: _DirectDuckView, offset: int, limit: int) -> pa.Table:
+        def run_page() -> pa.Table:
+            self._check_fresh()
+            con, release = checkout_duckdb_cursor(self.database)
+            try:
+                self._prepare_cursor(con)
+                with self.ready:
+                    if reader.stopped.is_set():
+                        raise ValueError("Cancelled")
+                    reader.connection = con
+                rel = con.sql(
+                    f"SELECT * FROM ({self.base_sql}) AS _palier_src{view.where}{view.order} "
+                    f"LIMIT {int(limit)} OFFSET {int(offset)}",
+                    params=list(view.params),
+                )
+                return duckdb_table(rel.to_arrow_table())
+            finally:
+                with self.ready:
+                    reader.connection = None
+                release()
+
+        return await asyncio.to_thread(run_page)
+
+    async def export(self, reader: Reader, view: _DirectDuckView) -> AsyncIterator[pa.Table]:
+        xlsx = bool(reader.request.get("xlsx"))
+        self._check_fresh()
+        con, release = checkout_duckdb_cursor(self.database)
+        arrow_reader: Any = None
+        try:
+            self._prepare_cursor(con)
+            with self.ready:
+                if reader.stopped.is_set():
+                    raise ValueError("Cancelled")
+                reader.connection = con
+            rel = con.sql(
+                f"SELECT * FROM ({self.base_sql}) AS _palier_src{view.where}{view.order}",
+                params=list(view.params),
+            )
+            arrow_reader = rel.to_arrow_reader(TILE)
+            while True:
+                if reader.stopped.is_set():
+                    raise ValueError("Cancelled")
+                batch = await asyncio.to_thread(lambda: next(arrow_reader, None))
+                if batch is None:
+                    break
+                table = duckdb_table(pa.Table.from_batches([batch]))
+                if xlsx:
+                    for field in self.base.schema:
+                        col = table[field.name]
+                        if pa.types.is_temporal(col.type):
+                            _check_excel_temporal(col, field)
+                        elif pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
+                            check_excel_text(col)
+                yield table
+        finally:
+            if arrow_reader is not None:
+                with suppress(Exception):
+                    arrow_reader.close()
+            with self.ready:
+                reader.connection = None
+            release()
+
+    def _dispose(self) -> None:
+        self.views.clear()

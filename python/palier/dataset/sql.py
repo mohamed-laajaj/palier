@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import datetime as dt
 import hashlib
+import os
 import re
 import threading
 from collections.abc import Awaitable, Callable, Mapping
@@ -16,6 +18,7 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack
 
+from ..knobs import env_float
 from ..reactive import Signal
 from ..reactive.identity import reader_key
 from ..tables import duckdb_schema, duckdb_table
@@ -380,20 +383,191 @@ def query(conn: Source, statement: str, params: tuple[Any, ...] | list[Any] = ()
     return Warehouse(replace(conn, statement=Statement(statement, tuple(params))))
 
 
+class _DuckDBMaster:
+    """One shared read-only DuckDB master connection per file path with automatic idle close.
+
+    DuckDB allows concurrent read-only queries via lightweight `.cursor()` handles derived
+    from a single read-only connection, avoiding repeated catalog/file open overhead while
+    releasing the OS file lock after `PALIER_DUCKDB_IDLE_S` so external ETL writers are not blocked.
+    """
+
+    __slots__ = ("active", "conn", "path", "retired", "sig", "timer")
+
+    def __init__(self, path: str, conn: Any, sig: tuple[int, int, int]) -> None:
+        self.path = path
+        self.conn = conn
+        self.sig = sig
+        self.active = 0
+        self.retired = False
+        self.timer: threading.Timer | None = None
+
+
+_DUCKDB_LOCK = threading.Lock()
+_DUCKDB_POOL: dict[str, _DuckDBMaster] = {}
+
+
+def _duckdb_file_sig(path: str) -> tuple[int, int, int]:
+    st = os.stat(path)
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _expire_duckdb_master(master: _DuckDBMaster) -> None:
+    to_close: Any = None
+    with _DUCKDB_LOCK:
+        if master.active == 0 and not master.retired:
+            master.retired = True
+            if _DUCKDB_POOL.get(master.path) is master:
+                del _DUCKDB_POOL[master.path]
+            to_close = master.conn
+    if to_close is not None:
+        with suppress(Exception):
+            to_close.close()
+
+
+def checkout_duckdb_cursor(
+    database: str | Path,
+    *,
+    idle_s_override: float | None = None,
+) -> tuple[Any, Callable[[], None]]:
+    """Acquire a read-only DuckDB cursor from the process pool (or fresh connection if idle_s==0)."""
+    driver = import_module("duckdb")
+    if str(database) == ":memory:":
+        con = driver.connect(":memory:", read_only=False)
+        return con, con.close
+    resolved = str(Path(database).resolve())
+    idle_s = (
+        idle_s_override
+        if idle_s_override is not None
+        else env_float("PALIER_DUCKDB_IDLE_S", default=15.0, minimum=0.0)
+    )
+    if idle_s <= 0.0:
+        con = driver.connect(resolved, read_only=True)
+        return con, con.close
+
+    sig = _duckdb_file_sig(resolved)
+    stale_to_close: Any = None
+    with _DUCKDB_LOCK:
+        master = _DUCKDB_POOL.get(resolved)
+        if master is not None and not master.retired and master.sig == sig:
+            if master.timer is not None:
+                master.timer.cancel()
+                master.timer = None
+            master.active += 1
+            try:
+                cur = master.conn.cursor()
+            except Exception:
+                master.active -= 1
+                raise
+        else:
+            if master is not None and not master.retired:
+                master.retired = True
+                if master.timer is not None:
+                    master.timer.cancel()
+                    master.timer = None
+                if master.active == 0:
+                    stale_to_close = master.conn
+                del _DUCKDB_POOL[resolved]
+            master = None
+            cur = None
+
+    if stale_to_close is not None:
+        with suppress(Exception):
+            stale_to_close.close()
+
+    if master is None:
+        conn = driver.connect(resolved, read_only=True)
+        new_master = _DuckDBMaster(resolved, conn, sig)
+        discard_conn = False
+        with _DUCKDB_LOCK:
+            existing = _DUCKDB_POOL.get(resolved)
+            if existing is not None and not existing.retired and existing.sig == sig:
+                if existing.timer is not None:
+                    existing.timer.cancel()
+                    existing.timer = None
+                existing.active += 1
+                master = existing
+                discard_conn = True
+            else:
+                new_master.active = 1
+                _DUCKDB_POOL[resolved] = new_master
+                master = new_master
+        if discard_conn:
+            with suppress(Exception):
+                conn.close()
+        try:
+            cur = master.conn.cursor()
+        except Exception:
+            _release_duckdb_master(master, idle_s)
+            raise
+
+    def release() -> None:
+        try:
+            cur.close()
+        finally:
+            _release_duckdb_master(master, idle_s)
+
+    return cur, release
+
+
+def _release_duckdb_master(master: _DuckDBMaster, idle_s: float) -> None:
+    to_close: Any = None
+    with _DUCKDB_LOCK:
+        master.active = max(0, master.active - 1)
+        if master.active == 0:
+            if master.retired:
+                to_close = master.conn
+            else:
+                timer = threading.Timer(idle_s, _expire_duckdb_master, args=(master,))
+                timer.daemon = True
+                master.timer = timer
+                timer.start()
+    if to_close is not None:
+        with suppress(Exception):
+            to_close.close()
+
+
+def close_duckdb_pools(database: str | Path | None = None) -> None:
+    """Close idle pooled DuckDB read-only connections (or retire active ones for close on release)."""
+    target = str(Path(database).resolve()) if database is not None and str(database) != ":memory:" else None
+    to_close: list[Any] = []
+    with _DUCKDB_LOCK:
+        keys = [target] if target is not None else list(_DUCKDB_POOL.keys())
+        for key in keys:
+            master = _DUCKDB_POOL.pop(key, None)
+            if master is None:
+                continue
+            master.retired = True
+            if master.timer is not None:
+                master.timer.cancel()
+                master.timer = None
+            if master.active == 0:
+                to_close.append(master.conn)
+    for conn in to_close:
+        with suppress(Exception):
+            conn.close()
+
+
+atexit.register(close_duckdb_pools)
+
+
 def duckdb(
     table: str = "_query",
     *,
     database: str | Path,
     max_rows: int = 100_000,
     policy: Policy | None = None,
+    snapshot: bool = False,
     **cache: Unpack[CacheOptions],
 ) -> Source:
-    """A private connection per query; existing databases always open read-only."""
+    """Read-only DuckDB source with pooled cursors and optional frozen Parquet snapshots."""
+    is_file_db = str(database) != ":memory:"
 
     async def execute(statement: Statement, ctx: Context, consume: Any = None) -> Any:
-        driver = import_module("duckdb")
+        def open_cursor() -> tuple[Any, Callable[[], None]]:
+            return checkout_duckdb_cursor(database, idle_s_override=0.0 if snapshot else None)
 
-        def collect(con: Any) -> Any:
+        def collect(pair: tuple[Any, Callable[[], None]]) -> Any:
+            con, _release = pair
             ctx.cancel_token.raise_if_cancelled()
             relation = con.sql(statement.sql, params=list(statement.params))
             if statement.schema_only:
@@ -415,15 +589,22 @@ def duckdb(
                     consume.estimate(int(estimate) * sum(
                         32 if str(kind) in ("VARCHAR", "BLOB") else 8 for kind in relation.types
                     ))
+            if (
+                is_file_db
+                and not snapshot
+                and table != "_query"
+                and getattr(consume, "allow_direct_duckdb", False)
+                and not getattr(consume, "small", False)
+            ):
+                return consume.duckdb_direct(Path(database).resolve(), statement, con)
             with relation.to_arrow_reader(2048) as reader:
                 return consume(duckdb_schema(reader.schema), reader)
 
         return await _blocking(
-            # DuckDB cannot create a fresh in-memory catalog in read-only mode.
-            lambda: driver.connect(str(database), read_only=str(database) != ":memory:"),
+            open_cursor,
             collect,
-            lambda con: con.interrupt(),
-            lambda con: con.close(),
+            lambda pair: pair[0].interrupt(),
+            lambda pair: pair[1](),
         )
 
     return Source("duckdb", table, execute, max_rows, policy, stream=execute, _connection=(Path(database).resolve(),), **cache)

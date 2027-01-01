@@ -197,6 +197,8 @@ class Warehouse(Analytics):
     def refresh(self) -> None:
         self._epoch.owner._check_live()
         self._epoch.owner.runtime._check_idle(allow_batch=True)
+        if self.source.dialect == "duckdb" and self.source._connection:
+            sql.close_duckdb_pools(self.source._connection[0])
         self.frame.invalidate_cache()
         if self._epoch.as_of is not None:
             self._set_time(refresh=True)

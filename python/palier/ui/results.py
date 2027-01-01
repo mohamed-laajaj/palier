@@ -160,6 +160,7 @@ class ResultBuilder:
     hidden: int = 0
     usage: BigQueryUsage | None = None
     result_ttl: float = 300
+    allow_direct_duckdb: bool = False
 
     def __post_init__(self) -> None:
         # Even with a larger application budget, one local IPC block must
@@ -207,6 +208,16 @@ class ResultBuilder:
                 dsn, pool, statement, self.ctx, self, convert
             )
         return None
+
+    def duckdb_direct(
+        self,
+        database: Any,
+        statement: Any,
+        con: Any,
+    ) -> ResultHandle:
+        from .remote_duckdb import DirectDuckDBResult
+
+        return DirectDuckDBResult.open(database, statement, con, self.key, self.ctx)
 
     def __call__(self, schema: Any, batches: Iterable[Any]) -> ResultHandle:
         from .remote_duckdb import DuckDBResult

@@ -20,7 +20,7 @@ from ..knobs import env_bool
 from ..reactive import Derived, Signal, State
 from ..reactive.owner import Owner, current_owner
 from ..row_ids import RowIds
-from ..tables import ipc_buffer, table_view
+from ..tables import fast_table_ref, ipc_buffer, ipc_bytes, table_view
 from ..validation import _numeric_scalar
 from .screen import Props, Screen, TableRoot, current
 from .selection import Domain, linked
@@ -228,12 +228,24 @@ def table(
         # reuse a base that was the full visible table on this very element.
         reuse = mapping is not None and root is not None and mapping.version == root.version
         complete = mapping is not None and mapping.size == view.num_rows
+        blob: Any
         if reuse and root is not None and mapping is not None:
             ref, blob = root.ref, memoryview(b"")
             if not complete:
                 ref, blob = _slice(root.ref, mapping.indices)
         else:
-            ref, blob = ipc_buffer(view)
+            # Small tables serialize in <1 ms and keep canonical IPC refs across
+            # sliced/sorted views; large tables (>=4 MiB) skip IPC copy on CAS hits.
+            fast_ref = (
+                fast_table_ref(view)
+                if not screen.exporting and env_bool("PALIER_TABLE_SLICES") and view.nbytes >= (4 << 20)
+                else None
+            )
+            if fast_ref is not None:
+                ref = fast_ref
+                blob = lambda v=view: ipc_bytes(v)
+            else:
+                ref, blob = ipc_buffer(view)
         if reuse and root is not None and complete:
             ids = root.keys
         elif row_key is None:

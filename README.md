@@ -1,8 +1,10 @@
 # Palier
 
-[Français](https://github.com/mohamed-laajaj/palier/blob/main/docs/fr/README.md) · [Guides](https://github.com/mohamed-laajaj/palier/tree/main/docs) · [Release notes](https://github.com/mohamed-laajaj/palier/blob/main/CHANGELOG.md)
+[Français](https://github.com/mohamed-laajaj/palier/blob/main/docs/fr/README.md) · [Guides](https://github.com/mohamed-laajaj/palier/blob/main/docs/README.md) · [Release notes](https://github.com/mohamed-laajaj/palier/blob/main/CHANGELOG.md)
 
 Build a data app in Python. Palier mounts a reactive graph once per session, then updates only the outputs affected by a change. A Rust server delivers views, tables and downloads. You do not need a JavaScript build step.
+
+![Palier sales dashboard rendered from a local CSV file](https://raw.githubusercontent.com/mohamed-laajaj/palier/main/docs/assets/sales-app.png)
 
 ## Installation
 

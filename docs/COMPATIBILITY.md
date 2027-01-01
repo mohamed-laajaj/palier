@@ -60,6 +60,7 @@ A fix for a defect or a security problem may change behaviour that contradicts t
 ### Versions and deprecation
 
 - Patch versions fix; minor versions add without breaking the stable level; major versions may break it.
+- New public APIs start at the Provisional level for at least one minor cycle of real-world use before moving to Stable, unless a documented exception states otherwise.
 - A stable item is deprecated in at least one minor release before removal in a major one, with a release note naming the replacement, and a `DeprecationWarning` where code can raise one.
 - A security fix may skip that step, with an explanation.
 - A release that requires action from users adds a section to [Migration](MIGRATION.md).

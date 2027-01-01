@@ -60,6 +60,7 @@ La correction d’un défaut ou d’un problème de sécurité peut changer un c
 ### Versions et dépréciation
 
 - Les versions correctives réparent ; les mineures ajoutent sans rompre le niveau stable ; les majeures peuvent le rompre.
+- Une nouvelle API publique entre d’abord au niveau Provisoire pendant au moins un cycle mineur d’observation réelle avant de passer en Stable, sauf exception documentée.
 - Un élément stable est déprécié dans au moins une version mineure avant son retrait dans une majeure, avec une note de version nommant le remplacement et un `DeprecationWarning` quand le code peut l’émettre.
 - Un correctif de sécurité peut se passer de cette étape, avec une explication.
 - Une version qui demande une action aux utilisateurs ajoute une section à [Migration](MIGRATION.md).

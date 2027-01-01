@@ -4,6 +4,16 @@
 
 Palier monte un graphe réactif par session. Il ne fournit plus de moteur compatible Streamlit.
 
+## De Palier 1.2 vers 1.3
+
+Les versions minimales de Python et des dépendances restent inchangées. Vérifiez ces comportements avant la mise à jour :
+
+1. **Isolation des sessions.** Plusieurs sessions peuvent partager un thread. Ne stockez pas les données d’un utilisateur dans `threading.local()` ni dans les variables globales des modules importés. Utilisez l’état de session. Réservez `@p.resource` aux valeurs indépendantes de l’utilisateur et utilisables en parallèle. Un appel bloquant peut retarder les autres sessions du même thread. Voir le [dimensionnement des workers](SIZING.md).
+2. **Reconnexion.** Après 30 secondes de déconnexion, Palier peut libérer la vue d’une session inactive si sa dernière révision dispose d’un point de reprise complet. Le code de montage peut s’exécuter à nouveau à la restauration. Réservez les effets de bord aux commandes. Réglez `PALIER_DETACH_LIVE_S=0` pour désactiver l’hibernation. La session détachée expire toujours après `PALIER_SESSION_TTL_S` (600 secondes par défaut) et le point de reprise ne survit pas au redémarrage du serveur.
+3. **Fichiers DuckDB.** Préférez des fichiers immuables et versionnés pour la [pagination directe](REMOTE_TABLES.md#duckdb). Après une réponse HTTP 410, actualisez la vue. Si le fichier peut changer et que le résultat doit rester stable, passez `snapshot=True` à `p.sql.duckdb`. Les autres projections, notamment avec un tri ou une limite explicites, peuvent encore nécessiter de l’espace disque temporaire. Les connexions en lecture seule restent ouvertes 15 secondes après usage. Pour remplacer un fichier immédiatement, surtout sous Windows, réglez `PALIER_DUCKDB_IDLE_S=0` et attendez la fermeture de tous les lecteurs.
+4. **Égalité réactive.** Si chaque écriture doit notifier les observateurs, passez `equals=False` à `p.state` ou `p.derived`. Deux petits dictionnaires distincts peuvent désormais éviter une notification si leurs valeurs prises en charge sont égales et que les clés ont les mêmes types et le même ordre. La forme `p.derived(compute=...)` reste valide.
+5. **Exploitation.** Vérifiez les [limites et quotas](OPERATIONS.md#limites-et-quotas). Si le cache manque de place pour une table locale, la vue peut afficher une erreur plutôt qu’un lien cassé. Surveillez `publication_failures` et `hibernation_blocked`. Si `lost_events` augmente, vérifiez les reçus de l’application avant de relancer une commande.
+
 ## De Palier 1.1 vers 1.2
 
 Palier 1.2.0 conserve la compatibilité de l’API Python stable 1.x tout en resserrant plusieurs réglages par défaut et le filtrage de sécurité. Vérifiez ces points lors du passage de 1.1.0 à 1.2.0 :

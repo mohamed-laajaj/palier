@@ -2,6 +2,14 @@
 
 [Français](docs/fr/CHANGELOG.md) · [Getting started](README.md)
 
+## 1.3.0 — 2027-01-01
+
+- Shared workers now use a bounded thread pool instead of a thread per session. Each session keeps its thread affinity and its own Python context. Use `@p.resource` to share a thread-safe value across sessions in one worker.
+- After 30 seconds offline, Palier can release an idle session’s Python runtime and Rust view if it has a complete, current checkpoint. Reconnecting clients share one restore without replaying commands. See the [sizing guide](docs/SIZING.md).
+- Eligible remote DuckDB tables now page directly from the database file without a private Parquet copy. A detected file change expires the reference (HTTP 410). Use `snapshot=True` to freeze a result. Read-only connections are pooled by file.
+- Added `equals=` to `p.state` and `p.derived`. Equal small dictionaries can now avoid downstream work without losing changes to key order or types. The CLI defers loading PyArrow, and histograms use vectorized Arrow operations when they preserve bin counts.
+- The server checks table and asset availability before publishing a view. Direct DuckDB XLSX exports check all filtered rows for unsupported timestamps before sending headers. New metrics report blocked hibernation, failed publications and events with uncertain outcomes. See the [migration notes](docs/MIGRATION.md#from-palier-12-to-13).
+
 ## 1.2.0 — 2027-01-01
 
 - Added `p.code`, `p.progress`, `p.image`, `p.expander` and `p.input(..., secret=True)` for masked secrets (excluded from browser storage and URL parameters).

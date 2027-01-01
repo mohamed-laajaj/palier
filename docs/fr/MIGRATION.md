@@ -4,6 +4,16 @@
 
 Palier monte un graphe réactif par session. Il ne fournit plus de moteur compatible Streamlit.
 
+## De Palier 1.1 vers 1.2
+
+Palier 1.2.0 conserve la compatibilité de l’API Python stable 1.x tout en resserrant plusieurs réglages par défaut et le filtrage de sécurité. Vérifiez ces points lors du passage de 1.1.0 à 1.2.0 :
+
+1. **Surveillance de fichiers hors boucle locale** : `PALIER_WATCH` vaut désormais `false` par défaut sur une adresse non locale (toujours `true` sur la boucle locale). Définissez explicitement `PALIER_WATCH=1` si vous comptez sur le rechargement automatique hors localhost.
+2. **Isolation de l’environnement des workers** : les secrets d’authentification du serveur (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, `PALIER_JWKS_FILE`) ne sont plus transmis aux workers Python ni aux sessions isolées. Un avertissement est aussi journalisé au démarrage si un secret HS256 fait moins de 32 octets.
+3. **Filtrage CSS et Markdown** : les feuilles de style personnalisées refusent désormais les règles `@import` et `url(...)` non sûres, et les liens/images Markdown ainsi que `p.image` rejettent les schémas dangereux (`javascript:`, `vbscript:`, `data:` non sûrs). Vérifiez vos thèmes personnalisés ou contenus Markdown si une règle est retirée.
+4. **Instantanés PostgreSQL et quotas serveur** : le nombre de transactions d’instantané PostgreSQL simultanées par worker est borné par `PALIER_MAX_PG_SNAPSHOTS` (défaut `16`), et de nouveaux réglages facultatifs (`PALIER_MAX_SESSIONS_PER_IP`, `PALIER_MAX_TABLE_BYTES`, `PALIER_MAX_REMOTE_EXPORTS`, `PALIER_MAX_REMOTE_PAGES`, `PALIER_JWT_LEEWAY_S`) sont disponibles dans la [configuration d’exécution](CONFIGURATION.md).
+5. **Téléchargements** : la neutralisation des formules CSV (`safe_formulas=True`) et le typage Excel natif (`excel_types="native"`) sont activables à la demande sur `p.download` ; les comportements par défaut restent rétrocompatibles.
+
 ## De Palier 1.0 vers 1.1
 
 Palier 1.1.0 resserre les planchers de dépendances, l’usage des signaux, les exports stricts, la validation de configuration au démarrage et la reprise de session. Vérifiez ces points avant de passer de 1.0.x à 1.1.0 :

@@ -2,6 +2,16 @@
 
 [Français](fr/MIGRATION.md) · [Runtime guide](REACTIVITY.txt)
 
+## From Palier 1.1 to 1.2
+
+Palier 1.2.0 keeps the 1.x stable Python API compatible while tightening runtime defaults and sanitization. Check these behavioral changes when upgrading from 1.1.0:
+
+1. **File watching off loopback**: `PALIER_WATCH` now defaults to `false` on non-loopback binds (still `true` on loopback). Set `PALIER_WATCH=1` explicitly if you rely on hot reload outside localhost.
+2. **Worker environment isolation**: server authentication secrets (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, `PALIER_JWKS_FILE`) are no longer inherited by Python workers or isolated session processes. Startup also logs a warning if an HS256 secret is shorter than 32 bytes.
+3. **Custom CSS and Markdown sanitization**: custom stylesheets now reject unsafe `@import` and `url(...)` exfiltration rules, and Markdown links/images as well as `p.image` reject unsafe URI schemes (`javascript:`, `vbscript:`, unsafe `data:`). Review custom themes or Markdown blocks if any rule is stripped.
+4. **PostgreSQL snapshots and server quotas**: concurrent PostgreSQL snapshot transactions are bounded by `PALIER_MAX_PG_SNAPSHOTS` (default `16`), and new optional knobs (`PALIER_MAX_SESSIONS_PER_IP`, `PALIER_MAX_TABLE_BYTES`, `PALIER_MAX_REMOTE_EXPORTS`, `PALIER_MAX_REMOTE_PAGES`, `PALIER_JWT_LEEWAY_S`) are available in [runtime configuration](CONFIGURATION.md).
+5. **Downloads**: CSV formula neutralization (`safe_formulas=True`) and native Excel cell typing (`excel_types="native"`) are opt-in on `p.download`; defaults remain backward compatible.
+
 ## From Palier 1.0 to 1.1
 
 Palier 1.1.0 tightens dependency floors, signal handling, strict exports, startup configuration and session recovery. Check these items before upgrading from 1.0.x:

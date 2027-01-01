@@ -2,6 +2,15 @@
 
 [Français](docs/fr/CHANGELOG.md) · [Getting started](README.md)
 
+## 1.2.0 — 2027-01-01
+
+- Added `p.code`, `p.progress`, `p.image`, `p.expander` and `p.input(..., secret=True)` for masked secrets (excluded from browser storage and URL parameters).
+- Extended `p.download` to accept raw `bytes`, `str`, callables or signals with `filename=` and `mime=`, optional CSV formula neutralization (`safe_formulas=True`) and native Excel cell types (`excel_types="native"`).
+- Hardened the Rust server: DEFLATE-compressed streaming XLSX exports, 15-second HTTP header read timeout, `/health` and `/ready` exempt from connection limits, and operator quotas `PALIER_MAX_SESSIONS_PER_IP`, `PALIER_MAX_TABLE_BYTES`, `PALIER_MAX_REMOTE_EXPORTS`, `PALIER_MAX_REMOTE_PAGES`, `PALIER_JWT_LEEWAY_S` and `PALIER_MAX_PG_SNAPSHOTS`.
+- Stripped authentication secrets (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, `PALIER_JWKS_FILE`) from Python worker and isolated session environments, added startup warnings for short HS256 secrets, defaulted `PALIER_WATCH` to `false` on non-loopback binds, and tightened CSS and Markdown URI sanitization in both live views and HTML exports.
+- Switched reactive pull evaluation to an iterative loop so deep dependency chains do not hit Python recursion limits, fixed Arrow/Dataset edge cases, and improved worker crash recovery, mobile layout and accessibility (`prefers-reduced-motion`, `<header>`/`<main>` landmarks and focus indicators).
+- Added official Linux ARM64 (`manylinux_2_28_aarch64`) binary wheels, adopted the explicit 1.x stability policy in [compatibility](docs/COMPATIBILITY.md), and enforced `ruff`, `mypy`, `cargo fmt`, `cargo clippy` and target-aware third-party notice checks in CI. See the [migration notes](docs/MIGRATION.md#from-palier-11-to-12).
+
 ## 1.1.0 — 2026-12-31
 
 - Commands no longer use a quote invalidated while a panel was hidden. A pending or stale quote can refuse the action: wait for a fresh value and check the receipt before retrying.

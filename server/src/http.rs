@@ -983,12 +983,9 @@ async fn remote_response(
     parsed: ParsedTableParams,
     export: bool,
 ) -> Response {
-    if !app
-        .with_session(&sid, |s| s.remote_result(&name))
-        .unwrap_or(false)
-    {
+    let Some(wire) = app.with_session(&sid, |s| s.remote_lease(&name)).flatten() else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     let xlsx = export && parsed.format == "xlsx";
     if export && !xlsx && parsed.format != "csv" {
         return (StatusCode::BAD_REQUEST, "Expected csv or xlsx.").into_response();
@@ -999,7 +996,7 @@ async fn remote_response(
         "desc": parsed.order.is_some_and(|order| order.descending),
         "q": parsed.filter.query, "filters": parsed.filter.predicates().collect::<Vec<_>>(),
     });
-    let Ok(reader) = crate::remote::Read::new(app, sid, credit, export) else {
+    let Ok(reader) = crate::remote::Read::new(app, sid, wire, credit, export) else {
         return too_many_requests(2);
     };
     let mut headers = HeaderMap::new();
@@ -3020,7 +3017,7 @@ mod tests {
         let raw = |text: &str| serde_json::value::RawValue::from_string(text.to_owned()).unwrap();
         app.apply(
             crate::frames::FromWorker::Set {
-                sid: sid.clone(),
+                sid: app.worker_wire(&sid),
                 id: "field".into(),
                 parent: "main".into(),
                 order: raw("[0]"),
@@ -3672,12 +3669,26 @@ mod tests {
         }
         app.apply(
             FromWorker::Table {
-                sid: sid.clone(),
+                sid: app.worker_wire(&sid),
                 name: "sales".into(),
             },
             ipc,
         );
 
+        assert!(app.table(&sid, "sales").is_none(), "unpublished bytes");
+        app.apply(
+            FromWorker::Set {
+                sid: app.worker_wire(&sid),
+                id: "grid".into(),
+                parent: String::new(),
+                order: serde_json::value::to_raw_value(&[0]).unwrap(),
+                kind: "dataframe".into(),
+                widget: false,
+                props: serde_json::value::RawValue::from_string(r#"{"ref":"sales"}"#.into())
+                    .unwrap(),
+            },
+            vec![],
+        );
         let (addr, server) = spawn_http_server(app.clone()).await;
         let path = format!("/table/{sid}/sales/arrow?q=paris&sort=1&desc=true");
 
@@ -4115,7 +4126,7 @@ mod tests {
 
         app.apply(
             FromWorker::Toast {
-                sid: sid.clone(),
+                sid: app.worker_wire(&sid),
                 body: "live_update".into(),
                 icon: None,
             },
@@ -4157,7 +4168,7 @@ mod tests {
         assert_eq!(app.metrics()["detached_sessions"], 0);
         app.apply(
             FromWorker::Toast {
-                sid: sid.clone(),
+                sid: app.worker_wire(&sid),
                 body: "after_c1_exp".into(),
                 icon: None,
             },

@@ -854,8 +854,12 @@ True
   inchangé arrête la propagation uniquement pour ces types exacts : None,
   bool, int, str, bytes, date, float (mêmes bits), Decimal (mêmes chiffres,
   signe et exposant) et datetime (mêmes date et heure locales, même fold
-  et même objet tzinfo). Les tuples de ces valeurs sont comparés jusqu’à
-  8 niveaux et 256 éléments au total. Les autres résultats, dont les listes,
+  et même objet tzinfo). Les tuples et les dict distincts de ces valeurs
+  sont comparés jusqu’à 8 niveaux et 256 entrées au total. Les clés des
+  dict doivent être des scalaires reconnus, dans le même ordre et de même
+  type. Réécrire le même dict notifie. Pour state et derived, equals=False
+  force la notification ; equals=fonction remplace la comparaison et doit
+  couvrir tout changement observable. Les autres résultats, dont les listes,
   les tuples plus grands et les DataFrames, sont propagés même si la formule
   renvoie le même objet, sans appeler leur égalité ni parcourir les données.
 • watch lie une feuille au périmètre en cours. Les calculs observés se

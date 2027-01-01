@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ring::hmac;
@@ -17,13 +17,15 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, broadcas
 
 use crate::frames::{self, FromWorker, ToWorker, UserInfo};
 use crate::ratelimit::KeyedLimiter;
-use crate::session::{Asset, OpenContext, Session};
+use crate::session::{Asset, OpenContext, Route, Session};
 use crate::tables::Table;
 
 pub type ShutdownWatch = watch::Receiver<bool>;
 
 /// How long a disconnected user can come back and find their screen intact (default).
 pub const KEEP: Duration = Duration::from_secs(600);
+/// How long a detached session stays live in Python RAM before hibernating to its checkpoint.
+pub const DEFAULT_DETACH_LIVE: Duration = Duration::from_secs(30);
 /// Uploads larger than 256 KiB spool to a `0600` temp file instead of copying over the pipe.
 pub const DISK_UPLOAD_THRESHOLD: usize = 256 * 1024;
 const MAX_SESSION_UPLOAD_BYTES: usize = 200 << 20; // 200 MiB active quota per session
@@ -211,6 +213,7 @@ pub struct ServerConfig {
     pub max_remote_exports: usize,
     pub max_remote_pages: usize,
     pub session_ttl: Duration,
+    pub detach_live: Duration,
     pub export_idle: Duration,
     pub ws_ping_interval: Duration,
     pub cancel_on_disconnect: bool,
@@ -254,6 +257,7 @@ impl Default for ServerConfig {
             max_remote_exports: crate::remote::DEFAULT_REMOTE_EXPORTS,
             max_remote_pages: crate::remote::DEFAULT_REMOTE_PAGES,
             session_ttl: KEEP,
+            detach_live: DEFAULT_DETACH_LIVE,
             export_idle: Duration::from_secs(30),
             ws_ping_interval: Duration::from_secs(20),
             cancel_on_disconnect: true,
@@ -302,9 +306,13 @@ pub struct App {
     worker_ready: watch::Sender<Vec<bool>>,
     worker_exits: AtomicU64,
     app_errors: AtomicU64,
-    worker_loads: Vec<AtomicUsize>,
-    session_worker: Mutex<HashMap<String, usize>>,
-    session_ips: Mutex<HashMap<String, IpAddr>>,
+    worker_loads: Vec<Arc<AtomicUsize>>,
+    stale_frames: AtomicU64,
+    queue_wait_max_us: AtomicU64,
+    run_max_us: AtomicU64,
+    table_ipc_bytes: AtomicU64,
+    lost_events: AtomicU64,
+    publication_failures: AtomicU64,
     next_worker: AtomicUsize,
     global_upload_bytes: AtomicUsize,
     total_runs: AtomicUsize,
@@ -323,6 +331,69 @@ pub struct App {
 }
 
 type Joined = (String, bool, Arc<str>, broadcast::Receiver<Arc<str>>);
+
+/// Subscribing happens under the session lock, but opening the pipe can
+/// suspend. Roll back the reservation even if the websocket future is dropped.
+struct Joining<'a> {
+    app: &'a App,
+    sid: &'a str,
+    updates: Option<broadcast::Receiver<Arc<str>>>,
+    fresh: bool,
+}
+
+impl Joining<'_> {
+    fn finish(mut self) -> broadcast::Receiver<Arc<str>> {
+        self.updates.take().expect("pending subscriber")
+    }
+}
+
+impl Drop for Joining<'_> {
+    fn drop(&mut self) {
+        let Some(rx) = self.updates.take() else {
+            return;
+        };
+        drop(rx);
+        let mut sessions = self.app.sessions();
+        if self.fresh {
+            if let Some(removed) = sessions.remove(self.sid) {
+                self.app.release_global_upload(removed.upload_bytes());
+            }
+        } else if let Some(session) = sessions.get_mut(self.sid) {
+            session.detach();
+            if !session.is_attached() && session.waiting_for_worker() {
+                self.app.release_global_upload(session.hibernate());
+            }
+        }
+    }
+}
+
+/// A failed or cancelled pipe write is not a completed restore. Roll back
+/// only this incarnation; a concurrent subscriber may already be waiting.
+struct RestoreWrite<'a> {
+    app: &'a App,
+    wire: &'a str,
+    state: Option<Box<serde_json::value::RawValue>>,
+}
+
+impl Drop for RestoreWrite<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take()
+            && let Some(s) = routed(&mut self.app.sessions(), self.wire)
+        {
+            s.rollback_restore(state);
+        }
+    }
+}
+
+fn public_id(wire: &str) -> &str {
+    wire.split_once(':').map_or(wire, |(sid, _)| sid)
+}
+
+fn routed<'a>(sessions: &'a mut HashMap<String, Session>, wire: &str) -> Option<&'a mut Session> {
+    sessions.get_mut(public_id(wire)).filter(|s| {
+        !s.waiting_for_worker() && s.route.as_ref().is_some_and(|r| r.wire.as_ref() == wire)
+    })
+}
 
 impl App {
     pub fn try_starting(count: usize, config: ServerConfig) -> io::Result<Self> {
@@ -348,7 +419,9 @@ impl App {
         if config.max_sessions == 0 {
             config.max_sessions = 1;
         }
-        let worker_loads = (0..workers.len()).map(|_| AtomicUsize::new(0)).collect();
+        let worker_loads = (0..workers.len())
+            .map(|_| Arc::new(AtomicUsize::new(0)))
+            .collect();
         let local_only = config.local_only;
         let replay_context_key = build_replay_context_key(&config);
         let burst = if config.rate_limit_rps.is_finite() && config.rate_limit_rps > 0.0 {
@@ -376,8 +449,12 @@ impl App {
             worker_exits: AtomicU64::new(0),
             app_errors: AtomicU64::new(0),
             worker_loads,
-            session_worker: Mutex::new(HashMap::new()),
-            session_ips: Mutex::new(HashMap::new()),
+            stale_frames: AtomicU64::default(),
+            queue_wait_max_us: AtomicU64::default(),
+            run_max_us: AtomicU64::default(),
+            table_ipc_bytes: AtomicU64::default(),
+            lost_events: AtomicU64::default(),
+            publication_failures: AtomicU64::default(),
             next_worker: AtomicUsize::new(0),
             global_upload_bytes: AtomicUsize::new(0),
             total_runs: AtomicUsize::new(0),
@@ -494,46 +571,37 @@ impl App {
     /// action or callback: the crashed run may already have produced effects.
     pub fn worker_lost(&self, idx: usize) {
         let mut sessions = self.sessions();
-        let mut map = self
-            .session_worker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         self.worker_ready.send_modify(|ready| ready[idx] = false);
         self.worker_exits.fetch_add(1, Ordering::Relaxed);
-        let mut pending = 0;
-        map.retain(|sid, worker| {
-            if *worker != idx {
+        sessions.retain(|sid, session| {
+            if session.route.as_ref().is_none_or(|r| r.worker != idx) {
                 return true;
             }
             self.remote.close_session(sid);
-            if let Some(session) = sessions.get_mut(sid) {
-                self.release_global_upload(session.clear_uploads());
-                if session.prepare_recovery() {
-                    pending += 1;
-                    return true;
-                }
+            self.lost_events
+                .fetch_add(session.outstanding() as u64, Ordering::Relaxed);
+            self.release_global_upload(session.clear_uploads());
+            if !session.prepare_recovery() {
+                return false;
             }
-            sessions.remove(sid);
-            false
+            if !session.is_attached() {
+                session.hibernate();
+            }
+            true
         });
-        self.worker_loads[idx].store(pending, Ordering::Relaxed);
     }
 
     pub async fn restore_attached(&self, idx: usize) -> io::Result<()> {
-        let pending: Vec<_> = {
-            let sessions = self.sessions();
-            let map = self
-                .session_worker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            sessions
-                .iter()
-                .filter(|(sid, s)| {
-                    s.is_attached() && s.waiting_for_worker() && map.get(*sid) == Some(&idx)
-                })
-                .map(|(sid, _)| sid.clone())
-                .collect()
-        };
+        let pending: Vec<_> = self
+            .sessions()
+            .iter()
+            .filter(|(_, s)| {
+                s.is_attached()
+                    && s.waiting_for_worker()
+                    && s.route.as_ref().is_some_and(|r| r.worker == idx)
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
         for sid in pending {
             self.restore_session(idx, &sid).await?;
         }
@@ -541,47 +609,56 @@ impl App {
     }
 
     async fn restore_session(&self, idx: usize, sid: &str) -> io::Result<()> {
-        // Serialize the transition with Close and new events. An evicted or
-        // detached tab must not cause another interpreter to run its script.
         let mut slot = self.workers[idx].lock().await;
-        let Some(input) = slot.as_mut() else {
+        if self.is_draining() {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "draining"));
+        }
+        if !self.worker_ready.borrow()[idx] {
+            // The replacement worker will call restore_attached.
             return Ok(());
-        };
+        }
+        let wire = format!("{sid}:{}", new_id()?);
         let request = {
             let mut sessions = self.sessions();
-            if self.is_draining() || !self.worker_ready.borrow()[idx] {
+            let Some(s) = sessions
+                .get_mut(sid)
+                .filter(|s| s.route.as_ref().is_some_and(|r| r.worker == idx))
+            else {
                 return Ok(());
-            }
-            sessions.get_mut(sid).and_then(Session::start_restore)
+            };
+            s.start_restore().inspect(|_| {
+                s.route.as_mut().expect("reserved slot").wire = Arc::from(wire.as_str());
+            })
         };
         if let Some((origin, state)) = request {
-            frames::write(
-                input,
+            // Never replay the original URL (e.g. transient OAuth parameters).
+            let mut writing = RestoreWrite {
+                app: self,
+                wire: &wire,
+                state: Some(state),
+            };
+            Self::write_slot(
+                &mut slot,
                 &ToWorker::Restore {
-                    sid,
-                    // The checkpoint carries replayable URL filters. Never replay
-                    // the original URL (e.g. transient OAuth callback parameters).
+                    sid: &wire,
                     query: &HashMap::new(),
                     user: origin.user.as_ref(),
                     trace_id: origin.trace_id,
-                    restore: &state,
+                    restore: writing.state.as_ref().expect("restore in progress"),
                 },
+                &[],
             )
             .await?;
+            writing.state = None;
         }
         Ok(())
     }
 
     fn session_routes(&self) -> Vec<(String, usize)> {
-        let sessions = self.sessions();
-        let map = self
-            .session_worker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        sessions
-            .iter()
-            .filter(|(_, s)| !s.waiting_for_worker())
-            .map(|(sid, _)| (sid.clone(), map.get(sid).copied().unwrap_or(0)))
+        self.sessions()
+            .values()
+            .filter(|s| !s.waiting_for_worker())
+            .filter_map(|s| s.route.as_ref().map(Route::address))
             .collect()
     }
 
@@ -643,13 +720,28 @@ impl App {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn worker_for(&self, sid: &str) -> usize {
-        self.session_worker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    fn address(&self, sid: &str) -> Option<(String, usize)> {
+        self.sessions()
             .get(sid)
-            .copied()
-            .unwrap_or(0)
+            .filter(|s| !s.recovering())?
+            .route
+            .as_ref()
+            .map(Route::address)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worker_wire(&self, sid: &str) -> String {
+        self.sessions()[sid]
+            .route
+            .as_ref()
+            .unwrap()
+            .wire
+            .to_string()
+    }
+
+    #[cfg(test)]
+    fn worker_for(&self, sid: &str) -> usize {
+        self.sessions()[sid].route.as_ref().unwrap().worker
     }
 
     fn pick_least_loaded_worker(&self) -> Option<usize> {
@@ -660,14 +752,6 @@ impl App {
             .map(|offset| (start + offset) % n)
             .filter(|&idx| ready[idx])
             .min_by_key(|&idx| self.worker_loads[idx].load(Ordering::Relaxed))
-    }
-
-    fn decrement_worker_load(&self, idx: usize) {
-        if let Some(counter) = self.worker_loads.get(idx) {
-            let _ = atomic_try_update(counter, Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(1))
-            });
-        }
     }
 
     fn release_global_upload(&self, bytes: usize) {
@@ -681,8 +765,11 @@ impl App {
         }
     }
 
-    pub async fn remote_request(&self, sid: &str, request: Value) -> io::Result<()> {
-        self.tell(self.worker_for(sid), &ToWorker::Remote { sid, request })
+    pub async fn remote_request(&self, wire: &str, request: Value) -> io::Result<()> {
+        let idx = routed(&mut self.sessions(), wire)
+            .and_then(|s| s.route.as_ref().map(|r| r.worker))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "inactive session"))?;
+        self.tell(idx, &ToWorker::Remote { sid: wire, request })
             .await
     }
 
@@ -702,96 +789,72 @@ impl App {
         {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "draining"));
         }
-        let Some(input) = slot.as_mut() else {
+        if slot.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "worker unavailable",
             ));
-        };
-        if blob.is_empty() {
-            frames::write(input, message).await
-        } else {
-            frames::write_with_blob(input, message, blob).await
         }
+        if let ToWorker::Open { sid, .. } | ToWorker::Remote { sid, .. } = message
+            && routed(&mut self.sessions(), sid).is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "expired session",
+            ));
+        }
+        if let ToWorker::Events { sid, values, .. } = message {
+            let mut sessions = self.sessions();
+            let Some(session) = routed(&mut sessions, sid) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "expired session",
+                ));
+            };
+            // Only well-formed ids can reach an action. Invalid envelopes
+            // still go to Python for the normal protocol rejection.
+            if let Some(id) = values
+                .pointer("/__palier_event__/id")
+                .and_then(Value::as_str)
+                .filter(|id| (1..=96).contains(&id.chars().count()))
+                && !session.admit(id)
+            {
+                // This notification must not retire an earlier event with the same id.
+                session.set_run(
+                    json!({"busy":false, "rejected":"queue_full"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                );
+                return Ok(());
+            }
+        }
+        Self::write_slot(&mut slot, message, blob).await
+    }
+
+    // Cancellation after a partial header must close this stream, never
+    // allow another writer to append a frame to an incomplete payload.
+    async fn write_slot(
+        slot: &mut Option<ChildStdin>,
+        message: &ToWorker<'_>,
+        blob: &[u8],
+    ) -> io::Result<()> {
+        let mut input = slot
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "worker unavailable"))?;
+        if blob.is_empty() {
+            frames::write(&mut input, message).await?;
+        } else {
+            frames::write_with_blob(&mut input, message, blob).await?;
+        }
+        *slot = Some(input);
+        Ok(())
     }
 
     pub fn try_acquire_local_export(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.local_export_permits)
             .try_acquire_owned()
             .ok()
-    }
-
-    fn current_table_cas_bytes(&self) -> usize {
-        let cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
-        let mut allocs = HashMap::new();
-        let mut extra = 0usize;
-        for weak in cas.values() {
-            if let Some(table) = weak.upgrade() {
-                extra = extra.saturating_add(table.account_memory(&mut allocs));
-            }
-        }
-        allocs.values().copied().fold(extra, usize::saturating_add)
-    }
-
-    fn enforce_table_budget(&self, incoming_bytes: usize) -> Result<(), arrow_schema::ArrowError> {
-        let cap = self.config.max_table_bytes;
-        if cap == 0 {
-            return Ok(());
-        }
-        if self
-            .current_table_cas_bytes()
-            .saturating_add(incoming_bytes)
-            <= cap
-        {
-            return Ok(());
-        }
-        // Evict oldest detached sessions first to reclaim table_cas memory before failing.
-        loop {
-            let victim = {
-                let mut sessions = self.sessions();
-                let oldest = sessions
-                    .iter()
-                    .filter_map(|(sid, s)| s.detached_since().map(|t| (sid.clone(), t)))
-                    .min_by_key(|(_, t)| *t)
-                    .map(|(sid, _)| sid);
-                if let Some(victim_sid) = oldest {
-                    if let Some(removed) = sessions.remove(&victim_sid) {
-                        self.release_global_upload(removed.upload_bytes());
-                    }
-                    let idx = self
-                        .session_worker
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&victim_sid)
-                        .unwrap_or(0);
-                    self.session_ips
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&victim_sid);
-                    self.decrement_worker_load(idx);
-                    self.remote.close_session(&victim_sid);
-                    true
-                } else {
-                    false
-                }
-            };
-            self.table_cas
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .retain(|_, w| w.strong_count() > 0);
-            if self
-                .current_table_cas_bytes()
-                .saturating_add(incoming_bytes)
-                <= cap
-            {
-                return Ok(());
-            }
-            if !victim {
-                return Err(arrow_schema::ArrowError::MemoryError(
-                    "table cache memory budget (PALIER_MAX_TABLE_BYTES) exceeded".into(),
-                ));
-            }
-        }
     }
 
     fn lookup_table_cas(&self, name: &str) -> Option<Arc<Table>> {
@@ -807,13 +870,24 @@ impl App {
         name: &str,
         decoded: Arc<Table>,
     ) -> Result<Arc<Table>, arrow_schema::ArrowError> {
-        let mut allocs = HashMap::new();
-        let extra = decoded.account_memory(&mut allocs);
-        let bytes = allocs.values().copied().fold(extra, usize::saturating_add);
-        self.enforce_table_budget(bytes)?;
         let mut cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = cas.get(name).and_then(Weak::upgrade) {
             return Ok(existing);
+        }
+        // Check and publish under the same lock. Refusing this table must
+        // never evict a command or orphan a live Python runner.
+        let cap = self.config.max_table_bytes;
+        if cap != 0 {
+            let mut allocs = HashMap::new();
+            let mut extra = decoded.account_memory(&mut allocs);
+            for table in cas.values().filter_map(Weak::upgrade) {
+                extra = extra.saturating_add(table.account_memory(&mut allocs));
+            }
+            if allocs.values().copied().fold(extra, usize::saturating_add) > cap {
+                return Err(arrow_schema::ArrowError::MemoryError(
+                    "table cache memory budget (PALIER_MAX_TABLE_BYTES) exceeded".into(),
+                ));
+            }
         }
         cas.insert(name.to_owned(), Arc::downgrade(&decoded));
         Ok(decoded)
@@ -918,6 +992,7 @@ impl App {
                                 replay_context: replay_context.clone(),
                             };
                         }
+                        let hibernated = session.is_hibernated();
                         let sync = session.needs_sync(!query.is_empty());
                         let Some(pair) = session.try_attach(sync) else {
                             return Err(io::Error::new(
@@ -925,161 +1000,127 @@ impl App {
                                 "maximum WebSocket connections reached for session",
                             ));
                         };
-                        Some((pair, session.waiting_for_worker(), sync))
+                        if hibernated {
+                            let Some(idx) = self.pick_least_loaded_worker() else {
+                                drop(pair);
+                                session.detach();
+                                return Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "no Python worker is ready",
+                                ));
+                            };
+                            session.route =
+                                Some(Route::new(idx, wanted_sid.clone(), &self.worker_loads[idx]));
+                            session.reserve_restore();
+                        }
+                        let worker = session.route.as_ref().expect("attached route").worker;
+                        Some((pair, session.waiting_for_worker(), sync, worker))
                     }
                 } else {
                     None
                 }
             };
-            if let Some(((snapshot, updates), waiting, sync)) = attached {
-                if waiting
-                    && let Err(error) = self
-                        .restore_session(self.worker_for(&wanted_sid), &wanted_sid)
-                        .await
-                {
-                    drop(updates);
-                    self.leave(&wanted_sid);
-                    return Err(error);
+            if let Some(((snapshot, updates), waiting, sync, worker)) = attached {
+                let joining = Joining {
+                    app: self,
+                    sid: &wanted_sid,
+                    updates: Some(updates),
+                    fresh: false,
+                };
+                if waiting {
+                    self.restore_session(worker, &wanted_sid).await?;
+                } else if sync || self.config.cancel_on_disconnect {
+                    self.resume(&wanted_sid, sync.then_some(&query)).await?;
                 }
-                if !waiting
-                    && (sync || self.config.cancel_on_disconnect)
-                    && let Err(error) = self.resume(&wanted_sid, sync.then_some(&query)).await
-                {
-                    drop(updates);
-                    self.leave(&wanted_sid);
-                    return Err(error);
-                }
+                let updates = joining.finish();
                 return Ok((wanted_sid, true, snapshot, updates));
             }
         }
-        let mut evicted: Vec<(String, usize)> = Vec::new();
-        let (sid, worker_idx, snapshot, updates) = {
+        let wire = format!("{new_sid}:{}", new_id()?);
+        let mut evicted = None;
+        let (worker_idx, snapshot, updates) = {
             let mut sessions = self.sessions();
-            let mut map = self
-                .session_worker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mut ips = self.session_ips.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(ip) = peer_ip
-                && self.config.max_sessions_per_ip > 0
-            {
-                loop {
-                    let count_for_ip = ips.values().filter(|&&other| other == ip).count();
-                    if count_for_ip < self.config.max_sessions_per_ip {
-                        break;
-                    }
-                    let oldest_detached_for_ip = sessions
-                        .iter()
-                        .filter(|(sid, _)| ips.get(*sid) == Some(&ip))
-                        .filter_map(|(sid, s)| s.detached_since().map(|t| (sid.clone(), t)))
-                        .min_by_key(|(_, t)| *t);
-                    let Some((victim_sid, _)) = oldest_detached_for_ip else {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "maximum active sessions per IP reached",
-                        ));
-                    };
-                    if let Some(removed_sess) = sessions.remove(&victim_sid) {
-                        self.release_global_upload(removed_sess.upload_bytes());
-                    }
-                    ips.remove(&victim_sid);
-                    let victim_worker = map.remove(&victim_sid).unwrap_or(0);
-                    self.decrement_worker_load(victim_worker);
-                    evicted.push((victim_sid, victim_worker));
-                }
-            }
-            while sessions.len() >= self.config.max_sessions {
-                let oldest_detached: Option<(String, Instant)> = sessions
-                    .iter()
-                    .filter_map(|(sid, s)| s.detached_since().map(|t| (sid.clone(), t)))
-                    .min_by_key(|(_, t)| *t);
-                let Some((victim_sid, _)) = oldest_detached else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "maximum active sessions reached",
-                    ));
-                };
-                if let Some(removed_sess) = sessions.remove(&victim_sid) {
-                    self.release_global_upload(removed_sess.upload_bytes());
-                }
-                ips.remove(&victim_sid);
-                let victim_worker = map.remove(&victim_sid).unwrap_or(0);
-                self.decrement_worker_load(victim_worker);
-                evicted.push((victim_sid, victim_worker));
-            }
-
             let worker_idx = self.pick_least_loaded_worker().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::WouldBlock, "no Python worker is ready")
             })?;
+            let ip_full = peer_ip.is_some()
+                && self.config.max_sessions_per_ip > 0
+                && sessions.values().filter(|s| s.peer == peer_ip).count()
+                    >= self.config.max_sessions_per_ip;
+            if ip_full || sessions.len() >= self.config.max_sessions {
+                // Inserting one session needs at most one eviction. When both
+                // limits bind, choose a single victim from this peer.
+                let oldest = sessions
+                    .iter()
+                    .filter(|(_, s)| !ip_full || s.peer == peer_ip)
+                    .filter_map(|(sid, s)| s.evictable_since().map(|t| (sid.clone(), t)))
+                    .min_by_key(|(_, t)| *t);
+                let Some((victim, _)) = oldest else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        if ip_full {
+                            "maximum active sessions per IP reached"
+                        } else {
+                            "maximum active sessions reached"
+                        },
+                    ));
+                };
+                if let Some(removed) = sessions.remove(&victim) {
+                    self.release_global_upload(removed.upload_bytes());
+                    self.remote.close_session(&victim);
+                    evicted = removed.route.as_ref().map(Route::address);
+                }
+            }
             let mut session = Session::with_owner(incoming_owner);
             session.opened = OpenContext {
                 user: user.clone(),
                 trace_id: trace_id.clone(),
                 replay_context,
             };
+            session.peer = peer_ip;
+            session.route = Some(Route::new(
+                worker_idx,
+                wire.clone(),
+                &self.worker_loads[worker_idx],
+            ));
             let (snapshot, updates) = session.attach();
             sessions.insert(new_sid.clone(), session);
-            map.insert(new_sid.clone(), worker_idx);
-            if let Some(ip) = peer_ip {
-                ips.insert(new_sid.clone(), ip);
-            }
-            self.worker_loads[worker_idx].fetch_add(1, Ordering::Relaxed);
-            (new_sid, worker_idx, snapshot, updates)
+            (worker_idx, snapshot, updates)
         };
-
-        for (evicted_sid, evicted_worker) in &evicted {
-            self.remote.close_session(evicted_sid);
-            if let Err(error) = self
-                .tell(*evicted_worker, &ToWorker::Close { sid: evicted_sid })
-                .await
-            {
-                eprintln!("palier: could not close evicted session: {error}");
-            }
+        let joining = Joining {
+            app: self,
+            sid: &new_sid,
+            updates: Some(updates),
+            fresh: true,
+        };
+        if let Some((wire, idx)) = evicted {
+            let _ = self.tell(idx, &ToWorker::Close { sid: &wire }).await;
         }
-
-        if let Err(error) = self
-            .tell(
-                worker_idx,
-                &ToWorker::Open {
-                    sid: &sid,
-                    query: &query,
-                    user: user.as_ref(),
-                    trace_id,
-                },
-            )
-            .await
-        {
-            let mut sessions = self.sessions();
-            if let Some(removed) = sessions.remove(&sid) {
-                self.release_global_upload(removed.upload_bytes());
-                let idx = self
-                    .session_worker
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&sid)
-                    .unwrap_or(worker_idx);
-                self.session_ips
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&sid);
-                self.decrement_worker_load(idx);
-            }
-            return Err(error);
-        }
-
-        Ok((sid, false, snapshot, updates))
+        self.tell(
+            worker_idx,
+            &ToWorker::Open {
+                sid: &wire,
+                query: &query,
+                user: user.as_ref(),
+                trace_id,
+            },
+        )
+        .await?;
+        let updates = joining.finish();
+        Ok((new_sid, false, snapshot, updates))
     }
 
     pub fn leave(&self, sid: &str) {
         if let Some(session) = self.sessions().get_mut(sid) {
             session.detach();
+            if !session.is_attached() && session.waiting_for_worker() {
+                self.release_global_upload(session.hibernate());
+            }
         }
     }
 
-    /// FinOps cancellation: ask the worker to abort any in-flight run for `sid`.
-    pub async fn cancel(&self, sid: &str) {
+    async fn cancel_route(&self, sid: &str, worker_idx: usize) {
         self.cancel_requests.fetch_add(1, Ordering::Relaxed);
-        let worker_idx = self.worker_for(sid);
         if let Err(error) = self.tell(worker_idx, &ToWorker::Cancel { sid }).await {
             eprintln!("palier: could not cancel session run: {error}");
         }
@@ -1091,10 +1132,10 @@ impl App {
         sid: &str,
         values: Option<&HashMap<String, Vec<String>>>,
     ) -> io::Result<()> {
-        if self.with_session(sid, Session::recovering) != Some(false) {
+        let Some((wire, idx)) = self.address(sid) else {
             return Ok(());
-        }
-        self.tell(self.worker_for(sid), &ToWorker::Resume { sid, values })
+        };
+        self.tell(idx, &ToWorker::Resume { sid: &wire, values })
             .await
     }
 
@@ -1104,33 +1145,13 @@ impl App {
         if self.is_draining() {
             return;
         }
-        let detached = {
-            let sessions = self.sessions();
-            sessions
-                .get(sid)
-                .is_some_and(|s| !s.is_attached() && s.has_cancellable_work())
-        };
-        if detached {
-            self.cancel(sid).await;
-        }
-    }
-
-    /// Detach the browser and cancel in-flight work if configured and no viewers remain.
-    #[allow(dead_code)]
-    pub async fn leave_and_maybe_cancel(&self, sid: &str) {
-        let should_cancel = {
-            let mut sessions = self.sessions();
-            if let Some(session) = sessions.get_mut(sid) {
-                session.detach();
-                self.config.cancel_on_disconnect
-                    && !session.is_attached()
-                    && session.has_cancellable_work()
-            } else {
-                false
-            }
-        };
-        if should_cancel {
-            self.cancel(sid).await;
+        let detached = self
+            .sessions()
+            .get(sid)
+            .filter(|s| !s.is_attached() && s.has_cancellable_work())
+            .and_then(|s| s.route.as_ref().map(Route::address));
+        if let Some((wire, idx)) = detached {
+            self.cancel_route(&wire, idx).await;
         }
     }
 
@@ -1140,27 +1161,55 @@ impl App {
     }
 
     pub fn table(&self, sid: &str, name: &str) -> Option<Arc<Table>> {
-        self.sessions().get(sid)?.table(name)
+        self.sessions().get(sid)?.published_table(name)
     }
 
     pub fn asset(&self, sid: &str, name: &str) -> Option<Arc<Asset>> {
-        self.sessions().get(sid)?.asset(name)
+        self.sessions().get(sid)?.published_asset(name)
     }
 
     pub fn metrics(&self) -> Value {
         let (
             active_sessions,
             detached_sessions,
+            hibernated_sessions,
             total_sessions,
             recovering_sessions,
             checkpoint_bytes,
+            outstanding,
+            blocked,
         ) = {
             let sessions = self.sessions();
             let total = sessions.len();
             let active = sessions.values().filter(|s| s.is_attached()).count();
+            let hibernated = sessions.values().filter(|s| s.is_hibernated()).count();
             let recovering = sessions.values().filter(|s| s.recovering()).count();
             let bytes: usize = sessions.values().map(Session::checkpoint_bytes).sum();
-            (active, total - active, total, recovering, bytes)
+            let outstanding: usize = sessions.values().map(Session::outstanding).sum();
+            let grace = self.config.detach_live;
+            let mut blocked = HashMap::<_, usize>::new();
+            if !grace.is_zero() && grace < self.config.session_ttl {
+                for session in sessions.values() {
+                    if !session.is_hibernated()
+                        && session
+                            .detached_since()
+                            .is_some_and(|left| left.elapsed() >= grace)
+                        && let Some(reason) = session.sleep_blocker()
+                    {
+                        *blocked.entry(reason).or_default() += 1;
+                    }
+                }
+            }
+            (
+                active,
+                total - active,
+                hibernated,
+                total,
+                recovering,
+                bytes,
+                outstanding,
+                blocked,
+            )
         };
         let (table_cas_entries, table_cas_bytes, table_cas_logical_bytes) = {
             let cas = self.table_cas.lock().unwrap_or_else(|p| p.into_inner());
@@ -1190,9 +1239,18 @@ impl App {
 
         let rate_limited = self.rate_limited_requests.load(Ordering::Relaxed);
         json!({
+            "stale_worker_frames": self.stale_frames.load(Ordering::Relaxed),
+            "queue_wait_max_us": self.queue_wait_max_us.load(Ordering::Relaxed),
+            "run_max_us": self.run_max_us.load(Ordering::Relaxed),
+            "table_ipc_bytes": self.table_ipc_bytes.load(Ordering::Relaxed),
+            "outstanding_events": outstanding,
+            "hibernation_blocked": blocked,
+            "lost_events": self.lost_events.load(Ordering::Relaxed),
+            "publication_failures": self.publication_failures.load(Ordering::Relaxed),
             "active_sessions": active_sessions,
             "active_remote_exports": self.remote.active_exports(),
             "detached_sessions": detached_sessions,
+            "hibernated_sessions": hibernated_sessions,
             "total_sessions": total_sessions,
             "max_sessions": self.config.max_sessions,
             "workers": self.workers.len(),
@@ -1220,8 +1278,21 @@ impl App {
     pub fn metrics_prometheus(&self) -> String {
         let m = self.metrics();
         let get_u64 = |k: &str| m.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let blocked = m["hibernation_blocked"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| format!("palier_hibernation_blocked{{reason=\"{key}\"}} {value}\n"))
+            .collect::<String>();
         format!(
-            "# HELP palier_active_sessions Currently attached WebSocket sessions.\n\
+            "# TYPE palier_hibernation_blocked gauge\n{blocked}# TYPE palier_stale_worker_frames_total counter\npalier_stale_worker_frames_total {}\n\
+             # TYPE palier_queue_wait_max_us gauge\npalier_queue_wait_max_us {}\n\
+             # TYPE palier_run_max_us gauge\npalier_run_max_us {}\n\
+             # TYPE palier_table_ipc_bytes_total counter\npalier_table_ipc_bytes_total {}\n\
+             # TYPE palier_outstanding_events gauge\npalier_outstanding_events {}\n\
+             # TYPE palier_lost_events_total counter\npalier_lost_events_total {}\n\
+             # TYPE palier_publication_failures_total counter\npalier_publication_failures_total {}\n\
+             # HELP palier_active_sessions Currently attached WebSocket sessions.\n\
              # TYPE palier_active_sessions gauge\n\
              palier_active_sessions {}\n\
              # HELP palier_active_remote_exports Remote downloads holding an export permit.\n\
@@ -1230,6 +1301,9 @@ impl App {
              # HELP palier_detached_sessions Detached sessions retained within TTL.\n\
              # TYPE palier_detached_sessions gauge\n\
              palier_detached_sessions {}\n\
+             # HELP palier_hibernated_sessions Detached sessions hibernated to a lightweight checkpoint.\n\
+             # TYPE palier_hibernated_sessions gauge\n\
+             palier_hibernated_sessions {}\n\
              # HELP palier_total_sessions Total sessions in memory.\n\
              # TYPE palier_total_sessions gauge\n\
              palier_total_sessions {}\n\
@@ -1278,9 +1352,17 @@ impl App {
              # HELP palier_rate_limited_requests_total Total HTTP requests rejected by rate limiting.\n\
              # TYPE palier_rate_limited_requests_total counter\n\
              palier_rate_limited_requests_total {}\n",
+            get_u64("stale_worker_frames"),
+            get_u64("queue_wait_max_us"),
+            get_u64("run_max_us"),
+            get_u64("table_ipc_bytes"),
+            get_u64("outstanding_events"),
+            get_u64("lost_events"),
+            get_u64("publication_failures"),
             get_u64("active_sessions"),
             get_u64("active_remote_exports"),
             get_u64("detached_sessions"),
+            get_u64("hibernated_sessions"),
             get_u64("total_sessions"),
             get_u64("table_cas_entries"),
             get_u64("table_cas_bytes"),
@@ -1364,7 +1446,7 @@ impl App {
             UploadPayload::File { size, .. } => *size,
         };
         let extra = size.saturating_sub(pre_reserved);
-        {
+        let (wire, worker_idx) = {
             let mut sessions = self.sessions();
             let Some(session) = sessions.get_mut(sid).filter(|s| !s.recovering()) else {
                 if let UploadPayload::File { path, .. } = payload {
@@ -1404,8 +1486,8 @@ impl App {
             if let UploadPayload::File { ref path, .. } = payload {
                 session.add_upload_file(id.clone(), path.clone());
             }
-        }
-        let worker_idx = self.worker_for(sid);
+            session.route.as_ref().expect("live route").address()
+        };
         match payload {
             UploadPayload::File { path, .. } => {
                 let path_str = path.to_string_lossy().into_owned();
@@ -1413,7 +1495,7 @@ impl App {
                     .tell(
                         worker_idx,
                         &ToWorker::Upload {
-                            sid,
+                            sid: &wire,
                             id: &id,
                             name: &name,
                             mime: &mime,
@@ -1436,7 +1518,7 @@ impl App {
                     .tell_blob(
                         worker_idx,
                         &ToWorker::Upload {
-                            sid,
+                            sid: &wire,
                             id: &id,
                             name: &name,
                             mime: &mime,
@@ -1505,36 +1587,34 @@ impl App {
     }
 
     pub async fn stop_chat(&self, sid: &str, conversation: &str, run: &str) {
+        let Some((wire, idx)) = self.address(sid) else {
+            return;
+        };
         let control = ToWorker::ChatStop {
-            sid,
+            sid: &wire,
             conversation,
             run,
         };
-        if let Err(error) = self.tell(self.worker_for(sid), &control).await {
+        if let Err(error) = self.tell(idx, &control).await {
             eprintln!("palier: the Python worker is not answering: {error}");
         }
     }
 
     pub async fn send_events(&self, sid: &str, values: Value, trace_id: Option<String>) {
-        if self.with_session(sid, |session| {
-            if session.recovering() {
-                session.toast(
+        let Some((wire, worker_idx)) = self.address(sid) else {
+            self.with_session(sid, |s| {
+                s.toast(
                     "Reconnecting. This change was not submitted; try again when ready.".into(),
                     None,
-                );
-                return false;
-            }
-            true
-        }) != Some(true)
-        {
+                )
+            });
             return;
-        }
-        let worker_idx = self.worker_for(sid);
+        };
         if let Err(error) = self
             .tell(
                 worker_idx,
                 &ToWorker::Events {
-                    sid,
+                    sid: &wire,
                     values,
                     trace_id,
                 },
@@ -1562,6 +1642,13 @@ impl App {
     ) -> io::Result<()> {
         let mut output = BufReader::new(output);
         while let Some((message, blob)) = frames::read(&mut output).await? {
+            if let Some(wire) = message.session_id()
+                && routed(&mut self.sessions(), wire)
+                    .is_none_or(|s| s.route.as_ref().is_none_or(|r| r.worker != idx))
+            {
+                self.stale_frames.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             match message {
                 FromWorker::Invalidate => {
                     // Broadcast asynchronously with a bounded timeout so a stalled
@@ -1593,72 +1680,16 @@ impl App {
                         }
                     }
                 }
-                FromWorker::Chat { sid, event } => {
-                    if let Some(chat) = self.with_session(&sid, |s| s.chat.clone()) {
-                        chat.publish(event);
-                    }
-                }
-                FromWorker::Remote { sid, id, params } => {
-                    self.remote.complete(&sid, &id, params, blob);
-                }
                 FromWorker::AppError => {
                     self.app_errors.fetch_add(1, Ordering::Relaxed);
                 }
                 FromWorker::Ready => return Err(io::Error::other("duplicate worker greeting")),
-                FromWorker::Table { sid, name } => {
-                    if let Some(existing) = self.lookup_table_cas(&name) {
-                        if let Some(session) = self.sessions().get_mut(&sid) {
-                            session.add_table(name, existing);
-                        }
-                        continue;
-                    }
-                    let decoded = tokio::task::spawn_blocking(move || Table::from_ipc(blob)).await;
-                    match decoded {
-                        Ok(Ok(table)) => match self.insert_table_cas(&name, Arc::new(table)) {
-                            Ok(interned) => {
-                                if let Some(session) = self.sessions().get_mut(&sid) {
-                                    session.add_table(name, interned);
-                                }
-                            }
-                            Err(error) => eprintln!("palier: unreadable table: {error}"),
-                        },
-                        Ok(Err(error)) => eprintln!("palier: unreadable table: {error}"),
-                        Err(error) => eprintln!("palier: unreadable table: {error}"),
-                    }
-                }
-                FromWorker::TableSlice {
-                    sid,
-                    name,
-                    previous,
-                    base,
-                } => {
-                    let source = self
-                        .sessions()
-                        .get(&sid)
-                        .and_then(|s| s.slice_source(&previous, &base));
-                    let Some(source) = source else { continue };
-                    let table = if name == base {
-                        if !blob.is_empty() {
-                            continue;
-                        }
-                        Ok(source)
-                    } else {
-                        match tokio::task::spawn_blocking(move || source.project(base, &blob)).await
-                        {
-                            Ok(res) => res,
-                            Err(error) => {
-                                Err(arrow_schema::ArrowError::ExternalError(Box::new(error)))
-                            }
-                        }
-                    };
-                    match table {
-                        Ok(table) => {
-                            if let Some(session) = self.sessions().get_mut(&sid) {
-                                session.add_table(name, table);
-                            }
-                        }
-                        Err(error) => eprintln!("palier: unreadable table slice: {error}"),
-                    }
+                FromWorker::Table { .. } | FromWorker::TableSlice { .. } => {
+                    // Keep the frame order on this pipe while other workers run.
+                    let app = self.clone();
+                    tokio::task::spawn_blocking(move || app.apply(message, blob))
+                        .await
+                        .map_err(io::Error::other)?;
                 }
                 message => {
                     let check_detached = match &message {
@@ -1672,7 +1703,7 @@ impl App {
                     };
                     self.apply(message, blob);
                     if let Some(sid) = check_detached {
-                        self.cancel_if_detached(&sid).await;
+                        self.cancel_if_detached(public_id(&sid)).await;
                     }
                 }
             }
@@ -1683,9 +1714,11 @@ impl App {
     pub(crate) fn apply(&self, message: FromWorker, blob: Vec<u8>) {
         // Decoding a table can be slow: intern/decode before taking the sessions lock.
         if let FromWorker::Table { sid, name } = message {
+            self.table_ipc_bytes
+                .fetch_add(blob.len() as u64, Ordering::Relaxed);
             match self.intern_table(&name, blob) {
                 Ok(table) => {
-                    if let Some(session) = self.sessions().get_mut(&sid) {
+                    if let Some(session) = routed(&mut self.sessions(), &sid) {
                         session.add_table(name, table);
                     }
                 }
@@ -1700,10 +1733,8 @@ impl App {
             base,
         } = message
         {
-            let source = self
-                .sessions()
-                .get(&sid)
-                .and_then(|s| s.slice_source(&previous, &base));
+            let source =
+                routed(&mut self.sessions(), &sid).and_then(|s| s.slice_source(&previous, &base));
             let Some(source) = source else { return };
             // Arrow take is intentionally outside the sessions lock. Going
             // back to the full batch is just an Arc clone, even for 500k rows.
@@ -1721,7 +1752,7 @@ impl App {
                     }
                 }
             };
-            if let Some(session) = self.sessions().get_mut(&sid) {
+            if let Some(session) = routed(&mut self.sessions(), &sid) {
                 session.add_table(name, table);
             }
             return;
@@ -1741,20 +1772,32 @@ impl App {
                     data: Bytes::from(blob),
                 },
             );
-            if let Some(session) = self.sessions().get_mut(&sid) {
+            if let Some(session) = routed(&mut self.sessions(), &sid) {
                 session.add_asset(name, asset);
             }
             return;
         }
         let mut sessions = self.sessions();
+        let Some(session) = message
+            .session_id()
+            .and_then(|wire| routed(&mut sessions, wire))
+        else {
+            self.stale_frames.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         match message {
             FromWorker::Drained { sid } => {
                 self.pending_drains
                     .send_if_modified(|pending| pending.remove(&sid) && pending.is_empty());
             }
-            FromWorker::Chat { .. } => unreachable!("chat is handled outside the session map lock"),
+            FromWorker::Chat { event, .. } => {
+                session.chat.publish(event);
+            }
+            FromWorker::Remote { sid, id, params } => {
+                self.remote.complete(public_id(&sid), &id, params, blob);
+            }
             FromWorker::Set {
-                sid,
+                sid: _,
                 id,
                 parent,
                 order,
@@ -1762,34 +1805,54 @@ impl App {
                 widget,
                 props,
             } => {
-                if let Some(session) = sessions.get_mut(&sid) {
+                if kind == "dataframe"
+                    && let Some(name) = frames::extract_ref(&kind, &props)
+                    && !name.starts_with("result-")
+                    && session.table(&name).is_none()
+                {
+                    // Never publish an HTTP URL whose bytes failed admission.
+                    self.publication_failures.fetch_add(1, Ordering::Relaxed);
+                    session.set(
+                        id,
+                        parent,
+                        order,
+                        "error".into(),
+                        false,
+                        serde_json::value::to_raw_value(
+                            &json!({"body":"Table unavailable. Reduce its size or refresh."}),
+                        )
+                        .unwrap(),
+                    );
+                } else {
                     session.set(id, parent, order, kind, widget, props);
                 }
             }
-            FromWorker::Del { sid, id } => {
-                if let Some(session) = sessions.get_mut(&sid) {
-                    session.delete(&id)
-                }
+            FromWorker::Del { sid: _, id } => session.delete(&id),
+            FromWorker::Page { sid: _, rest } => session.set_page(rest),
+            FromWorker::Checkpoint { sid: _, state } => {
+                session.checkpoint(state);
             }
-            FromWorker::Page { sid, rest } => {
-                if let Some(session) = sessions.get_mut(&sid) {
-                    session.set_page(rest)
-                }
+            FromWorker::Reset { .. } => {
+                self.lost_events
+                    .fetch_add(session.outstanding() as u64, Ordering::Relaxed);
+                self.release_global_upload(session.clear_uploads());
+                session.reset_screen();
             }
-            FromWorker::Checkpoint { sid, state } => {
-                if let Some(session) = sessions.get_mut(&sid) {
-                    session.checkpoint(state);
-                }
-            }
-            FromWorker::Reset { sid } => {
-                if let Some(session) = sessions.get_mut(&sid) {
-                    self.release_global_upload(session.clear_uploads());
-                    session.reset_screen();
-                }
-            }
-            FromWorker::Run { sid, rest } => {
+            FromWorker::Run { sid: _, mut rest } => {
                 if rest.get("busy").and_then(Value::as_bool) == Some(false) {
-                    if rest.get("rejected").and_then(Value::as_bool) != Some(true) {
+                    if let Some(wait) = rest
+                        .get_mut("native")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|native| native.remove("queue_us"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        self.queue_wait_max_us.fetch_max(wait, Ordering::Relaxed);
+                    }
+                    if let Some(ms) = rest.get("ms").and_then(Value::as_f64) {
+                        self.run_max_us
+                            .fetch_max((ms * 1000.) as u64, Ordering::Relaxed);
+                    }
+                    if !rest.contains_key("rejected") {
                         self.total_runs.fetch_add(1, Ordering::Relaxed);
                     }
                     if rest.get("cancelled").and_then(Value::as_bool) == Some(true) {
@@ -1802,28 +1865,18 @@ impl App {
                         self.restored_sessions.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if let Some(session) = sessions.get_mut(&sid) {
-                    session.set_run(rest)
-                }
+                session.set_run(rest)
             }
-            FromWorker::Query { sid, params } => {
-                if let Some(session) = sessions.get_mut(&sid) {
-                    session.set_query(params)
-                }
-            }
-            FromWorker::Toast { sid, body, icon } => {
-                if let Some(session) = sessions.get(&sid) {
-                    session.toast(body, icon)
-                }
-            }
+            FromWorker::Query { sid: _, params } => session.set_query(params),
+            FromWorker::Toast { sid: _, body, icon } => session.toast(body, icon),
             FromWorker::UploadFreed {
-                sid,
+                sid: _,
                 bytes,
                 file_id,
                 file_ids,
             } => {
                 let mut paths_to_remove = Vec::new();
-                if let Some(session) = sessions.get_mut(&sid) {
+                {
                     let freed = session.release_upload(bytes);
                     self.release_global_upload(freed);
                     if let Some(fid) = file_id
@@ -1845,65 +1898,64 @@ impl App {
             FromWorker::Table { .. } | FromWorker::TableSlice { .. } | FromWorker::Asset { .. } => {
                 unreachable!()
             }
-            FromWorker::Remote { .. }
-            | FromWorker::AppError
-            | FromWorker::Ready
-            | FromWorker::Invalidate => {
+            FromWorker::AppError | FromWorker::Ready | FromWorker::Invalidate => {
                 unreachable!("worker control frame")
             }
         }
     }
 
-    /// Forget sessions nobody came back to, cancel timed-out runs, and prune dead Weak CAS pointers.
+    /// Forget abandoned sessions, hibernate detached live sessions past `detach_live`,
+    /// cancel timed-out runs, and prune dead Weak CAS pointers.
     pub async fn sweep(&self) {
         let ttl = self.config.session_ttl;
+        let detach_live = self.config.detach_live;
         let run_timeout = self.config.run_timeout;
-        let (gone, timed_out): (Vec<(String, usize)>, Vec<String>) = {
+        let (gone, timed_out) = {
             let mut sessions = self.sessions();
-            let mut map = self
-                .session_worker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let ids: Vec<String> = sessions
-                .iter()
-                .filter(|(_, session)| session.is_abandoned(ttl))
-                .map(|(sid, _)| sid.clone())
-                .collect();
-            let mut removed = Vec::with_capacity(ids.len());
-            for sid in ids {
-                self.remote.close_session(&sid);
-                if let Some(removed_sess) = sessions.remove(&sid) {
-                    self.release_global_upload(removed_sess.upload_bytes());
-                }
-                self.session_ips
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&sid);
-                let idx = map.remove(&sid).unwrap_or(0);
-                self.decrement_worker_load(idx);
-                removed.push((sid, idx));
-            }
+            let mut to_close = Vec::new();
             let mut timed_out = Vec::new();
+            sessions.retain(|sid, session| {
+                let expired = session.is_abandoned(ttl);
+                let sleep = !detach_live.is_zero()
+                    && detach_live < ttl
+                    && session.should_hibernate(detach_live);
+                if expired || sleep {
+                    self.remote.close_session(sid);
+                    if let Some(route) = &session.route {
+                        to_close.push(route.address());
+                    }
+                    if expired {
+                        self.lost_events
+                            .fetch_add(session.outstanding() as u64, Ordering::Relaxed);
+                        self.release_global_upload(session.upload_bytes());
+                        return false;
+                    }
+                    self.release_global_upload(session.hibernate());
+                }
+                true
+            });
             if let Some(limit) = run_timeout {
-                for (sid, session) in sessions.iter_mut() {
+                for session in sessions.values_mut() {
                     if session
                         .run_started_at()
                         .is_some_and(|started| started.elapsed() > limit)
                     {
                         session.clear_run_started_at();
-                        timed_out.push(sid.clone());
+                        if let Some(route) = &session.route {
+                            timed_out.push(route.address());
+                        }
                     }
                 }
             }
-            (removed, timed_out)
+            (to_close, timed_out)
         };
         for (sid, idx) in &gone {
             if let Err(error) = self.tell(*idx, &ToWorker::Close { sid }).await {
                 eprintln!("palier: could not close a session: {error}");
             }
         }
-        for sid in &timed_out {
-            self.cancel(sid).await;
+        for (wire, idx) in timed_out {
+            self.cancel_route(&wire, idx).await;
         }
         self.table_cas
             .lock()
@@ -2113,6 +2165,8 @@ mod tests {
         let app = Arc::new(App::with_config(stdins, ServerConfig::default()));
         let (first, _, _, _rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
         let (second, _, _, _ry) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let first = app.worker_wire(&first);
+        let second = app.worker_wire(&second);
         let mut pending = app.pending_drains.subscribe();
         app.begin_drain();
         let reply = async {
@@ -2151,7 +2205,7 @@ mod tests {
         assert_eq!(app.metrics()["cancel_requests"], 0);
         app.apply(
             FromWorker::Run {
-                sid: sid.clone(),
+                sid: app.worker_wire(&sid),
                 rest: json!({"busy":true}).as_object().unwrap().clone(),
             },
             vec![],
@@ -2161,7 +2215,7 @@ mod tests {
         assert_eq!(app.metrics()["cancelled_runs"], 0);
         app.apply(
             FromWorker::Run {
-                sid,
+                sid: app.worker_wire(&sid),
                 rest: json!({"busy":false,"cancelled":true})
                     .as_object()
                     .unwrap()
@@ -2346,7 +2400,7 @@ mod tests {
 
         app.apply(
             FromWorker::UploadFreed {
-                sid: sid.clone(),
+                sid: app.worker_wire(&sid),
                 bytes: size,
                 file_id: Some(id),
                 file_ids: Vec::new(),
@@ -2738,5 +2792,360 @@ mod tests {
             .unwrap();
         assert!(!resumed);
         assert_ne!(sid1, sid2);
+    }
+
+    #[tokio::test]
+    async fn hibernation_releases_tables_and_restores_on_rejoin() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(
+            stdins,
+            ServerConfig {
+                detach_live: Duration::from_millis(50),
+                session_ttl: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        app.apply(
+            FromWorker::Table {
+                sid: app.worker_wire(&sid),
+                name: "t-hib".into(),
+            },
+            bytes,
+        );
+        native_run(
+            &app,
+            &app.worker_wire(&sid),
+            json!({"busy":true, "native":{"revision":0}}),
+        );
+        app.apply(
+            FromWorker::Checkpoint {
+                sid: app.worker_wire(&sid),
+                state: Some(
+                    serde_json::value::RawValue::from_string(r#"{"n":42}"#.into()).unwrap(),
+                ),
+            },
+            Vec::new(),
+        );
+        native_run(
+            &app,
+            &app.worker_wire(&sid),
+            json!({"busy":false, "native":{"revision":1,"checkpoint_revision":1,"effects":[]}}),
+        );
+        assert_eq!(app.metrics()["table_cas_entries"], 1);
+        drop(rx);
+        app.leave(&sid);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        app.sweep().await;
+        let m = app.metrics();
+        assert_eq!(m["hibernated_sessions"], 1);
+        assert_eq!(m["table_cas_entries"], 0);
+        assert_eq!(m["worker_loads"], json!([0]));
+        assert!(m["checkpoint_bytes"].as_u64().unwrap() > 0);
+        assert!(app.session_exists(&sid));
+
+        // Rejoining re-assigns a worker and transitions out of hibernation cleanly.
+        let (sid2, resumed, _, _rx2) = app
+            .join(Some(sid.clone()), HashMap::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(sid2, sid);
+        assert!(resumed);
+        assert_eq!(app.metrics()["hibernated_sessions"], 0);
+        assert_eq!(app.metrics()["worker_loads"], json!([1]));
+    }
+
+    fn native_run(app: &App, sid: &str, run: Value) {
+        app.apply(
+            FromWorker::Run {
+                sid: sid.to_owned(),
+                rest: run.as_object().unwrap().clone(),
+            },
+            vec![],
+        );
+    }
+
+    /// Two browsers arrive together while the worker pipe is in use.
+    /// These are real join futures; the test only controls their interleaving.
+    #[tokio::test]
+    async fn double_rejoin_owns_one_slot() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(
+            stdins,
+            ServerConfig {
+                detach_live: Duration::from_millis(1),
+                session_ttl: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        native_run(
+            &app,
+            &app.worker_wire(&sid),
+            json!({"busy":true, "native":{"revision":0}}),
+        );
+        app.apply(
+            FromWorker::Checkpoint {
+                sid: app.worker_wire(&sid),
+                state: Some(serde_json::value::RawValue::from_string("{}".into()).unwrap()),
+            },
+            Vec::new(),
+        );
+        native_run(
+            &app,
+            &app.worker_wire(&sid),
+            json!({"busy":false, "native":{"revision":1,"checkpoint_revision":1,"effects":[]}}),
+        );
+        drop(rx);
+        app.leave(&sid);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        app.sweep().await;
+        assert_eq!(app.metrics()["hibernated_sessions"], 1);
+        assert_eq!(app.metrics()["worker_loads"], json!([0]));
+        let pipe = app.workers[0].lock().await;
+        let mut first = Box::pin(app.join(Some(sid.clone()), HashMap::new(), None, None));
+        let mut second = Box::pin(app.join(Some(sid.clone()), HashMap::new(), None, None));
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("restore bypassed the pipe"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let early = tokio::select! {
+            biased;
+            second_result = &mut second => Some(second_result),
+            _ = tokio::task::yield_now() => None
+        };
+        drop(pipe);
+        let a = first.await.unwrap();
+        let b = match early {
+            Some(result) => result.unwrap(),
+            None => second.await.unwrap(),
+        };
+        assert_eq!(a.0, b.0);
+        assert_eq!(app.metrics()["total_sessions"], 1);
+        assert_eq!(app.metrics()["worker_loads"], json!([1]));
+    }
+
+    fn checkpoint_frame(app: &App, sid: &str, value: Value) {
+        app.apply(
+            FromWorker::Checkpoint {
+                sid: sid.into(),
+                state: Some(serde_json::value::to_raw_value(&value).unwrap()),
+            },
+            vec![],
+        );
+    }
+
+    async fn dormant(app: &App) -> (String, String) {
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        native_run(
+            app,
+            &app.worker_wire(&sid),
+            json!({"busy":true, "native":{"revision":0}}),
+        );
+        checkpoint_frame(app, &app.worker_wire(&sid), json!({"n":1}));
+        native_run(
+            app,
+            &app.worker_wire(&sid),
+            json!({"busy":false, "native":{"revision":1,"checkpoint_revision":1,"effects":[]}}),
+        );
+        drop(rx);
+        app.leave(&sid);
+        assert!(app.sessions()[&sid].should_hibernate(Duration::ZERO));
+        let wire = app.worker_wire(&sid);
+        app.sessions().get_mut(&sid).unwrap().hibernate();
+        (sid, wire)
+    }
+
+    #[tokio::test]
+    async fn cancelled_join_and_failed_restore_return_their_slots() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (sid, _) = dormant(&app).await;
+        let mut pipe = app.workers[0].lock().await;
+        for wanted in [None, Some(sid.clone())] {
+            let mut pending = Box::pin(app.join(wanted, HashMap::new(), None, None));
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("join bypassed the pipe"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(app.metrics()["worker_loads"], json!([1]));
+            drop(pending);
+            assert_eq!(app.metrics()["worker_loads"], json!([0]));
+            assert_eq!(app.metrics()["total_sessions"], 1);
+            assert_eq!(app.metrics()["hibernated_sessions"], 1);
+        }
+        *pipe = None;
+        drop(pipe);
+        assert!(
+            app.join(Some(sid), HashMap::new(), None, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(app.metrics()["worker_loads"], json!([0]));
+        assert_eq!(app.metrics()["hibernated_sessions"], 1);
+        assert_eq!(app.metrics()["checkpoint_bytes"], 7);
+        tokio::time::timeout(Duration::from_secs(1), app.drain_commands())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_and_effect_bracket_the_committed_view() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (sid, old_wire) = dormant(&app).await;
+        let (_, _, _, rx) = app
+            .join(Some(sid.clone()), HashMap::new(), None, None)
+            .await
+            .unwrap();
+        let wire = app.worker_wire(&sid);
+        assert_ne!(wire, old_wire);
+        native_run(&app, &wire, json!({"busy":true, "native":{"revision":0}}));
+        checkpoint_frame(&app, &wire, json!({"n":1}));
+        native_run(
+            &app,
+            &wire,
+            json!({"busy":false, "native":{"revision":1,"checkpoint_revision":1,"effects":[]}}),
+        );
+        checkpoint_frame(&app, &old_wire, json!({"old":"invalid"}));
+        native_run(&app, &old_wire, json!({"busy":true, "native":{}}));
+        assert_eq!(app.metrics()["stale_worker_frames"], 2);
+        assert_eq!(app.metrics()["checkpoint_bytes"], 7);
+        for _ in 0..2 {
+            app.send_events(&sid, json!({"__palier_event__":{"id":"a"}}), None)
+                .await;
+        }
+        drop(rx);
+        app.leave(&sid);
+        assert_eq!(app.metrics()["outstanding_events"], 1);
+        assert!(!app.sessions()[&sid].should_hibernate(Duration::ZERO));
+        native_run(
+            &app,
+            &wire,
+            json!({"busy":true, "native":{"event":"a","command":true}}),
+        );
+        assert!(!app.sessions()[&sid].has_cancellable_work());
+        checkpoint_frame(&app, &wire, json!({"n":2}));
+        native_run(
+            &app,
+            &wire,
+            json!({"busy":false, "native":{"event":"a","effects":["a"],"revision":2,"checkpoint_revision":2}}),
+        );
+        assert_eq!(app.metrics()["outstanding_events"], 1);
+        assert!(!app.sessions()[&sid].should_hibernate(Duration::ZERO));
+        native_run(
+            &app,
+            &wire,
+            json!({"busy":true, "native":{"background":true}}),
+        );
+        checkpoint_frame(&app, &wire, json!({"n":3}));
+        native_run(
+            &app,
+            &wire,
+            json!({"busy":false, "native":{"effects":[],"revision":3,"checkpoint_revision":3}}),
+        );
+        assert_eq!(app.metrics()["outstanding_events"], 0);
+        assert!(app.sessions()[&sid].should_hibernate(Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn stale_or_cancelled_checkpoint_never_authorizes_sleep() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        drop(rx);
+        app.leave(&sid);
+        for proof in [Value::Null, json!(1)] {
+            native_run(
+                &app,
+                &app.worker_wire(&sid),
+                json!({"busy":true,"native":{}}),
+            );
+            checkpoint_frame(&app, &app.worker_wire(&sid), json!({"n":1}));
+            native_run(
+                &app,
+                &app.worker_wire(&sid),
+                json!({"busy":false,"native":{"revision":2,"checkpoint_revision":proof}}),
+            );
+            assert!(!app.sessions()[&sid].should_hibernate(Duration::ZERO));
+        }
+        native_run(
+            &app,
+            &app.worker_wire(&sid),
+            json!({"busy":true,"native":{}}),
+        );
+        checkpoint_frame(&app, &app.worker_wire(&sid), json!({"uncommitted":true}));
+        native_run(
+            &app,
+            &app.worker_wire(&sid),
+            json!({"busy":false,"cancelled":true,"native":{"revision":3,"checkpoint_revision":3}}),
+        );
+        assert_eq!(app.metrics()["checkpoint_bytes"], 7);
+        assert!(!app.sessions()[&sid].should_hibernate(Duration::ZERO));
+        app.send_events(&sid, json!({"__palier_event__":{"id":"unconfirmed"}}), None)
+            .await;
+        app.worker_lost(0);
+        assert_eq!(app.metrics()["lost_events"], 1);
+        assert_eq!(app.metrics()["outstanding_events"], 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_reader_pins_only_its_original_activation() {
+        let (_children, stdins) = spawn_sink_workers(1);
+        let app = App::with_config(stdins, ServerConfig::default());
+        let (sid, _, _, rx) = app.join(None, HashMap::new(), None, None).await.unwrap();
+        let wire = app.worker_wire(&sid);
+        native_run(&app, &wire, json!({"busy":true, "native":{}}));
+        app.apply(
+            FromWorker::Set {
+                sid: wire.clone(),
+                id: "orders".into(),
+                parent: "main".into(),
+                order: serde_json::value::to_raw_value(&[0]).unwrap(),
+                widget: false,
+                kind: "dataframe".into(),
+                props: serde_json::value::to_raw_value(&json!({"ref":"result-orders"})).unwrap(),
+            },
+            vec![],
+        );
+        assert!(app.sessions()[&sid].remote_lease("result-orders").is_none());
+        checkpoint_frame(&app, &wire, json!({}));
+        native_run(
+            &app,
+            &wire,
+            json!({"busy":false,"native":{"revision":1,"checkpoint_revision":1}}),
+        );
+        let lease = app.sessions()[&sid].remote_lease("result-orders").unwrap();
+        drop(rx);
+        app.leave(&sid);
+        assert!(app.sessions()[&sid].evictable_since().is_none());
+        assert_eq!(app.sessions()[&sid].sleep_blocker(), Some("reader"));
+        drop(lease);
+        assert!(app.sessions()[&sid].should_hibernate(Duration::ZERO));
+        app.sessions().get_mut(&sid).unwrap().hibernate();
+        let (_, _, _, _rx) = app
+            .join(Some(sid.clone()), HashMap::new(), None, None)
+            .await
+            .unwrap();
+        assert_ne!(wire, app.worker_wire(&sid));
+        assert_eq!(
+            app.remote_request(&wire, json!({"op":"export_cancel"}))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

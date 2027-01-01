@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+import struct
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from typing import Any
 
@@ -11,6 +14,36 @@ import pyarrow as pa
 
 from .errors import PalierError
 from .hashing import DOMAIN_TABLE, Hasher
+from .knobs import env_int
+
+DEFER_IPC_BYTES = 4 << 20
+_ipc_gate = threading.Condition()
+_ipc_reserved = 0
+
+
+@contextmanager
+def ipc_credit(size: int) -> Iterator[None]:
+    """Bound concurrent large Arrow encodes; an oversize table runs alone.
+
+    This is based on logical Arrow bytes, not a limit on process RSS. Never
+    hold the condition while encoding, sending or handling a control frame.
+    """
+    global _ipc_reserved
+    if size < DEFER_IPC_BYTES:
+        yield
+        return
+    limit = env_int("PALIER_IPC_BUDGET_BYTES", default=64 << 20, minimum=1, maximum=1 << 30)
+    charge = min(size, limit)
+    with _ipc_gate:
+        _ipc_gate.wait_for(lambda: _ipc_reserved + charge <= limit)
+        _ipc_reserved += charge
+    try:
+        yield
+    finally:
+        with _ipc_gate:
+            _ipc_reserved -= charge
+            _ipc_gate.notify_all()
+
 
 
 def duckdb_schema(schema: pa.Schema, columns: frozenset[str] | None = None) -> pa.Schema:
@@ -199,11 +232,36 @@ def _from_pandas(frame: Any, index: bool) -> pa.Table:
 
 
 def ipc_bytes(table: pa.Table) -> pa.Buffer:
-    """Serialize an Arrow table to an IPC stream buffer without computing a content ref."""
+    """Serialize an Arrow table to a chunked IPC stream buffer without computing a content ref."""
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, table.schema) as writer:
-        writer.write_table(table)
+        writer.write_table(table, max_chunksize=65_536)
     return sink.getvalue()
+
+
+def fast_table_ref(table: pa.Table) -> str | None:
+    """Compute a zero-copy content ref from raw Arrow buffers when chunks have zero offset.
+
+    Returns ``None`` for sliced, dictionary, or nested columns so callers fall back
+    to canonical IPC hashing.
+    """
+    hasher = Hasher(DOMAIN_TABLE)
+    schema_buf = table.schema.serialize()
+    hasher.bytes_field(b"SCHEMA", memoryview(schema_buf))
+    hasher.bytes_field(b"ROWS", struct.pack("<Q", table.num_rows))
+    for col in table.columns:
+        hasher.bytes_field(b"CHUNKS", struct.pack("<I", col.num_chunks))
+        for chunk in col.chunks:
+            kind = chunk.type
+            if chunk.offset != 0 or pa.types.is_nested(kind) or pa.types.is_dictionary(kind):
+                return None
+            hasher.bytes_field(b"META", struct.pack("<QQ", len(chunk), chunk.null_count))
+            for buf in chunk.buffers():
+                if buf is None:
+                    hasher.bytes_field(b"BUF", b"")
+                else:
+                    hasher.bytes_field(b"BUF", memoryview(buf))
+    return hasher.hexdigest()
 
 
 def ipc_buffer(table: pa.Table) -> tuple[str, pa.Buffer]:

@@ -133,6 +133,7 @@ fn only_a_well_formed_incident_can_be_forwarded() {
 pub struct Read {
     app: Arc<App>,
     sid: String,
+    wire: Arc<str>,
     stream: String,
     credit: Value,
     sequence: usize,
@@ -145,7 +146,13 @@ pub struct Read {
 }
 
 impl Read {
-    pub fn new(app: Arc<App>, sid: String, mut credit: Value, export: bool) -> io::Result<Self> {
+    pub fn new(
+        app: Arc<App>,
+        sid: String,
+        wire: Arc<str>,
+        mut credit: Value,
+        export: bool,
+    ) -> io::Result<Self> {
         let session = export
             .then(|| app.remote.session_permit(&sid))
             .transpose()?;
@@ -162,6 +169,7 @@ impl Read {
         Ok(Self {
             app,
             sid,
+            wire,
             stream,
             credit,
             sequence: 0,
@@ -187,9 +195,9 @@ impl Read {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, (self.sid.clone(), tx));
         // A dropped request must never leave half a length-prefixed pipe frame.
-        let (app, sid, credit) = (self.app.clone(), self.sid.clone(), self.credit.clone());
+        let (app, wire, credit) = (self.app.clone(), self.wire.clone(), self.credit.clone());
         let task = self.write.insert(tokio::spawn(async move {
-            app.remote_request(&sid, credit).await
+            app.remote_request(&wire, credit).await
         }));
         let sent = task.await;
         self.write = None;
@@ -351,7 +359,8 @@ impl Drop for Read {
                 .remove(&id);
         }
         if !self.done {
-            let (app, sid, mut cancel) = (self.app.clone(), self.sid.clone(), self.credit.clone());
+            let (app, wire, mut cancel) =
+                (self.app.clone(), self.wire.clone(), self.credit.clone());
             cancel["op"] = json!("export_cancel");
             let write = self.write.take();
             tokio::spawn(async move {
@@ -360,7 +369,7 @@ impl Drop for Read {
                 if let Some(task) = write {
                     let _ = task.await;
                 }
-                let _ = app.remote_request(&sid, cancel).await;
+                let _ = app.remote_request(&wire, cancel).await;
             });
         }
     }

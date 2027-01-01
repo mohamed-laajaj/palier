@@ -173,6 +173,29 @@ pub enum FromWorker {
     Invalidate,
 }
 
+impl FromWorker {
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Set { sid, .. }
+            | Self::Del { sid, .. }
+            | Self::Chat { sid, .. }
+            | Self::Remote { sid, .. }
+            | Self::Table { sid, .. }
+            | Self::TableSlice { sid, .. }
+            | Self::Asset { sid, .. }
+            | Self::Page { sid, .. }
+            | Self::Run { sid, .. }
+            | Self::Checkpoint { sid, .. }
+            | Self::Reset { sid }
+            | Self::Query { sid, .. }
+            | Self::Toast { sid, .. }
+            | Self::UploadFreed { sid, .. }
+            | Self::Drained { sid } => Some(sid),
+            Self::AppError | Self::Ready | Self::Invalidate => None,
+        }
+    }
+}
+
 /// Flat wire envelope: avoids `#[serde(tag)]` buffering so `Box<RawValue>` works zero-copy.
 #[derive(Deserialize)]
 struct WireEnvelope {

@@ -163,6 +163,10 @@ def remote_table(
             ctx, row_key, budget, target, data._ordering, spool=spool,
             usage=screen.jobs.bigquery, result_ttl=source.result_ttl,
             hidden=len(data._hidden) if source.dialect == "bigquery" or (source.dialect == "postgres" and row_key) else 0,
+            allow_direct_duckdb=(
+                source.dialect == "duckdb" and source.statement is None and row_key is not None
+                and not data._ordering and not data._limited
+            ),
         )
         result = await stream(statement, ctx, builder)
         if not isinstance(result, LocalArrowResult):

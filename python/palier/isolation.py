@@ -271,6 +271,8 @@ class _Child:
                 _terminate(self.proc)
 
     def _relay(self, proc, outbox, results) -> None:
+        staged = None
+        rendering = False
         try:
             with proc.stdout:
                 while (frame := read_frame(proc.stdout)) is not None:
@@ -285,15 +287,25 @@ class _Child:
                         if op["op"] == "checkpoint":
                             if not self.parent.checkpointing:
                                 continue
-                            self.state = op["state"]
+                            staged = op["state"]
                         elif op["op"] == "chat" and op["params"]["op"] == "chat_clear":
                             outbox.retire_stop(op["params"]["conversation"])
                         elif op["op"] == "run":
                             if not op.get("rejected"):
                                 self.pending = bool((op.get("native") or {}).get("pending"))
                             if op["busy"]:
+                                rendering = True
+                                staged = None
                                 self.busy = True
+                            elif op.get("rejected"):
+                                if not rendering:
+                                    self._settle()
                             else:
+                                rendering = False
+                                # A torn final frame must not advance crash recovery.
+                                if not self.forced and not op.get("cancelled"):
+                                    self.state = staged
+                                staged = None
                                 self._settle()
                                 if self.forced:
                                     op.update(forced=True, cancelled=True)

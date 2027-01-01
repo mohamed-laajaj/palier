@@ -6,7 +6,7 @@ import json
 import math
 from bisect import bisect_left
 from collections.abc import Callable
-from itertools import accumulate
+from itertools import accumulate, pairwise
 from typing import Any, Literal, overload
 
 import pyarrow as pa
@@ -328,6 +328,53 @@ def heatmap(
     return _mount(data, build, prepared=prepared, title=title, select=select, bind=bind, key=key, span=span)
 
 
+def _histogram_counts_arrow(clean: pa.ChunkedArray | pa.Array, edges: list[Any], n: int) -> list[int]:
+    """Vectorize uniform bins, falling back to exact cuts on degenerate ranges."""
+    if n == 1:
+        return [len(clean)]
+    lo_f, hi_f = float(edges[0]), float(edges[-1])
+    exact_f64 = (
+        pa.types.is_floating(clean.type)
+        or (
+            pa.types.is_integer(clean.type)
+            and abs(edges[0]) <= 2**53
+            and abs(edges[-1]) <= 2**53
+        )
+    )
+    # A one-bin correction cannot jump over repeated floating-point edges.
+    if not exact_f64 or any(a >= b for a, b in pairwise(edges)) or (hi_f - lo_f) / n == 0:
+        ordered = pc.take(clean, pc.sort_indices(clean))
+        cuts = [bisect_left(ordered, edge, key=lambda a: _plain(a.as_py())) for edge in edges[1:-1]]
+        return [b - a for a, b in zip([0, *cuts], [*cuts, len(ordered)], strict=True)]
+    vals = clean.cast(pa.float64()) if clean.type != pa.float64() else clean
+    span_val = hi_f - lo_f
+    if math.isfinite(span_val):
+        inv_width = n / span_val
+        if math.isfinite(inv_width):
+            scaled = pc.multiply(pc.subtract(vals, lo_f), inv_width)
+        else:
+            # A rounded subnormal bin width can drift by several bins.
+            # Normalize by the full span before scaling to the bin count.
+            scaled = pc.multiply(pc.divide(pc.subtract(vals, lo_f), span_val), n)
+    else:
+        bin_step = (hi_f / n) - (lo_f / n)
+        scaled = pc.subtract(pc.divide(vals, bin_step), lo_f / bin_step)
+    idx = pc.cast(pc.floor(scaled), pa.int32())
+    idx = pc.if_else(pc.less(idx, 0), 0, idx)
+    idx = pc.if_else(pc.greater_equal(idx, n), n - 1, idx)
+    # Vectorized boundary check guarantees bit-exact bin membership against `edges`.
+    edges_f = pa.array([float(e) for e in edges], type=pa.float64())
+    right_edge = pc.take(edges_f, pc.add(idx, 1))
+    left_edge = pc.take(edges_f, idx)
+    bump_up = pc.and_(pc.less(idx, n - 1), pc.greater_equal(vals, right_edge))
+    bump_down = pc.and_(pc.greater(idx, 0), pc.less(vals, left_edge))
+    idx = pc.if_else(bump_up, pc.add(idx, 1), pc.if_else(bump_down, pc.subtract(idx, 1), idx))
+    counts = [0] * n
+    for item in pc.value_counts(idx).to_pylist():
+        counts[item["values"]] = item["counts"]
+    return counts
+
+
 @overload
 def histogram(
     data: Dataset | Warehouse, *, x: str, bins: int = ..., format: str | None = ..., unit: str | None = ...,
@@ -360,6 +407,7 @@ def histogram(
 
     def build(rows: Any) -> Domain:
         table = to_arrow(rows)
+        clean: Any = None
         if prepared is not None:
             lo, hi = pc.min(table["_lo"]).as_py(), pc.max(table["_hi"]).as_py()
             excluded = pc.sum(table["_excluded"]).as_py() or 0
@@ -368,8 +416,11 @@ def histogram(
             raw = _column(table, x)
             excluded = raw.null_count
             clean = raw.drop_null()
-            ordered = pc.take(clean, pc.sort_indices(clean))
-            lo, hi = (_plain(ordered[i].as_py()) if len(ordered) else None for i in (0, -1))
+            if len(clean):
+                bounds = pc.min_max(clean).as_py()
+                lo, hi = _plain(bounds["min"]), _plain(bounds["max"])
+            else:
+                lo, hi = None, None
         edges: list[float] = []
         counts: list[int] = []
         if lo is not None:
@@ -378,18 +429,17 @@ def histogram(
             # Keep exact lo + (hi - lo) * i / n on finite ranges (avoids ULP drift on 0.7);
             # divide first only when hi - lo overflows to inf (e.g. [-1e308, 1e308]).
             span_val = hi_f - lo_f
-            if math.isfinite(span_val):
+            if math.isfinite(span_val * max(1, n - 1)):
                 edges = [lo, *(lo_f + span_val * i / n for i in range(1, n)), hi]
             else:
-                bin_step = (hi_f / n) - (lo_f / n)
-                edges = [lo, *(lo_f + bin_step * i for i in range(1, n)), hi]
+                # Even a finite span can overflow before division by n.
+                edges = [lo, *(lo_f * ((n - i) / n) + hi_f * (i / n) for i in range(1, n)), hi]
             if prepared is not None:
                 counts = [0] * n
                 for i, count in zip(table["_bin"], table["_count"], strict=True):
                     counts[int(i.as_py())] = count.as_py()
             else:
-                cuts = [bisect_left(ordered, edge, key=lambda a: _plain(a.as_py())) for edge in edges[1:-1]]
-                counts = [b - a for a, b in zip([0, *cuts], [*cuts, len(ordered)], strict=True)]
+                counts = _histogram_counts_arrow(clean, edges, n)
         keys = [(edges[i], edges[i + 1], i == len(counts) - 1) for i in range(len(counts))]
         # Shorten display tails only when boundaries remain distinguishable.
         # The numeric edges and selection keys above stay exact.

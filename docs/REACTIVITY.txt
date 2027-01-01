@@ -33,7 +33,11 @@ of intermediate writes. Dependencies follow the branch actually read.
 An unchanged result stops propagation only for these exact types: None,
 bool, int, str, bytes, date, float (same bits), Decimal (same digits, sign
 and exponent) and datetime (same local time, fold and tzinfo object).
-Tuples of these values are compared up to 8 levels and 256 items in total.
+Tuples and distinct plain dicts of these values are compared up to 8
+levels and 256 entries in total. Dict keys must be supported scalars in
+the same order and of the same type. Writing back the same dict notifies.
+For state and derived, equals=False always notifies; equals=callable
+overrides this rule. The comparator must cover every observable change.
 Other results, including lists, larger tuples and data frames, propagate
 even when the same object is returned. Palier does not call their equality
 operators or scan their contents.

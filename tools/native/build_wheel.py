@@ -24,6 +24,7 @@ def _check_sdist(names: set[str], includes: list[str]) -> None:
     # Only literal tool paths from Hatch's inventory, never a directory or a glob.
     tools = {path.removeprefix("/") for path in includes if path.startswith("/tools/")}
     for required in ("assets/studio/build.py", "docs/REACTIVITY.txt", "docs/fr/REACTIVITY.txt",
+                     "docs/SIZING.md", "docs/fr/SIZING.md",
                      "examples/reactive/retail.py", "examples/reactive/retail.csv", "brand/favicon.svg",
                      *sorted(tools)):
         if required not in names:

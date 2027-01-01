@@ -18,6 +18,7 @@ class ReactiveError(RuntimeError):
     """A violation of the reactive execution contract."""
 
 
+building_shared: ContextVar[bool] = ContextVar("palier_building_shared", default=False)
 acting: ContextVar[Owner | None] = ContextVar("palier_acting", default=None)
 mounting: ContextVar[Owner | None] = ContextVar("palier_mounting", default=None)
 evaluating: ContextVar[Derived[Any] | None] = ContextVar("palier_evaluating", default=None)
@@ -84,6 +85,8 @@ class Owner:
             raise ReactiveError("This reactive scope has been disposed.")
 
     def _check_access(self) -> None:
+        if building_shared.get():
+            raise ReactiveError("@p.resource cannot access session state.")
         # A command has no mounting owner. Its callback still belongs to the
         # island which declared it, including for non-tracking reads.
         reader = evaluating.get()

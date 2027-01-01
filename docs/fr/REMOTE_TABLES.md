@@ -87,9 +87,17 @@ Un résultat supplanté avant publication est libéré dès le départ de son de
 
 ### DuckDB
 
+Utilisez `p.table(p.data(p.sql.duckdb("orders", database="orders-v42.duckdb")), remote=True, row_key="id")`. Chaque requête emprunte un curseur en lecture seule. `PALIER_DUCKDB_MAX_PATHS` limite le pool à 16 chemins par processus par défaut. Les connexions inactives expirent après `PALIER_DUCKDB_IDLE_S` (15 s ; 0 ferme au dernier usage). Une génération retirée bloque la réouverture du même chemin jusqu’au départ du dernier lecteur.
+
+Sous Windows, même une connexion DuckDB inactive peut bloquer le remplacement du fichier. Pour le remplacer au même chemin dès la fin des lectures, réglez `PALIER_DUCKDB_IDLE_S=0` et attendez la fermeture de tous les lecteurs.
+
+Avec `snapshot=False`, seules les tables physiques non qualifiées, sans colonne générée, valeur par défaut, tri explicite, limite ni SQL libre, peuvent être lues en direct. Palier vérifie que la clé est sans valeur nulle et strictement croissante dans l’ordre source. Le mode direct évite le Parquet applicatif, pas les calculs ni les fichiers temporaires de tri. Sinon, un instantané privé préserve l’ordre source ; les clés invalides sont refusées.
+
+Préférez des fichiers immuables versionnés. Un changement détecté par l’inode, la date de modification ou la taille fait expirer la référence directe (HTTP 410), sans réexécution silencieuse. Les métadonnées ne prouvent pas l’immuabilité. Utilisez `snapshot=True` pour une source mutable. En XLSX direct, les colonnes concernées sont vérifiées sur **toutes les lignes filtrées** avant l’envoi des en-têtes, sur le même curseur. Le CSV n’impose pas cette passe.
+
 En mode automatique, `EXPLAIN` fournit une estimation avant lecture. Faute d’estimation exploitable, le moteur choisit le mode distant. Si la projection dépasse la prévision, les lots déjà lus et la suite du **même lecteur Arrow** alimentent un Parquet temporaire privé. Il n’y a pas de deuxième exécution de la projection.
 
-Le worker termine ce fichier avant la première page. Il conserve au plus deux variantes récentes de tri et recherche par résultat. Les demandes identiques attendent le même calcul ; les pages des autres variantes restent disponibles. Prévoyez du disque pour le fichier, les variantes, les lecteurs encore ouverts et les tris temporaires. Une modification ultérieure de la source ne modifie pas le fichier.
+En mode instantané, le worker termine ce fichier avant la première page. Il conserve au plus deux variantes récentes de tri et recherche par résultat. Les demandes identiques attendent le même calcul ; les pages des autres variantes restent disponibles. Prévoyez du disque pour le fichier, les variantes, les lecteurs encore ouverts et les tris temporaires. Une modification ultérieure de la source ne modifie pas le fichier.
 
 Palier marque les colonnes DuckDB `TIMESTAMP_NS` pour que la grille, le CSV et le HTML local affichent `infinity` et `-infinity` plutôt que des dates en 2262 ou 1677. Si la vue contient une de ces valeurs, Palier refuse l’export XLSX avant l’envoi du fichier. Utilisez `CAST(ts AS VARCHAR)` pour conserver le texte ou `WHERE isfinite(ts)` pour exclure ces lignes. Les mêmes valeurs en Arrow ordinaire restent des dates. Si vous convertissez les données vous-même, conservez les métadonnées des champs ou convertissez les dates en texte en SQL.
 

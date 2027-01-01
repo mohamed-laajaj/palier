@@ -21,6 +21,46 @@ from .jobs import Broker, WorkerLoop
 from .screen import Props, Screen
 
 Changes = dict[State[Any], Any] | Callable[[], None]
+_LARGE_FRAME_WARN_BYTES = 16 << 20
+
+
+def _frame_bytes(value: Any) -> int:
+    mod = type(value).__module__
+    if mod.startswith("polars.") and hasattr(value, "estimated_size"):
+        try:
+            return int(value.estimated_size())
+        except Exception:  # noqa: BLE001 - best-effort diagnostic size check
+            return 0
+    if mod.startswith("pyarrow.") and hasattr(value, "nbytes"):
+        return int(value.nbytes)
+    if mod.startswith("pandas.") and hasattr(value, "memory_usage"):
+        try:
+            usage = value.memory_usage(deep=False)
+            return int(usage.sum() if hasattr(usage, "sum") else usage)
+        except Exception:  # noqa: BLE001 - best-effort diagnostic size check
+            return 0
+    return 0
+
+
+def _warn_large_session_frames(namespace: dict[str, Any]) -> None:
+    """In --inspect mode, warn when a session script duplicates a large frame per session."""
+    import sys
+
+    from .resource import shared_object_ids
+
+    shared = shared_object_ids()
+    for name, value in namespace.items():
+        if name.startswith("_") or id(value) in shared:
+            continue
+        size = _frame_bytes(value)
+        if size >= _LARGE_FRAME_WARN_BYTES:
+            mib = size / (1024 * 1024)
+            print(
+                f"palier inspect: top-level '{name}' allocates {mib:.1f} MiB per session; "
+                "use p.data('file.parquet') or @p.resource to share read-only data across sessions.",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 class _Navigation(dict[State[Any], Any]):
@@ -137,7 +177,10 @@ class ReactiveSession:
                     screen.failure(program.error or RuntimeError("No source was compiled."))
                 else:
                     screen.module = AppModule(program.code)
-                    screen.recovery.names(screen.module.execute(program.code))
+                    namespace = screen.module.execute(program.code)
+                    screen.recovery.names(namespace)
+                    if self._inspect:
+                        _warn_large_session_frames(namespace)
             if program.code is not None:
                 self._restore = {}
         except (KeyboardInterrupt, GeneratorExit):

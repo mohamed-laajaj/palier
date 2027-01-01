@@ -1097,6 +1097,11 @@ function run(info) {
   trackActivity(info.busy && !info.rejected);
   if (info.rejected) {
     document.body.classList.remove("busy");
+    if (info.rejected === "queue_full") {
+      showToast(french() ? "Action non envoyée : doublon ou file pleine."
+        : "Action not submitted: duplicate or full queue.", "!");
+      return;
+    }
     const invalid = info.rejected === "invalid_input";
     showToast(french() ? (invalid ? "Saisie refusée. Vérifiez la valeur." : "Vue modifiée. Vérifiez vos filtres.")
       : (invalid ? "Input rejected. Check the value." : "View changed. Check your filters."), "!");

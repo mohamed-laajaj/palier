@@ -77,7 +77,15 @@ Local materialized tables and remote paged tables do not share every quota. See 
 
 ### DuckDB
 
-Automatic mode estimates with `EXPLAIN`. An unusable estimate takes the remote path. If the estimate is too low, the reader preserves the rows already fetched and spills rather than rerunning the query. A private Parquet result supplies subsequent reads and variants.
+Use `p.table(p.data(p.sql.duckdb("orders", database="orders-v42.duckdb")), remote=True, row_key="id")`. Each query borrows a read-only cursor. `PALIER_DUCKDB_MAX_PATHS` limits the process to 16 pooled paths by default. Idle handles expire after `PALIER_DUCKDB_IDLE_S` (15 s; 0 closes on last release). A retired generation blocks reopening the same path until its last reader finishes.
+
+On Windows, even an idle DuckDB connection can block file replacement. To replace a file at the same path immediately after use, set `PALIER_DUCKDB_IDLE_S=0` and wait for all readers to finish.
+
+With `snapshot=False`, only unqualified physical tables without generated columns, column defaults, explicit sort, limit or custom SQL can use direct paging. Palier checks that the key is non-null and strictly increasing in source order. This avoids an application Parquet file, not database work or temporary sort files. Otherwise it preserves source order in a private snapshot; invalid row keys are rejected.
+
+Prefer immutable versioned files. A change detected through inode, modification time or size expires a direct reference (HTTP 410), not a silent rerun. Metadata cannot prove immutability. Choose `snapshot=True` for mutable inputs. Direct XLSX exports preflight relevant columns across **all filtered rows** before sending headers, on the same cursor. CSV does not require this pass.
+
+Automatic mode estimates with `EXPLAIN`. An unusable estimate takes the remote path. If the estimate is too low, the reader preserves the rows already fetched and spills rather than rerunning the query.
 
 Palier marks DuckDB `TIMESTAMP_NS` fields so the grid, CSV and local HTML show `infinity` and `-infinity` rather than dates in 2262 or 1677. XLSX rejects a view containing either value before sending the file. Use `CAST(ts AS VARCHAR)` to keep the literal or `WHERE isfinite(ts)` to omit those rows. Ordinary Arrow timestamps at the same endpoints remain dates. If you convert the data yourself, preserve the field metadata or cast in SQL first.
 

@@ -18,6 +18,7 @@ from ..design import Theme, load_theme, theme_to_payload
 from ..diagnostics import declared, public_message, report
 from ..reactive import Owner, ReactiveError, Runtime, Signal, State, observe
 from ..reactive.owner import current_owner
+from ..tables import ipc_credit
 from ..user import UserContext
 from ..validation import _numeric_scalar
 from ._modules import AppModule
@@ -114,6 +115,7 @@ class Screen:
         self.notices: list[Props] = []
         self.table_roots: dict[str, TableRoot] = {}
         self.fatal: BaseException | None = None  # why this screen can no longer be served
+        self.resources = self.jobs.resources
         self._closed = False
 
     @property
@@ -195,8 +197,6 @@ class Screen:
         handle = self.results.pop(ref, None)
         if handle is not None:
             handle.retire()
-        if ref and ref not in self._tables.values():
-            self.jobs.broker.release_table(ref, self.jobs.scope)
 
     def is_suspended(self, ident: str) -> bool:
         owner = self.owners.get(ident)
@@ -426,6 +426,7 @@ class Screen:
             elif op["kind"] == "dataframe":
                 props = op["props"]
                 blob = props.pop("blob")
+                size = props.pop("_ipc_size", 0)
                 root = props.pop("_root", None)
                 projected = props.pop("_projected", False)
                 if props["ref"] not in self._tables.values():
@@ -440,16 +441,12 @@ class Screen:
                             "previous_table": previous,
                         }
                     else:
-                        already_resident = (
-                            not self.exporting
-                            and os.environ.get("PALIER_TABLE_SLICES") == "1"
-                            and self.jobs.broker.claim_table(props["ref"], self.jobs.scope)
-                        )
-                        if already_resident:
-                            yield {"op": "table", "ref": props["ref"], "blob": b""}
-                        else:
-                            self.runtime.work.table_bytes += len(blob)
-                            yield {"op": "table", "ref": props["ref"], "blob": blob}
+                        # A Python claim does not prove that Rust received or still owns the bytes.
+                        with ipc_credit(size):
+                            raw_blob = blob() if callable(blob) else blob
+                            self.runtime.work.table_bytes += len(raw_blob)
+                            yield {"op": "table", "ref": props["ref"], "blob": raw_blob}
+                            del raw_blob
                 self._tables[ident] = props["ref"]
                 if root is not None:
                     self.table_roots[ident] = root
@@ -493,7 +490,6 @@ class Screen:
             self.results.clear()
             for result in results:
                 step(result.retire)
-            step(self.jobs.broker.release_scope_tables, self.jobs.scope)
             step(self.jobs.close)
             step(self.jobs._release_lease)
             if self.chat is not None:
@@ -502,6 +498,9 @@ class Screen:
             if self.module is not None:
                 step(self.module.close)
                 self.module = None
+            for resource in self.resources:
+                step(resource.release)
+            self.resources.clear()
             self.controls.clear()
             self._invalidators.clear()
             self._url_states.clear()

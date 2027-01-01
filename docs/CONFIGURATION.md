@@ -48,6 +48,10 @@ To resolve a timeout/isolation conflict, choose one of:
 | Variable | CLI option | Accepted values | Default | Purpose |
 |---|---|---|---|---|
 | `PALIER_WORKERS` | `--workers` | integer `1..=32` | `1` | Number of Rust-supervised Python worker slots |
+| `PALIER_RUNNER_THREADS` | — | integer `0..=64` (`0` = auto) | `0` (`min(16, max(4, cpus))`) | Maximum sharded session actor threads per Python worker |
+| `PALIER_DUCKDB_IDLE_S` | — | finite float `>= 0` (`0` disables pool) | `15.0` | Idle seconds before closing a pooled read-only DuckDB master handle |
+| `PALIER_DUCKDB_MAX_PATHS` | — | integer `1..=1024` | `16` | Maximum pooled DuckDB file paths per process; reclaim idle paths first |
+| `PALIER_IPC_BUDGET_BYTES` | — | integer `1..=1073741824` | `67108864` | Logical byte budget for concurrent large Arrow encodes; one oversize encode runs alone |
 | `PALIER_ISOLATE_SESSIONS` | `--isolate-sessions` | boolean | auto (`true` if timeout `> 0`, else `false`) | Run each session in a dedicated Python child process |
 | `PALIER_RUN_TIMEOUT_S` | `--run-timeout` | integer `>= 0` (`0` disables) | `0` | Maximum seconds per run before cancellation |
 | `PALIER_CANCEL_GRACE_MS` | `--cancel-grace-ms` | integer `0..=60000` | `2000` | Milliseconds before forcibly terminating a blocked isolated interpreter |
@@ -63,13 +67,14 @@ To resolve a timeout/isolation conflict, choose one of:
 
 | Variable | Accepted values | Default | Purpose |
 |---|---|---|---|
-| `PALIER_MAX_SESSIONS` | integer `1..=100000` | `500` | Maximum tracked sessions (oldest detached session evicted first) |
+| `PALIER_MAX_SESSIONS` | integer `1..=100000` | `500` | Maximum tracked sessions (oldest eligible detached session evicted first) |
 | `PALIER_MAX_SESSIONS_PER_IP` | integer `0..=100000` (`0` disables) | `0` | Maximum sessions per client IP |
 | `PALIER_MAX_CONNECTIONS` | integer `1..=100000` | `2048` | Maximum concurrent HTTP/WebSocket connections (`/health` and `/ready` exempt; 15 s header read timeout) |
 | `PALIER_MAX_TABLE_BYTES` | integer `>= 0` (`0` disables) | `0` | Byte budget for cached local tables in Rust |
 | `PALIER_MAX_REMOTE_EXPORTS` | integer `1..=256` | `4` | Maximum concurrent streaming remote exports per instance |
 | `PALIER_MAX_REMOTE_PAGES` | integer `1..=256` | `8` | Maximum concurrent remote table page requests per instance |
 | `PALIER_SESSION_TTL_S` | integer `>= 1` | `600` | Seconds before an abandoned detached session expires |
+| `PALIER_DETACH_LIVE_S` | integer `>= 0` (`0` disables) | `30` | Seconds a detached session stays live in Python RAM before becoming eligible for hibernation (complete checkpoint ≤ 64 KiB) |
 | `PALIER_WS_PING_S` | integer `>= 1` | `20` | WebSocket heartbeat interval in seconds |
 | `PALIER_SHUTDOWN_GRACE_S` | integer `>= 1` | `5` | Seconds shared by open HTTP requests and admitted commands. Worker cleanup can take another full period. |
 | `PALIER_EXPORT_IDLE_MS` | integer `>= 1` | `30000` | Idle timeout in milliseconds for streaming remote exports |

@@ -14,11 +14,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from ._version import __version__
 from .config import load_project
-from .export import ExportScriptError, export_script_to_html
 from .knobs import MAX_CANCEL_GRACE_MS, env_bool, validate_runtime_env
 from .pep723 import build_uv_command, parse_pep723, uv_launcher
+
+_TEMPLATE_CHOICES = ("quote", "sales", "async")
 
 SERVER = "palier-server.exe" if os.name == "nt" else "palier-server"
 
@@ -259,6 +260,8 @@ def _parse_query_params(raw_params: list[str] | None) -> dict[str, list[str]]:
 
 
 def export_html_cli(args: argparse.Namespace) -> int:
+    from .export import ExportScriptError, export_script_to_html
+
     if not args.script.is_file():
         print(f"palier: no such file: {args.script}", file=sys.stderr)
         return EXIT_USAGE
@@ -382,8 +385,6 @@ def init(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
-    from .reference import EXAMPLES
-
     parser = argparse.ArgumentParser(prog="palier", description="Reactive Python apps on Rust and Arrow.")
     parser.add_argument("--version", action="version", version=f"Palier {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -392,7 +393,7 @@ def main(argv: list[str] | None = None) -> None:
     command.add_argument("directory", nargs="?", type=Path, default=Path("."))
     command.add_argument(
         "--template",
-        choices=tuple(EXAMPLES),
+        choices=_TEMPLATE_CHOICES,
         default="quote",
         help="starter template: quote (base), sales (requires palier[data]), async (base)",
     )

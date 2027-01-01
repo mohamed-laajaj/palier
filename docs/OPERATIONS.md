@@ -168,13 +168,13 @@ A queued local edit can resume when both identity and control match. An edit alr
 
 | What | Default | Setting |
 |---|---|---|
-| Sessions per instance. When full, the longest disconnected one is dropped; if all are connected, 503 | 500 | `PALIER_MAX_SESSIONS` |
+| Sessions per instance. Evict the oldest eligible detached session, otherwise 503 | 500 | `PALIER_MAX_SESSIONS` |
 | Sessions per client IP (0 disables the per-IP cap) | 0 (off) | `PALIER_MAX_SESSIONS_PER_IP` |
 | Time a disconnected session is kept | 600 s | `PALIER_SESSION_TTL_S` |
-| Grace period before a detached session hibernates to its 64 KiB checkpoint (0 disables hibernation) | 30 s | `PALIER_DETACH_LIVE_S` |
+| Minimum grace before conditional hibernation (0 disables hibernation) | 30 s | `PALIER_DETACH_LIVE_S` |
 | Concurrent connections. `/health` and `/ready` are **exempt** so probes still succeed at saturation | 2048 | `PALIER_MAX_CONNECTIONS` |
 | HTTP request header read timeout (slowloris protection) | 15 s | fixed |
-| Table cache byte budget in Rust (0 disables size eviction) | 0 (off) | `PALIER_MAX_TABLE_BYTES` |
+| Table cache byte budget in Rust (0 disables admission limit) | 0 (off) | `PALIER_MAX_TABLE_BYTES` |
 | Requests per second for table pages, table exports, assets and uploads, per user, client IP or session. Burst: twice the rate, at least 10 | unlimited | `PALIER_RATE_LIMIT_RPS` |
 | WebSockets open at once on one session. The next one gets 503 | 16 | fixed |
 | One uploaded file | 10 MiB, at most 100 MiB | `p.upload(max_bytes=...)` |
@@ -184,6 +184,10 @@ A queued local edit can resume when both identity and control match. An edit alr
 | Concurrent exports of paged tables | 4 per instance, 2 per session | `PALIER_MAX_REMOTE_EXPORTS` |
 | Concurrent paged table page requests | 8 per instance | `PALIER_MAX_REMOTE_PAGES` |
 | Chat text and attachments | see [files and export](CHAT.md#files-and-export) | |
+
+Admission never drops a detached session with outstanding events, uploads or remote readers to make space. A local table that exceeds the Rust cache budget is refused **before** its URL is published; the worker and other sessions remain available. Sort indexes, live projections, IPC buffers and driver memory still need headroom.
+
+After the grace period, inspect `hibernation_blocked` on `/metrics`: `event`, `reader`, `upload`, `work`, `recovery` or `checkpoint`. A missing, partial or outdated checkpoint cannot authorize hibernation. Hard TTL expiry still applies. `outstanding_events` counts admitted events and ongoing command effects. An increase in `lost_events` means outcomes need reconciliation, not automatic retries. `stale_worker_frames` counts ignored obsolete replies; `publication_failures` counts refused local table references. `table_ipc_bytes` counts whole-table payloads before deduplication, not resident memory.
 
 Palier does not bound CPU, total memory, the number of clicks, the duration of a run without `--run-timeout`, the bytes a database scans, or the size of chat and telemetry files. Use operating system or container limits, proxy rate limits, database statement timeouts and, for BigQuery, `maximum_bytes_billed`. With `--isolate-sessions` each session is a process: size `PALIER_MAX_SESSIONS` to your memory. For CPU-bound synchronous Python code, run multiple `--workers` (each worker is a separate Python process) and keep slow blocking I/O inside `@p.query` or `@p.command`.
 
@@ -217,13 +221,15 @@ Yes/no settings read `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`. Any
 | `PALIER_MAX_SESSIONS` | 500 | 1 to 100000 |
 | `PALIER_MAX_SESSIONS_PER_IP` | 0 (off) | Maximum sessions per client IP, 0 to 100000 |
 | `PALIER_MAX_CONNECTIONS` | 2048 | 1 to 100000 (`/health` and `/ready` exempt) |
-| `PALIER_MAX_TABLE_BYTES` | 0 (off) | Byte budget for cached local tables in Rust (0 disables size eviction) |
+| `PALIER_MAX_TABLE_BYTES` | 0 (off) | Byte budget for cached local tables in Rust (0 disables admission limit) |
 | `PALIER_MAX_REMOTE_EXPORTS` | 4 | Concurrent streaming remote exports per instance, 1 to 256 |
 | `PALIER_MAX_REMOTE_PAGES` | 8 | Concurrent remote table page requests per instance, 1 to 256 |
 | `PALIER_MAX_PG_SNAPSHOTS` | 16 | Concurrent PostgreSQL snapshot transactions per worker, 1 to 1024 |
 | `PALIER_SESSION_TTL_S` | 600 | Seconds, at least 1 |
-| `PALIER_DETACH_LIVE_S` | 30 | Seconds a detached session stays live in Python before hibernating to its checkpoint (0 disables hibernation) |
+| `PALIER_DETACH_LIVE_S` | 30 | Minimum seconds before hibernation with a complete checkpoint (0 disables hibernation) |
 | `PALIER_DUCKDB_IDLE_S` | 15 | Seconds an idle pooled read-only DuckDB connection stays open before releasing its file lock (0 disables pooling) |
+| `PALIER_DUCKDB_MAX_PATHS` | 16 | Maximum pooled DuckDB file paths per process; reclaim idle paths first |
+| `PALIER_IPC_BUDGET_BYTES` | 67108864 | Logical byte budget for concurrent large Arrow encodes; one oversize encode runs alone |
 | `PALIER_RATE_LIMIT_RPS` | 0 (off) | Zero or more |
 | `PALIER_RESULT_MAX_BYTES` | 2147483648 | Bytes per Python process, at least 1 |
 

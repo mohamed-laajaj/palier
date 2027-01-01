@@ -78,6 +78,8 @@ const KNOWN_PALIER_ENV_VARS: &[&str] = &[
     "PALIER_CANCEL_ON_DISCONNECT",
     "PALIER_DETACH_LIVE_S",
     "PALIER_DUCKDB_IDLE_S",
+    "PALIER_DUCKDB_MAX_PATHS",
+    "PALIER_IPC_BUDGET_BYTES",
     "PALIER_EXPORT_IDLE_MS",
     "PALIER_FRAME_ANCESTORS",
     "PALIER_INSPECT",
@@ -272,6 +274,8 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
     let max_remote_pages = env_usize_strict("PALIER_MAX_REMOTE_PAGES", 8, 1, 256)?;
     let _max_pg_snapshots = env_usize_strict("PALIER_MAX_PG_SNAPSHOTS", 16, 1, 1024)?;
     let _runner_threads = env_usize_strict("PALIER_RUNNER_THREADS", 0, 0, 64)?;
+    env_usize_strict("PALIER_DUCKDB_MAX_PATHS", 16, 1, 1024)?;
+    env_usize_strict("PALIER_IPC_BUDGET_BYTES", 67_108_864, 1, 1 << 30)?;
     let _duckdb_idle_s = env_f64_nonneg_strict("PALIER_DUCKDB_IDLE_S", 15.0)?;
     let session_ttl = Duration::from_secs(env_u64_strict("PALIER_SESSION_TTL_S", 600, 1)?);
     let detach_live = Duration::from_secs(env_u64_strict("PALIER_DETACH_LIVE_S", 30, 0)?);

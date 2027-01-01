@@ -16,7 +16,7 @@ from typing import Any
 import pyarrow as pa
 
 from ..row_ids import RowIds
-from ..tables import ipc_buffer, ipc_bytes
+from ..tables import ipc_buffer, ipc_bytes, ipc_credit
 from ._bigquery_usage import BigQueryUsage
 from ._filters import numeric_text
 from .jobs import Context
@@ -175,7 +175,8 @@ class ResultBuilder:
             return None
         if self.key and any(map(numeric_text, table.schema)):
             table = table.replace_schema_metadata({**(table.schema.metadata or {}), b"palier:row_key": self.key.encode()})
-        ref, blob = ipc_buffer(table)
+        with ipc_credit(table.nbytes):
+            ref, blob = ipc_buffer(table)
         if len(blob) > self.budget:
             return None
         return LocalArrowResult(table, self.key, ref, blob)
@@ -214,7 +215,7 @@ class ResultBuilder:
         database: Any,
         statement: Any,
         con: Any,
-    ) -> ResultHandle:
+    ) -> ResultHandle | None:
         from .remote_duckdb import DirectDuckDBResult
 
         return DirectDuckDBResult.open(database, statement, con, self.key, self.ctx)

@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 from ._version import __version__ as __version__
 from .chat_store import ChatStore as ChatStore
 from .chat_store import chat_store as chat_store
+from .reactive import Derived, State
+from .reactive.signal import EqualsFn
 
 if TYPE_CHECKING:
     from .dataset import ALL, NULL, Selection, sql
@@ -24,8 +26,6 @@ if TYPE_CHECKING:
         sum,
     )
     from .design import Theme
-    from .reactive import Derived, State
-    from .reactive.signal import EqualsFn
     from .ui._chat_actions import ChatProposal
     from .ui._chat_run import ChatBlock, ChatSnapshot, ChatTurn
     from .ui.chat import ChatView, chat
@@ -79,8 +79,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "quantile": (".dataset.measures", "quantile"),
     "sum": (".dataset.measures", "sum"),
     "Theme": (".design", "Theme"),
-    "Derived": (".reactive", "Derived"),
-    "State": (".reactive", "State"),
     "ChatProposal": (".ui._chat_actions", "ChatProposal"),
     "ChatBlock": (".ui._chat_run", "ChatBlock"),
     "ChatSnapshot": (".ui._chat_run", "ChatSnapshot"),
@@ -263,10 +261,9 @@ def state(
     equals: EqualsFn = None,
 ) -> State[T]:
     """Declare session state owned by the current subtree."""
-    from .reactive import State as _State
     from .ui.screen import _active
 
-    result = _State(value, equals=equals)
+    result = State(value, equals=equals)
     screen = _active.get()
     if screen is not None:
         screen.recovery.state(result, key, url)
@@ -301,8 +298,6 @@ def derived(
     equals: EqualsFn = None,
 ) -> Derived[T] | Callable[[Callable[[], T]], Derived[T]]:
     """Declare a lazy, synchronous formula over the signals it actually reads."""
-    from .reactive import Derived as _Derived
-
     if compute is None:
-        return lambda fn: _Derived(fn, equals=equals)
-    return _Derived(compute, equals=equals)
+        return lambda fn: Derived(fn, equals=equals)
+    return Derived(compute, equals=equals)

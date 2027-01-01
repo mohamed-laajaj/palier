@@ -30,6 +30,8 @@ KNOWN_ENV_VARS: frozenset[str] = frozenset({
     "PALIER_CANCEL_ON_DISCONNECT",
     "PALIER_DETACH_LIVE_S",
     "PALIER_DUCKDB_IDLE_S",
+    "PALIER_DUCKDB_MAX_PATHS",
+    "PALIER_IPC_BUDGET_BYTES",
     "PALIER_EXPORT_IDLE_MS",
     "PALIER_FRAME_ANCESTORS",
     "PALIER_INSPECT",
@@ -228,6 +230,8 @@ def validate_worker_env(environ: Mapping[str, str] | None = None) -> bool:
     )
     env_int("PALIER_MAX_PG_SNAPSHOTS", default=16, minimum=1, maximum=1024, environ=env)
     env_int("PALIER_RUNNER_THREADS", default=0, minimum=0, maximum=64, environ=env)
+    env_int("PALIER_DUCKDB_MAX_PATHS", default=16, minimum=1, maximum=1024, environ=env)
+    env_int("PALIER_IPC_BUDGET_BYTES", default=64 << 20, minimum=1, maximum=1 << 30, environ=env)
     env_float("PALIER_DUCKDB_IDLE_S", default=15.0, minimum=0.0, environ=env)
     return isolated
 

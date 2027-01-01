@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import struct
-from collections.abc import Iterable
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from typing import Any
 
@@ -12,6 +14,36 @@ import pyarrow as pa
 
 from .errors import PalierError
 from .hashing import DOMAIN_TABLE, Hasher
+from .knobs import env_int
+
+DEFER_IPC_BYTES = 4 << 20
+_ipc_gate = threading.Condition()
+_ipc_reserved = 0
+
+
+@contextmanager
+def ipc_credit(size: int) -> Iterator[None]:
+    """Bound concurrent large Arrow encodes; an oversize table runs alone.
+
+    This is based on logical Arrow bytes, not a limit on process RSS. Never
+    hold the condition while encoding, sending or handling a control frame.
+    """
+    global _ipc_reserved
+    if size < DEFER_IPC_BYTES:
+        yield
+        return
+    limit = env_int("PALIER_IPC_BUDGET_BYTES", default=64 << 20, minimum=1, maximum=1 << 30)
+    charge = min(size, limit)
+    with _ipc_gate:
+        _ipc_gate.wait_for(lambda: _ipc_reserved + charge <= limit)
+        _ipc_reserved += charge
+    try:
+        yield
+    finally:
+        with _ipc_gate:
+            _ipc_reserved -= charge
+            _ipc_gate.notify_all()
+
 
 
 def duckdb_schema(schema: pa.Schema, columns: frozenset[str] | None = None) -> pa.Schema:

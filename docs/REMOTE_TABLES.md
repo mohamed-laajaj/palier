@@ -77,9 +77,11 @@ Local materialized tables and remote paged tables do not share every quota. See 
 
 ### DuckDB
 
-File-backed `p.sql.duckdb("orders", database="orders.duckdb")` sources pool one read-only master connection per path and spawn a lightweight cursor per query, releasing the OS file lock automatically after `PALIER_DUCKDB_IDLE_S` idle seconds (default `15`, or `0` to close after each query) or on `.refresh()`.
+Use `p.table(p.data(p.sql.duckdb("orders", database="orders-v42.duckdb")), remote=True, row_key="id")`. Each query borrows a read-only cursor. `PALIER_DUCKDB_MAX_PATHS` limits the process to 16 pooled paths by default. Idle handles expire after `PALIER_DUCKDB_IDLE_S` (15 s; 0 closes on last release). A retired generation blocks reopening the same path until its last reader finishes.
 
-By default (`snapshot=False`), remote tables on a file-backed base table page, filter, sort and stream exports directly through DuckDB cursors with zero Parquet spooling on disk; if the file changes or is atomically replaced (`(inode, mtime, size)`), pending pages fail closed with HTTP 410 instead of silently mixing versions. Pass `snapshot=True` (or use `p.sql.query(...)` / `:memory:`) to freeze a private point-in-time Parquet snapshot on disk so exports keep serving the original rows even if an external writer mutates the database file immediately afterwards.
+With `snapshot=False`, only unqualified physical tables without generated columns, column defaults, explicit sort, limit or custom SQL can use direct paging. Palier checks that the key is non-null and strictly increasing in source order. This avoids an application Parquet file, not database work or temporary sort files. Otherwise it preserves source order in a private snapshot; invalid row keys are rejected.
+
+Prefer immutable versioned files. A change detected through inode, modification time or size expires a direct reference (HTTP 410), not a silent rerun. Metadata cannot prove immutability. Choose `snapshot=True` for mutable inputs. Direct XLSX exports preflight relevant columns across **all filtered rows** before sending headers, on the same cursor. CSV does not require this pass.
 
 Automatic mode estimates with `EXPLAIN`. An unusable estimate takes the remote path. If the estimate is too low, the reader preserves the rows already fetched and spills rather than rerunning the query.
 

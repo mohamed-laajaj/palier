@@ -20,7 +20,7 @@ from ..knobs import env_bool
 from ..reactive import Derived, Signal, State
 from ..reactive.owner import Owner, current_owner
 from ..row_ids import RowIds
-from ..tables import fast_table_ref, ipc_buffer, ipc_bytes, table_view
+from ..tables import DEFER_IPC_BYTES, fast_table_ref, ipc_buffer, ipc_bytes, ipc_credit, table_view
 from ..validation import _numeric_scalar
 from .screen import Props, Screen, TableRoot, current
 from .selection import Domain, linked
@@ -235,17 +235,18 @@ def table(
                 ref, blob = _slice(root.ref, mapping.indices)
         else:
             # Small tables serialize in <1 ms and keep canonical IPC refs across
-            # sliced/sorted views; large tables (>=4 MiB) skip IPC copy on CAS hits.
+            # sliced/sorted views; large tables (>=4 MiB) skip repeated IPC within one screen.
             fast_ref = (
                 fast_table_ref(view)
-                if not screen.exporting and env_bool("PALIER_TABLE_SLICES") and view.nbytes >= (4 << 20)
+                if not screen.exporting and env_bool("PALIER_TABLE_SLICES") and view.nbytes >= DEFER_IPC_BYTES
                 else None
             )
             if fast_ref is not None:
                 ref = fast_ref
                 blob = lambda v=view: ipc_bytes(v)
             else:
-                ref, blob = ipc_buffer(view)
+                with ipc_credit(view.nbytes):
+                    ref, blob = ipc_buffer(view)
         if reuse and root is not None and complete:
             ids = root.keys
         elif row_key is None:
@@ -264,6 +265,7 @@ def table(
             **display,
             "_root": root,
             "_projected": reuse,
+            "_ipc_size": view.nbytes if callable(blob) else 0,
         }
         if row_key is not None:
             props["data_version"] = ref

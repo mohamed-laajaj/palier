@@ -9,6 +9,8 @@ import hashlib
 import os
 import re
 import threading
+import time
+from _thread import LockType
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -17,8 +19,9 @@ from importlib import import_module
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, Unpack
+from weakref import WeakValueDictionary
 
-from ..knobs import env_float
+from ..knobs import env_float, env_int
 from ..reactive import Signal
 from ..reactive.identity import reader_key
 from ..tables import duckdb_schema, duckdb_table
@@ -383,168 +386,192 @@ def query(conn: Source, statement: str, params: tuple[Any, ...] | list[Any] = ()
     return Warehouse(replace(conn, statement=Statement(statement, tuple(params))))
 
 
+class DuckDBRevisionBusy(RuntimeError):
+    """The previous file generation is still leased; never re-label it as a new one."""
+
+
+@dataclass
 class _DuckDBMaster:
-    """One shared read-only DuckDB master connection per file path with automatic idle close.
-
-    DuckDB allows concurrent read-only queries via lightweight `.cursor()` handles derived
-    from a single read-only connection, avoiding repeated catalog/file open overhead while
-    releasing the OS file lock after `PALIER_DUCKDB_IDLE_S` so external ETL writers are not blocked.
-    """
-
-    __slots__ = ("active", "conn", "path", "retired", "sig", "timer")
-
-    def __init__(self, path: str, conn: Any, sig: tuple[int, int, int]) -> None:
-        self.path = path
-        self.conn = conn
-        self.sig = sig
-        self.active = 0
-        self.retired = False
-        self.timer: threading.Timer | None = None
+    path: str
+    conn: Any
+    sig: tuple[int, int, int]
+    active: int = 0
+    retired: bool = False
+    deadline: float = 0.0
 
 
-_DUCKDB_LOCK = threading.Lock()
+# The condition protects the catalogue and its one expiry queue, never a
+# connect, close or query. Per-path locks serialize generation changes.
+_DUCKDB_LOCK = threading.Condition()
+_OPENING = 0
+_REAPER: threading.Thread | None = None
 _DUCKDB_POOL: dict[str, _DuckDBMaster] = {}
+_PATH_LOCKS: WeakValueDictionary[str, LockType] = WeakValueDictionary()
 
 
-def _duckdb_file_sig(path: str) -> tuple[int, int, int]:
+def _path_lock(path: str) -> LockType:
+    with _DUCKDB_LOCK:
+        return _PATH_LOCKS.setdefault(path, threading.Lock())
+
+
+def _duckdb_file_sig(path: str | Path) -> tuple[int, int, int]:
     st = os.stat(path)
     return (st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _expire_duckdb_master(master: _DuckDBMaster) -> None:
-    to_close: Any = None
+def _retire_locked(master: _DuckDBMaster) -> None:
+    # Called under the path lock. Do not lose track of a retired active
+    # instance: DuckDB may reuse its catalog on a second connect(path).
+    master.retired = True
+    if master.active == 0:
+        try:
+            master.conn.close()
+        finally:
+            with _DUCKDB_LOCK:
+                if _DUCKDB_POOL.get(master.path) is master:
+                    del _DUCKDB_POOL[master.path]
+                    _DUCKDB_LOCK.notify()
+
+
+def _reap() -> None:
+    global _REAPER
+    while True:
+        with _DUCKDB_LOCK:
+            idle = [m for m in _DUCKDB_POOL.values() if m.deadline and not m.active]
+            if not idle:
+                _REAPER = None
+                return
+            oldest = min(idle, key=lambda m: m.deadline)
+            delay = oldest.deadline - time.monotonic()
+            if delay > 0:
+                _DUCKDB_LOCK.wait(min(delay, threading.TIMEOUT_MAX))
+                continue
+        with _path_lock(oldest.path):
+            if not oldest.retired and not oldest.active and oldest.deadline <= time.monotonic():
+                with suppress(Exception):
+                    _retire_locked(oldest)
+
+
+def _idle(master: _DuckDBMaster, seconds: float) -> None:
+    global _REAPER
     with _DUCKDB_LOCK:
-        if master.active == 0 and not master.retired:
-            master.retired = True
-            if _DUCKDB_POOL.get(master.path) is master:
-                del _DUCKDB_POOL[master.path]
-            to_close = master.conn
-    if to_close is not None:
-        with suppress(Exception):
-            to_close.close()
+        master.deadline = time.monotonic() + seconds
+        if _REAPER is None:
+            _REAPER = threading.Thread(target=_reap, daemon=True, name="palier-duckdb-expiry")
+            _REAPER.start()
+        else:
+            _DUCKDB_LOCK.notify()
+
+
+def _open_master(driver: Any, path: str, sig: tuple[int, int, int]) -> _DuckDBMaster:
+    global _OPENING
+    cap = env_int("PALIER_DUCKDB_MAX_PATHS", default=16, minimum=1, maximum=1024)
+    while True:
+        with _DUCKDB_LOCK:
+            if len(_DUCKDB_POOL) + _OPENING < cap:
+                _OPENING += 1
+                break
+            victims = sorted((m for m in _DUCKDB_POOL.values() if not m.active), key=lambda m: m.deadline)
+        for victim in victims:
+            # Already holding the new path lock: never wait for a second one.
+            lock = _path_lock(victim.path)
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                if not victim.active and not victim.retired:
+                    _retire_locked(victim)
+                    break
+            finally:
+                lock.release()
+        else:
+            raise RuntimeError("DuckDB pool busy: all PALIER_DUCKDB_MAX_PATHS slots are in use.")
+    try:
+        master = _DuckDBMaster(path, driver.connect(path, read_only=True), sig)
+    except BaseException:
+        with _DUCKDB_LOCK:
+            _OPENING -= 1
+        raise
+    with _DUCKDB_LOCK:
+        _OPENING -= 1
+        _DUCKDB_POOL[path] = master
+    return master
 
 
 def checkout_duckdb_cursor(
     database: str | Path,
     *,
     idle_s_override: float | None = None,
+    expected: tuple[int, int, int] | None = None,
 ) -> tuple[Any, Callable[[], None]]:
-    """Acquire a read-only DuckDB cursor from the process pool (or fresh connection if idle_s==0)."""
+    """One generation per canonical path. Query execution never holds the path lock."""
     driver = import_module("duckdb")
     if str(database) == ":memory:":
         con = driver.connect(":memory:", read_only=False)
         return con, con.close
-    resolved = str(Path(database).resolve())
-    idle_s = (
-        idle_s_override
-        if idle_s_override is not None
-        else env_float("PALIER_DUCKDB_IDLE_S", default=15.0, minimum=0.0)
+    path = str(Path(database).resolve())
+    idle = idle_s_override if idle_s_override is not None else env_float(
+        "PALIER_DUCKDB_IDLE_S", default=15.0, minimum=0.0
     )
-    if idle_s <= 0.0:
-        con = driver.connect(resolved, read_only=True)
-        return con, con.close
-
-    sig = _duckdb_file_sig(resolved)
-    stale_to_close: Any = None
-    with _DUCKDB_LOCK:
-        master = _DUCKDB_POOL.get(resolved)
-        if master is not None and not master.retired and master.sig == sig:
-            if master.timer is not None:
-                master.timer.cancel()
-                master.timer = None
-            master.active += 1
-            try:
-                cur = master.conn.cursor()
-            except Exception:
-                master.active -= 1
-                raise
-        else:
-            if master is not None and not master.retired:
-                master.retired = True
-                if master.timer is not None:
-                    master.timer.cancel()
-                    master.timer = None
-                if master.active == 0:
-                    stale_to_close = master.conn
-                del _DUCKDB_POOL[resolved]
-            master = None
-            cur = None
-
-    if stale_to_close is not None:
-        with suppress(Exception):
-            stale_to_close.close()
-
-    if master is None:
-        conn = driver.connect(resolved, read_only=True)
-        new_master = _DuckDBMaster(resolved, conn, sig)
-        discard_conn = False
+    with _path_lock(path):
+        sig = _duckdb_file_sig(path)
+        if expected is not None and sig != expected:
+            raise DuckDBRevisionBusy("DuckDB file changed before checkout.")
         with _DUCKDB_LOCK:
-            existing = _DUCKDB_POOL.get(resolved)
-            if existing is not None and not existing.retired and existing.sig == sig:
-                if existing.timer is not None:
-                    existing.timer.cancel()
-                    existing.timer = None
-                existing.active += 1
-                master = existing
-                discard_conn = True
-            else:
-                new_master.active = 1
-                _DUCKDB_POOL[resolved] = new_master
-                master = new_master
-        if discard_conn:
-            with suppress(Exception):
-                conn.close()
+            master = _DUCKDB_POOL.get(path)
+        if master is not None and (master.retired or master.sig != sig):
+            _retire_locked(master)
+            if master.active:
+                raise DuckDBRevisionBusy("Previous DuckDB generation is still in use.")
+            master = None
+        if master is None:
+            master = _open_master(driver, path, sig)
         try:
+            if sig != _duckdb_file_sig(path):
+                raise DuckDBRevisionBusy("DuckDB file changed while opening.")
             cur = master.conn.cursor()
-        except Exception:
-            _release_duckdb_master(master, idle_s)
+        except BaseException:
+            _retire_locked(master)
             raise
+        with _DUCKDB_LOCK:
+            master.active += 1
+            master.deadline = 0
+        leased = master
+    released = False
 
     def release() -> None:
-        try:
-            cur.close()
-        finally:
-            _release_duckdb_master(master, idle_s)
+        nonlocal released
+        with _path_lock(path):
+            if released:
+                return
+            released = True
+            try:
+                cur.close()
+            finally:
+                with _DUCKDB_LOCK:
+                    leased.active -= 1
+                if leased.active == 0:
+                    if leased.retired or idle <= 0:
+                        _retire_locked(leased)
+                    else:
+                        _idle(leased, idle)
 
     return cur, release
 
 
-def _release_duckdb_master(master: _DuckDBMaster, idle_s: float) -> None:
-    to_close: Any = None
-    with _DUCKDB_LOCK:
-        master.active = max(0, master.active - 1)
-        if master.active == 0:
-            if master.retired:
-                to_close = master.conn
-            else:
-                timer = threading.Timer(idle_s, _expire_duckdb_master, args=(master,))
-                timer.daemon = True
-                master.timer = timer
-                timer.start()
-    if to_close is not None:
-        with suppress(Exception):
-            to_close.close()
-
-
 def close_duckdb_pools(database: str | Path | None = None) -> None:
-    """Close idle pooled DuckDB read-only connections (or retire active ones for close on release)."""
-    target = str(Path(database).resolve()) if database is not None and str(database) != ":memory:" else None
-    to_close: list[Any] = []
-    with _DUCKDB_LOCK:
-        keys = [target] if target is not None else list(_DUCKDB_POOL.keys())
-        for key in keys:
-            master = _DUCKDB_POOL.pop(key, None)
-            if master is None:
-                continue
-            master.retired = True
-            if master.timer is not None:
-                master.timer.cancel()
-                master.timer = None
-            if master.active == 0:
-                to_close.append(master.conn)
-    for conn in to_close:
-        with suppress(Exception):
-            conn.close()
+    if str(database) == ":memory:":
+        return
+    if database is None:
+        with _DUCKDB_LOCK:
+            paths = list(_DUCKDB_POOL)
+    else:
+        paths = [str(Path(database).resolve())]
+    for path in paths:
+        with _path_lock(path):
+            with _DUCKDB_LOCK:
+                master = _DUCKDB_POOL.get(path)
+            if master is not None:
+                _retire_locked(master)
 
 
 atexit.register(close_duckdb_pools)
@@ -563,8 +590,12 @@ def duckdb(
     is_file_db = str(database) != ":memory:"
 
     async def execute(statement: Statement, ctx: Context, consume: Any = None) -> Any:
+        revision: tuple[int, int, int] | None = None
+
         def open_cursor() -> tuple[Any, Callable[[], None]]:
-            return checkout_duckdb_cursor(database, idle_s_override=0.0 if snapshot else None)
+            nonlocal revision
+            revision = _duckdb_file_sig(database) if is_file_db else None
+            return checkout_duckdb_cursor(database, idle_s_override=0.0 if snapshot else None, expected=revision)
 
         def collect(pair: tuple[Any, Callable[[], None]]) -> Any:
             con, _release = pair
@@ -580,7 +611,7 @@ def duckdb(
             if getattr(consume, "budget", 0):
                 # EXPLAIN does not run the projection. Unknown cardinality is remote.
                 import json
-                plan = con.execute("EXPLAIN (FORMAT JSON) " + statement.sql, list(statement.params)).fetchone()
+                plan = con.execute("EXPLAIN (FORMAT JSON) " + statement.sql, list(statement.params)).fetchall()[0]
                 node = json.loads(plan[1])[0]
                 while node["name"] in ("ORDER_BY", "PROJECTION") and len(node["children"]) == 1:
                     node = node["children"][0]
@@ -595,8 +626,25 @@ def duckdb(
                 and table != "_query"
                 and getattr(consume, "allow_direct_duckdb", False)
                 and not getattr(consume, "small", False)
+                and "." not in table
+                and con.execute(
+                    "SELECT 1 FROM duckdb_tables() WHERE database_name = current_database() "
+                    "AND schema_name = current_schema() AND table_name = ? AND NOT temporary "
+                    # Even a base table can compute volatile virtual columns.
+                    # DuckDB 1.5.0 reports NULL for is_generated. Its catalog
+                    # does expose the expression as a column default; when in
+                    # doubt freeze ordinary defaults as well.
+                    "AND NOT EXISTS (SELECT 1 FROM duckdb_columns() "
+                    "WHERE database_name = current_database() AND schema_name = current_schema() "
+                    "AND table_name = ? AND column_default IS NOT NULL)",
+                    [table, table],
+                ).fetchall()
             ):
-                return consume.duckdb_direct(Path(database).resolve(), statement, con)
+                result = consume.duckdb_direct(Path(database).resolve(), statement, con)
+                if result is not None:
+                    if result.file_sig != revision:
+                        raise DuckDBRevisionBusy("DuckDB file changed during result creation.")
+                    return result
             with relation.to_arrow_reader(2048) as reader:
                 return consume(duckdb_schema(reader.schema), reader)
 

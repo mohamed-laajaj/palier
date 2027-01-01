@@ -114,14 +114,11 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
         safe = _safe_scalar_types()
         if not (all(type(k) in safe for k in left_map) and all(type(k) in safe for k in right_map)):
             return False
-        right_typed = {(type(k), k): v for k, v in right_map.items()}
-        if len(right_typed) != len(left_map):
-            return False
-        for k, v in left_map.items():
-            tk = (type(k), k)
-            if tk not in right_typed or not _same(v, right_typed[tk], depth + 1, budget):
-                return False
-        return True
+        # Insertion order is observable (e.g. headers, serialization).
+        return all(
+            type(k) is type(other) and k == other and _same(v, value, depth + 1, budget)
+            for (k, v), (other, value) in zip(left_map.items(), right_map.items(), strict=True)
+        )
     if kind is frozenset:
         left_set, right_set = cast(frozenset[Any], before), cast(frozenset[Any], after)
         if budget is None:

@@ -20,8 +20,12 @@ def test_sdist_requires_only_the_declared_tools():
     config = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
     includes = config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
     files = {"assets/studio/build.py", "docs/REACTIVITY.txt", "docs/fr/REACTIVITY.txt",
+             "docs/SIZING.md", "docs/fr/SIZING.md",
              "examples/reactive/retail.py", "examples/reactive/retail.csv", "brand/favicon.svg"}
     _check_sdist(files | tools, includes)
+    for guide in ("docs/SIZING.md", "docs/fr/SIZING.md"):
+        with pytest.raises(RuntimeError, match="missing " + guide):
+            _check_sdist((files | tools) - {guide}, includes)
     with pytest.raises(RuntimeError, match="missing tools/native/docker_healthcheck.py"):
         _check_sdist(files | {"tools/native/third_party_notices.py"}, includes)
     for extra in ("tools/native/load.py", "tests/test_app.py", "data.sqlite3", "server/target/debug/app"):

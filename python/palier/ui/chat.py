@@ -108,6 +108,7 @@ class ChatHub:
         self.screen = screen
         self.ready = threading.Event()
         self.jobs = Jobs(screen.runtime, screen.jobs.user, screen.jobs.broker, self.wake)
+        self.jobs.resources = screen.resources
         self.chats: dict[str, Conversation] = {}
         self.hidden: OrderedDict[str, Conversation] = OrderedDict()
         self.live: OrderedDict[str, Live] = OrderedDict()

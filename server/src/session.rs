@@ -4,8 +4,10 @@
 //! and tables/assets are `Arc` handles shared across sessions via the global CAS store.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use bytes::Bytes;
@@ -17,7 +19,7 @@ use crate::frames::{UserInfo, extract_asset_ref, extract_ref};
 use crate::tables::Table;
 
 const BACKLOG: usize = 1024;
-const MAX_CHECKPOINT_BYTES: usize = 1 << 20;
+const MAX_CHECKPOINT_BYTES: usize = 64 << 10;
 const MAX_WS_PER_SESSION: usize = 16;
 
 #[derive(Clone, Default)]
@@ -72,7 +74,45 @@ enum ViewEdit {
     Query(Box<RawValue>),
 }
 
+/// A route is a single, non-cloneable slot. The browser id never changes;
+/// on each reactivation the private pipe id changes in both directions.
+pub struct Route {
+    pub worker: usize,
+    /// Only admitted HTTP readers clone this handle. Ordinary control frames
+    /// take a copy of the address and cannot pin a detached session.
+    pub wire: Arc<str>,
+    load: Arc<AtomicUsize>,
+}
+
+impl Route {
+    pub fn new(worker: usize, wire: String, load: &Arc<AtomicUsize>) -> Self {
+        load.fetch_add(1, Ordering::Relaxed);
+        Self {
+            worker,
+            wire: wire.into(),
+            load: load.clone(),
+        }
+    }
+
+    pub fn address(&self) -> (String, usize) {
+        (self.wire.to_string(), self.worker)
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.load.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Session {
+    pub route: Option<Route>,
+    pub peer: Option<IpAddr>,
+    // A checkpoint is provisional until the corresponding native view commits.
+    staged: Option<Box<RawValue>>,
+    can_hibernate: bool,
+    admitted: HashSet<String>,
+    effects: HashSet<String>,
     pub chat: Arc<crate::chat::ChatBus>,
     pending: Option<PendingView>,
     // Release only after the entire native diff: names may move between elements.
@@ -109,6 +149,12 @@ impl Session {
 
     pub fn with_owner(owner_user_id: Option<String>) -> Self {
         Self {
+            route: None,
+            peer: None,
+            staged: None,
+            can_hibernate: false,
+            admitted: HashSet::new(),
+            effects: HashSet::new(),
             owner_user_id,
             chat: Arc::default(),
             pending: None,
@@ -132,13 +178,21 @@ impl Session {
         }
     }
 
-    pub fn remote_result(&self, name: &str) -> bool {
-        !self.recovering()
-            && name.starts_with("result-")
-            && self
-                .elements
-                .values()
-                .any(|e| e.blob_ref.as_deref() == Some(name))
+    /// Authorize and pin a single activation under the same sessions lock.
+    pub fn remote_lease(&self, name: &str) -> Option<Arc<str>> {
+        if self.recovering() || !name.starts_with("result-") {
+            return None;
+        }
+        self.elements
+            .values()
+            .find(|e| e.blob_ref.as_deref() == Some(name))?;
+        Some(self.route.as_ref()?.wire.clone())
+    }
+
+    fn has_readers(&self) -> bool {
+        self.route
+            .as_ref()
+            .is_some_and(|r| Arc::strong_count(&r.wire) > 1)
     }
 
     pub fn upload_limit(&self, id: &str, token: &str) -> Option<usize> {
@@ -176,7 +230,17 @@ impl Session {
     pub fn has_cancellable_work(&self) -> bool {
         // A reserved block still belongs to the accepted conversation on F5.
         // Keep the normal run timer, but don't kill a child just for detaching.
-        if self.last_run.pointer("/native/chat_mount") == Some(&Value::Bool(true)) {
+        if self.last_run.pointer("/native/chat_mount") == Some(&Value::Bool(true))
+            || self.last_run.pointer("/native/command") == Some(&Value::Bool(true))
+            || !self.effects.is_empty()
+            || self.admitted.iter().any(|id| {
+                self.last_run
+                    .pointer("/native/event")
+                    .and_then(Value::as_str)
+                    != Some(id)
+                    || self.run_started_at.is_none()
+            })
+        {
             return false;
         }
         self.run_started_at.is_some()
@@ -191,8 +255,15 @@ impl Session {
     /// A rejected checkpoint invalidates the previous one rather than silently
     /// restoring state from before the last successful user action.
     pub fn checkpoint(&mut self, state: Option<Box<RawValue>>) {
-        self.checkpoint =
+        let state =
             state.filter(|s| s.get().len() <= MAX_CHECKPOINT_BYTES && s.get().starts_with('{'));
+        if self.pending.is_some() {
+            self.staged = state;
+        } else {
+            // Legacy checkpoint: usable for crash recovery only.
+            self.checkpoint = state;
+            self.can_hibernate = false;
+        }
     }
 
     pub fn checkpoint_bytes(&self) -> usize {
@@ -211,16 +282,73 @@ impl Session {
         self.recovery == Recovery::Hibernated
     }
 
+    // Reserve the route under the sessions lock, before awaiting the worker pipe.
+    // Other browsers may subscribe but must not allocate another worker slot.
+    pub fn reserve_restore(&mut self) {
+        assert!(
+            self.is_hibernated(),
+            "only a dormant session can reserve a new route"
+        );
+        self.recovery = Recovery::Waiting;
+    }
+
+    /// Reserve before writing to the pipe, not when the worker reports busy.
+    pub fn admit(&mut self, id: &str) -> bool {
+        !self.recovering()
+            && self.admitted.len() < 512
+            && !self.effects.contains(id)
+            && self.admitted.insert(id.to_owned())
+    }
+
+    pub fn outstanding(&self) -> usize {
+        self.admitted.len() + self.effects.len()
+    }
+
+    pub fn evictable_since(&self) -> Option<Instant> {
+        self.detached_since()
+            .filter(|_| self.outstanding() == 0 && self.upload_bytes == 0 && !self.has_readers())
+    }
+
+    /// Fixed low-cardinality reasons, shared by admission and diagnostics.
+    pub fn sleep_blocker(&self) -> Option<&'static str> {
+        if self.recovering() {
+            Some("recovery")
+        } else if self.outstanding() != 0 {
+            Some("event")
+        } else if self.has_readers() {
+            Some("reader")
+        } else if self.upload_bytes != 0 {
+            Some("upload")
+        } else if self.pending.is_some()
+            || self.run_started_at.is_some()
+            || self.last_run.pointer("/native/pending") == Some(&Value::Bool(true))
+        {
+            Some("work")
+        } else if !self.can_hibernate || self.checkpoint.is_none() {
+            Some("checkpoint")
+        } else {
+            None
+        }
+    }
+
     pub fn should_hibernate(&self, after: std::time::Duration) -> bool {
-        self.recovery == Recovery::Running
-            && self.checkpoint.is_some()
-            && !self.has_cancellable_work()
-            && self.left_at.is_some_and(|left| left.elapsed() >= after)
+        self.detached_since()
+            .is_some_and(|left| left.elapsed() >= after)
+            && self.sleep_blocker().is_none()
+    }
+
+    fn clear_inflight(&mut self) {
+        self.staged = None;
+        self.can_hibernate = false;
+        self.admitted.clear();
+        self.effects.clear();
     }
 
     /// Release heavy UI/table/asset memory after the short live detach grace while
     /// retaining the bounded checkpoint so returning browsers restore seamlessly.
     pub fn hibernate(&mut self) -> usize {
+        self.route = None;
+        self.clear_inflight();
         let freed_uploads = self.clear_uploads();
         self.pending = None;
         self.retiring = None;
@@ -238,6 +366,7 @@ impl Session {
     }
 
     pub fn prepare_recovery(&mut self) -> bool {
+        self.clear_inflight();
         if self.checkpoint.is_none() || self.recovery == Recovery::Restoring {
             // A second interpreter loss before a successful restore must not
             // schedule the same crashing startup indefinitely.
@@ -248,6 +377,13 @@ impl Session {
         self.last_run = json!({"busy":true, "recovering":true});
         self.publish(json!({"op":"run", "run": self.last_run}));
         true
+    }
+
+    pub fn rollback_restore(&mut self, state: Box<RawValue>) {
+        if self.recovery == Recovery::Restoring {
+            self.checkpoint = Some(state);
+            self.recovery = Recovery::Waiting;
+        }
     }
 
     pub fn start_restore(&mut self) -> Option<(OpenContext, Box<RawValue>)> {
@@ -262,6 +398,7 @@ impl Session {
     /// Keep the browser subscription and session identity, but never mix UI
     /// elements or file handles from two generations of an interpreter.
     pub fn reset_screen(&mut self) {
+        self.clear_inflight();
         // A failed recovery (including an isolated subprocess reset) must
         // never make the same checkpoint eligible for another replay.
         self.checkpoint = None;
@@ -534,14 +671,28 @@ impl Session {
 
     pub fn set_run(&mut self, mut run: Map<String, Value>) {
         self.last_touched = Instant::now();
+        if run.get("busy") == Some(&Value::Bool(false))
+            && let Some(id) = run
+                .get("native")
+                .and_then(|n| n.get("event"))
+                .and_then(Value::as_str)
+        {
+            self.admitted.remove(id);
+        }
         // A refusal is a notification, not a new view. An attaching browser
         // still needs the metadata and generation of the committed view.
-        if run.contains_key("rejected") && self.last_run.get("native").is_some() {
+        if run.contains_key("rejected") {
+            if run.get("rejected").and_then(Value::as_str) == Some("queue_full") {
+                // Out-of-band admission replies have no committed view stamp.
+                run.remove("native");
+            }
             self.publish(json!({"op": "run", "run": run}));
             return;
         }
         match run.get("busy").and_then(Value::as_bool) {
             Some(true) => {
+                self.can_hibernate = false;
+                self.staged = None;
                 if run.get("native").is_some() {
                     self.pending.get_or_insert_with(PendingView::default);
                 }
@@ -551,12 +702,31 @@ impl Session {
                 self.run_started_at = Some(Instant::now());
             }
             Some(false) => {
+                // Only a terminal worker frame can retire an asynchronous effect.
+                if let Some(native) = run.get_mut("native").and_then(Value::as_object_mut) {
+                    if let Some(Value::Array(ids)) = native.remove("effects") {
+                        self.effects = ids
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                    }
+                    let proof = native
+                        .remove("checkpoint_revision")
+                        .and_then(|v| v.as_u64());
+                    self.can_hibernate = proof.is_some()
+                        && proof == native.get("revision").and_then(Value::as_u64)
+                        && self.staged.is_some();
+                }
                 // A cancelled pass is resumed by the same interpreter. Its
                 // unpublished deltas remain pending until resume or reset_screen.
                 if run.get("native").is_some()
                     && run.get("cancelled") != Some(&Value::Bool(true))
                     && !run.contains_key("rejected")
                 {
+                    if self.pending.is_some() {
+                        self.checkpoint = self.staged.take();
+                    }
                     if run.get("execution").and_then(|e| e.get("mounted"))
                         == Some(&Value::Bool(true))
                     {
@@ -581,6 +751,10 @@ impl Session {
                         trace["logical_table_bytes"] = json!(self.table_logical_bytes());
                     }
                 }
+                if run.get("cancelled") == Some(&Value::Bool(true)) {
+                    self.can_hibernate = false;
+                }
+                self.staged = None;
                 self.run_started_at = None;
                 self.recovery = Recovery::Running;
             }
@@ -608,6 +782,22 @@ impl Session {
     pub fn add_table(&mut self, name: String, table: Arc<Table>) {
         self.last_touched = Instant::now();
         self.tables.insert(name, table);
+    }
+
+    /// Receiving bytes is not a grant. A cancelled or incomplete render
+    /// must never make a guessed content address readable over HTTP.
+    pub fn published_table(&self, name: &str) -> Option<Arc<Table>> {
+        self.elements
+            .values()
+            .find(|e| e.blob_ref.as_deref() == Some(name))?;
+        self.table(name)
+    }
+
+    pub fn published_asset(&self, name: &str) -> Option<Arc<Asset>> {
+        self.elements
+            .values()
+            .find(|e| e.asset_ref.as_deref() == Some(name))?;
+        self.asset(name)
     }
 
     pub fn table(&self, name: &str) -> Option<Arc<Table>> {

@@ -1,4 +1,4 @@
-"""The local SQL reader writes one indexed snapshot, never a full Python frame."""
+"""Versioned read-only DuckDB cursors, or one indexed private snapshot."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import bisect
 import os
 import threading
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from importlib import import_module
@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..dataset.decimals import portable, storage_schema
-from ..dataset.sql import checkout_duckdb_cursor
+from ..dataset.sql import DuckDBRevisionBusy, checkout_duckdb_cursor
 from ..tables import duckdb_schema, duckdb_table, is_duckdb_timestamp
 from ._filters import decimal_key, numeric_text, predicates
 from .jobs import Context
@@ -66,6 +66,45 @@ def _check_excel_temporal(column: Any, field: pa.Field) -> None:
         raise _ExcelLimit
 
 
+def _excel_columns(fields: Iterable[pa.Field]) -> list[str]:
+    checked = []
+    for field in fields:
+        if len(field.name.encode("utf-16-le")) > 2 * 32_767:
+            raise _ExcelLimit
+        kind = field.type
+        if pa.types.is_dictionary(kind):
+            kind = kind.value_type
+        if (
+            pa.types.is_string(kind)
+            or pa.types.is_large_string(kind)
+            or str(kind) == "string_view"
+            or pa.types.is_date(kind)
+            or pa.types.is_timestamp(kind)
+            or pa.types.is_time(kind)
+        ):
+            checked.append(field.name)
+        elif not (
+            pa.types.is_boolean(kind)
+            or pa.types.is_integer(kind)
+            or pa.types.is_floating(kind)
+            or pa.types.is_temporal(kind)
+            or pa.types.is_decimal(kind)
+            or pa.types.is_null(kind)
+        ):
+            raise _ExcelLimit
+    return checked
+
+
+def _check_excel_batch(batch: pa.RecordBatch, schema: pa.Schema) -> None:
+    for name, column in zip(batch.schema.names, batch.columns, strict=True):
+        if pa.types.is_dictionary(column.type):
+            column = column.dictionary_decode()
+        if pa.types.is_temporal(column.type):
+            _check_excel_temporal(column, schema.field(name))
+        else:
+            check_excel_text(column)
+
+
 class File:
     """A stream holds its own lease. Eviction never retargets an in-progress export."""
 
@@ -90,46 +129,14 @@ class File:
 
         if self.rows >= 1_048_576 or len(self.schema) - 1 > 16_384:
             raise _ExcelLimit
-        checked = []
-        for field in self.schema:
-            if field.name == POSITION:
-                continue
-            if len(field.name.encode("utf-16-le")) > 2 * 32_767:
-                raise _ExcelLimit
-            kind = field.type
-            if pa.types.is_dictionary(kind):
-                kind = kind.value_type
-            if (
-                pa.types.is_string(kind)
-                or pa.types.is_large_string(kind)
-                or str(kind) == "string_view"
-                or pa.types.is_date(kind)
-                or pa.types.is_timestamp(kind)
-                or pa.types.is_time(kind)
-            ):
-                checked.append(field.name)
-            elif not (
-                pa.types.is_boolean(kind)
-                or pa.types.is_integer(kind)
-                or pa.types.is_floating(kind)
-                or pa.types.is_temporal(kind)
-                or pa.types.is_decimal(kind)
-                or pa.types.is_null(kind)
-            ):
-                raise _ExcelLimit
+        checked = _excel_columns(f for f in self.schema if f.name != POSITION)
         if not checked:
             return
         with pq.ParquetFile(self.path) as file:
             for batch in file.iter_batches(batch_size=TILE, columns=checked):
                 if stopped.is_set():
                     raise ValueError("Cancelled")
-                for name, column in zip(checked, batch.columns, strict=True):
-                    if pa.types.is_dictionary(column.type):
-                        column = column.dictionary_decode()
-                    if pa.types.is_temporal(column.type):
-                        _check_excel_temporal(column, self.schema.field(name))
-                    else:
-                        check_excel_text(column)
+                _check_excel_batch(batch, self.schema)
 
     def read(self, offset: int, limit: int) -> Any:
         end = min(offset + limit, self.rows)
@@ -338,7 +345,7 @@ class DirectDuckDBResult(DirectResult):
         con: Any,
         key: str | None,
         ctx: Context,
-    ) -> DirectDuckDBResult:
+    ) -> DirectDuckDBResult | None:
         ctx.cancel_token.raise_if_cancelled()
         st = os.stat(database)
         file_sig = (st.st_ino, st.st_mtime_ns, st.st_size)
@@ -348,24 +355,25 @@ class DirectDuckDBResult(DirectResult):
         with schema_rel.to_arrow_reader(1) as reader:
             schema = duckdb_schema(reader.schema)
         ctx.cancel_token.raise_if_cancelled()
-        if key:
-            if key not in schema.names:
-                raise ValueError(f"Unknown row_key {key!r}.")
-            k = _ident(key)
-            counts = con.execute(
-                f"SELECT count(*), count({k}), count(DISTINCT {k}) FROM ({base_sql}) AS _palier_src",
-                list(base_params),
-            ).fetchone()
-            total, non_null, distinct = int(counts[0]), int(counts[1]), int(counts[2])
-            if non_null != total or distinct != total:
-                raise ValueError("Remote row_key values must be unique and non-null.")
-        else:
-            total = int(
-                con.execute(
-                    f"SELECT count(*) FROM ({base_sql}) AS _palier_src",
-                    list(base_params),
-                ).fetchone()[0]
-            )
+        if not key:
+            return None
+        if key not in schema.names:
+            raise ValueError(f"Unknown row_key {key!r}.")
+        k = _ident(key)
+        # A keyed direct result must preserve the observable input order of
+        # the snapshot, including ties on a later sort. Strict monotonicity
+        # proves uniqueness without retaining a million-key hash set.
+        counts = con.execute(
+            f"SELECT count(*), count(k), bool_and(k > previous) FROM ("
+            f"SELECT {k} AS k, lag({k}) OVER () AS previous FROM ({base_sql}) AS _src) AS _ordered",
+            list(base_params),
+        ).fetchall()[0]
+        total = int(counts[0])
+        if counts[1] != total:
+            raise ValueError("Remote row_key values must be unique and non-null.")
+        if counts[2] is False:
+            # The materialized path validates duplicate keys and keeps source positions.
+            return None
         return cls(database, file_sig, base_sql, base_params, schema, total, key)
 
     def _check_fresh(self) -> None:
@@ -375,6 +383,12 @@ class DirectDuckDBResult(DirectResult):
             raise Expired from exc
         if (st.st_ino, st.st_mtime_ns, st.st_size) != self.file_sig:
             raise Expired
+
+    def _checkout(self) -> tuple[Any, Callable[[], None]]:
+        try:
+            return checkout_duckdb_cursor(self.database, expected=self.file_sig)
+        except (OSError, DuckDBRevisionBusy) as exc:
+            raise Expired from exc
 
     def _prepare_cursor(self, con: Any) -> None:
         if any(numeric_text(f) or pa.types.is_decimal256(f.type) for f in self.base.schema):
@@ -395,7 +409,7 @@ class DirectDuckDBResult(DirectResult):
                 field = f"CAST(replace({field}, '.', '') AS BIGNUM)"
             order_parts.append(field + (" DESC" if desc else " ASC") + " NULLS LAST")
         if self.key:
-            order_parts.append(_ident(self.key) + (" DESC" if desc else " ASC"))
+            order_parts.append(_ident(self.key) + " ASC")
         order = (" ORDER BY " + ", ".join(order_parts)) if order_parts else ""
         return where, order, tuple(params)
 
@@ -414,7 +428,7 @@ class DirectDuckDBResult(DirectResult):
         else:
             def count_rows() -> int:
                 self._check_fresh()
-                con, release = checkout_duckdb_cursor(self.database)
+                con, release = self._checkout()
                 try:
                     self._prepare_cursor(con)
                     with self.ready:
@@ -443,7 +457,7 @@ class DirectDuckDBResult(DirectResult):
     async def fetch_page(self, reader: Reader, view: _DirectDuckView, offset: int, limit: int) -> pa.Table:
         def run_page() -> pa.Table:
             self._check_fresh()
-            con, release = checkout_duckdb_cursor(self.database)
+            con, release = self._checkout()
             try:
                 self._prepare_cursor(con)
                 with self.ready:
@@ -464,43 +478,65 @@ class DirectDuckDBResult(DirectResult):
         return await asyncio.to_thread(run_page)
 
     async def export(self, reader: Reader, view: _DirectDuckView) -> AsyncIterator[pa.Table]:
-        xlsx = bool(reader.request.get("xlsx"))
-        self._check_fresh()
-        con, release = checkout_duckdb_cursor(self.database)
         arrow_reader: Any = None
-        try:
+        release: Callable[[], None] | None = None
+
+        def prepare() -> None:
+            nonlocal arrow_reader, release
+            # Opening or retiring a master may block. Do not do it on the
+            # worker's shared async loop, even if the steady state is a hit.
+            con, release = self._checkout()
             self._prepare_cursor(con)
             with self.ready:
                 if reader.stopped.is_set():
                     raise ValueError("Cancelled")
                 reader.connection = con
-            rel = con.sql(
-                f"SELECT * FROM ({self.base_sql}) AS _palier_src{view.where}{view.order}",
-                params=list(view.params),
-            )
+
+            source = f"FROM ({self.base_sql}) AS _palier_src{view.where}"
+            # Validate the filtered rows on the same lease before the first
+            # credit starts a ZIP. No second sort or temporary Parquet.
+            checked = _excel_columns(self.base.schema) if reader.request.get("xlsx") else []
+            if checked:
+                fields = ", ".join(_ident(name) for name in checked)
+                check = con.sql(f"SELECT {fields} {source}", params=list(view.params))
+                with check.to_arrow_reader(TILE) as batches:
+                    for batch in batches:
+                        if reader.stopped.is_set():
+                            raise ValueError("Cancelled")
+                        _check_excel_batch(batch, self.base.schema)
+            if reader.stopped.is_set():
+                raise ValueError("Cancelled")
+            rel = con.sql(f"SELECT * {source}{view.order}", params=list(view.params))
             arrow_reader = rel.to_arrow_reader(TILE)
-            while True:
-                if reader.stopped.is_set():
-                    raise ValueError("Cancelled")
-                batch = await asyncio.to_thread(lambda: next(arrow_reader, None))
-                if batch is None:
-                    break
-                table = duckdb_table(pa.Table.from_batches([batch]))
-                if xlsx:
-                    for field in self.base.schema:
-                        col = table[field.name]
-                        if pa.types.is_temporal(col.type):
-                            _check_excel_temporal(col, field)
-                        elif pa.types.is_string(col.type) or pa.types.is_large_string(col.type):
-                            check_excel_text(col)
-                yield table
-        finally:
-            if arrow_reader is not None:
+
+        async def run(call: Callable[[], Any]) -> Any:
+            # Await the real operation after cancellation: neither close the
+            # cursor under a driver call nor lose a late checkout.
+            task = asyncio.create_task(asyncio.to_thread(call))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                reader.stop()
                 with suppress(Exception):
-                    arrow_reader.close()
+                    await task
+                raise
+
+        try:
+            await run(prepare)
+            while not reader.stopped.is_set():
+                batch = await run(lambda: next(arrow_reader, None))
+                if batch is None:
+                    return
+                yield duckdb_table(pa.Table.from_batches([batch]))
+            raise ValueError("Cancelled")
+        finally:
             with self.ready:
                 reader.connection = None
-            release()
+            if arrow_reader is not None:
+                with suppress(Exception):
+                    await asyncio.to_thread(arrow_reader.close)
+            if release is not None:
+                await asyncio.to_thread(release)
 
     def _dispose(self) -> None:
         self.views.clear()

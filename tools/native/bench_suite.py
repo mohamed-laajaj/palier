@@ -123,7 +123,7 @@ def run_suite() -> dict[str, object]:
         sess.close()
         report["reactive_dict_runs_for_20_writes_2_buckets"] = int(last.split(":")[1])
 
-    # 4. DuckDB RO pooled cursors (10x 500k aggregation) + DirectDuckDBResult zero-spool remote page
+    # 4. DuckDB RO pooled cursors (10x 500k aggregation)
     with tempfile.TemporaryDirectory() as td:
         db_path = Path(td) / "bench.duckdb"
         con = duckdb.connect(str(db_path))
@@ -190,7 +190,7 @@ def run_suite() -> dict[str, object]:
                             if e.get("kind") == "metric" and e["props"].get("label") == "Threads":
                                 max_threads = max(max_threads, int(e["props"]["value"].replace(",", "").replace("\u202f", "").strip()))
                 report["concurrency_30_sessions"] = {
-                    "worker_threads": max_threads,
+                    "worker_threads": max_threads,  # Python threading.active_count(), not process OS threads
                     "session_1_ms": round(latencies[0], 2),
                     "open_median_ms": round(statistics.median(latencies[1:]), 2),
                     "open_p95_ms": round(sorted(latencies[1:])[int(0.95 * (len(latencies) - 1))], 2),

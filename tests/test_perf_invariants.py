@@ -153,7 +153,7 @@ def test_reactive_dict_equality_and_custom_equals(tmp_path):
 
 
 @requires_server
-def test_actor_pool_bounds_os_threads_under_30_sessions(tmp_path):
+def test_actor_pool_bounds_python_threads_under_30_sessions(tmp_path):
     app_py = tmp_path / "app.py"
     app_py.write_text(
         "import threading, palier as p\n"
@@ -191,7 +191,7 @@ def test_actor_pool_bounds_os_threads_under_30_sessions(tmp_path):
                         val = int(elem["props"]["value"].replace(",", "").replace("\u202f", "").strip())
                         max_threads = max(max_threads, val)
         # 1 main thread + at most 4 actor shard threads (+ optional async loop thread) << 30 sessions.
-        assert max_threads <= 8, f"expected bounded thread pool, observed {max_threads} threads for 30 sessions"
+        assert 1 <= max_threads <= 8, f"expected bounded thread pool, observed {max_threads} threads for 30 sessions"
     finally:
         proc.terminate()
         proc.wait(timeout=5)

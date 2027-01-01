@@ -10,10 +10,10 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 from weakref import WeakValueDictionary
 
 from .._cleanup import finish_all
@@ -24,6 +24,18 @@ from ..reactive import Runtime
 from ..user import UserContext
 from ._bigquery_usage import BigQueryUsage, JobStats
 from .spool import Spool
+
+
+class _ResourceLease(Protocol):
+    def retain(self) -> None: ...
+    def release(self) -> None: ...
+
+
+def _release_resources(entries: tuple[_ResourceLease, ...]) -> None:
+    for entry in entries:
+        with suppress(Exception):  # A teardown hook must not strand other borrowers.
+            entry.release()
+
 
 CACHE_BYTES = 64 * 1024**2
 
@@ -67,6 +79,7 @@ class Context:
     _cost: dict[str, int] = field(default_factory=dict, repr=False)
     _bq_jobs: list[JobStats] = field(default_factory=list, repr=False)
     _unclaimed: list[Callable[[], None]] = field(default_factory=list, repr=False)
+    _resources: tuple[_ResourceLease, ...] = field(default=(), repr=False, compare=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -113,9 +126,16 @@ class _SyncReads:
             gate.release()
             raise
 
+        # Cancelling an asyncio waiter cannot preempt Python running in an
+        # executor. Keep this lease until the underlying Future really ends.
+        resources = ctx._resources
+        for entry in resources:
+            entry.retain()
+
         def release(_: Any) -> None:
             loop.call_soon_threadsafe(gate.release)
             worker.release()
+            _release_resources(resources)
 
         try:
             future = self.executor.submit(invoke)
@@ -188,6 +208,7 @@ class _Loop:
             finally:
                 # Drop closure references to session-local app modules before waking the session thread.
                 del run
+                flight.release_resources()
             try:
                 flight.finish(result)
             finally:
@@ -346,37 +367,7 @@ class Broker:
         self.flights: dict[Key, _Flight] = {}
         self.entries: OrderedDict[Key, _Entry] = OrderedDict()
         self.cuts: OrderedDict[Key, tuple[float, dt.datetime]] = OrderedDict()
-        self.resident_tables: dict[str, set[object]] = {}
         self.size = 0
-
-    def claim_table(self, ref: str, scope: object) -> bool:
-        """Register a live table reference; returns True if another live session already published it."""
-        with self.lock:
-            holders = self.resident_tables.get(ref)
-            already = holders is not None and any(h is not scope for h in holders)
-            if holders is None:
-                self.resident_tables[ref] = {scope}
-            else:
-                holders.add(scope)
-            return already
-
-    def release_table(self, ref: str, scope: object) -> None:
-        if not ref:
-            return
-        with self.lock:
-            holders = self.resident_tables.get(ref)
-            if holders is not None:
-                holders.discard(scope)
-                if not holders:
-                    del self.resident_tables[ref]
-
-    def release_scope_tables(self, scope: object) -> None:
-        with self.lock:
-            for ref in [key for key, holders in self.resident_tables.items() if scope in holders]:
-                holders = self.resident_tables[ref]
-                holders.discard(scope)
-                if not holders:
-                    del self.resident_tables[ref]
 
     def snapshot_time(self, key: Key, ttl: float, *, refresh: bool) -> dt.datetime:
         # Snapshot identity must be shared *before* building the SQL parameters,
@@ -421,11 +412,20 @@ class _Flight:
         self, jobs: Jobs, key: Key, user: UserContext, intent: str | None, cache: bool, shared: bool
     ):
         self.broker, self.key = jobs.broker, key
-        self.ctx = Context(user, CancelToken(), intent)
+        self.resources = tuple(jobs.resources)
+        for entry in self.resources:
+            entry.retain()
+        self.ctx = Context(user, CancelToken(), intent, _resources=self.resources)
         self.cache, self.shared = cache, shared
         self.readers: set[Ticket] = set()
         self.finished = False
         self.task: asyncio.Task[Any] | None = None
+
+    def release_resources(self) -> None:
+        if self.resources:
+            with self.broker.lock:
+                resources, self.resources = self.resources, ()
+            _release_resources(resources)
 
     def take_cost(self, usage: BigQueryUsage) -> dict[str, int]:
         # A flight can fan out to several sessions. Only the first live
@@ -451,9 +451,12 @@ class _Flight:
                 del self.broker.flights[self.key]
             if not self.finished:
                 self.ctx.cancel_token._event.set()
-                if self.task and not self.task.done():
-                    self.task.get_loop().call_soon_threadsafe(self.task.cancel)
-                return
+                if self.task is not None:
+                    if not self.task.done():
+                        self.task.get_loop().call_soon_threadsafe(self.task.cancel)
+                    return
+        # An unstarted user coroutine may never be offered to an idle loop.
+        self.release_resources()
         self._discard()
 
     def _discard(self) -> None:
@@ -537,6 +540,7 @@ class Jobs:
         self._leased = True
         self._closed = False
         self.lock = threading.Condition()
+        self.resources: set[_ResourceLease] = set()
         self.active: set[Ticket] = set()
         self.ready: dict[Ticket, Result] = {}
         self.paused: list[Callable[[], None]] = []

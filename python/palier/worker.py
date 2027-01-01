@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import importlib
 import importlib.machinery
@@ -86,6 +87,7 @@ class _ActorShard:
                     )
                     self._thread = thread
                     thread.start()
+        runner._queued_at = time.monotonic()
         self._ready.put(runner)
 
     def _loop(self) -> None:
@@ -93,7 +95,11 @@ class _ActorShard:
             runner = self._ready.get()
             if runner is None:
                 return
-            runner._step()
+            try:
+                runner._context.run(runner._step)
+            finally:
+                # A blocked get() must not keep the previous actor's context alive.
+                del runner
 
 
 class _ActorPool:
@@ -102,8 +108,7 @@ class _ActorPool:
     Pinning each session to one reusable shard thread guarantees:
     1. Runtime._check_thread() and thread-affine libraries (sqlite3, contextvars)
        always observe the exact same OS thread for a session's entire lifetime.
-    2. OS thread count and Polars/mimalloc allocator arenas stay strictly bounded
-       regardless of how many concurrent sessions connect.
+    2. Graph threads are bounded. Driver threads and native pools are separate.
     """
 
     def __init__(self, size: int) -> None:
@@ -137,10 +142,16 @@ def _default_runner_threads() -> int:
     return min(16, max(4, os.cpu_count() or 4))
 
 
+def _event_id(stamp: Any) -> str | None:
+    ident = stamp.get("id") if isinstance(stamp, dict) else None
+    return ident if isinstance(ident, str) and 1 <= len(ident) <= 96 else None
+
+
 class Runner:
     """Actor owning one session, pinned to a single reusable shard thread."""
 
     _SLICE_LIMIT = 4
+    _SLICE_SECONDS = 0.008
 
     def __init__(
         self,
@@ -168,6 +179,9 @@ class Runner:
         self._journal = journal
         self._pool = pool if pool is not None else _ActorPool(1)
         self._shard = self._pool.assign()
+        self._context = contextvars.Context()
+        self._queued_at = time.monotonic()
+        self._wait_us = 0
         self._state_lock = threading.Lock()
         self._started = False
         self._scheduled = False
@@ -181,7 +195,11 @@ class Runner:
             program, self._emit, user=user, on_watch_file=on_watch_file,
             wake=self._wake, inspect=self._inspect, restore=restore, query=query,
         )
-        self.generation = uuid.uuid4().hex
+        # Rust reserves a fresh pipe identity on restore. Isolated children
+        # can also be restarted in-place by the supervisor.
+        self.generation = (
+            sid.partition(":")[2] if not env_bool("PALIER_ISOLATED_CHILD") else ""
+        ) or uuid.uuid4().hex
         self.revision = 0
         self._restoring = restore is not None
         self._background = False
@@ -275,29 +293,27 @@ class Runner:
 
     def _events(self, values: dict) -> None:
         stamp = values.pop("__palier_event__", None) if isinstance(values, dict) else None
-        if not isinstance(stamp, dict):
-            self._reject("stale_view")
-            return
-        if type(stamp.get("v")) is not int or stamp.get("v") != 1:
-            self._reject("protocol_version")
-            return
-        ident, base = stamp.get("id"), stamp.get("base")
-        # Only replayable controls may cross a background publication or
-        # complete an interrupted pass. Commands still need a committed view.
-        if not (
-            isinstance(ident, str) and 1 <= len(ident) <= 96
-            and (not self.session.last_cancelled or self.session.replayable(values))
-            and stamp.get("generation") == self.generation
-            and type(base) is int
-            and (base == self.revision or
-                 (self._input_floor <= base < self.revision and self.session.replayable(values)))
-        ):
-            self._reject("stale_view")
-            return
-        self._event_id = ident
+        self._event_id = _event_id(stamp)
         try:
+            if not isinstance(stamp, dict):
+                self._reject("stale_view")
+                return
+            if type(stamp.get("v")) is not int or stamp.get("v") != 1:
+                self._reject("protocol_version")
+                return
+            base = stamp.get("base")
+            if not (
+                self._event_id is not None
+                and (not self.session.last_cancelled or self.session.replayable(values))
+                and stamp.get("generation") == self.generation
+                and type(base) is int
+                and (base == self.revision or
+                     (self._input_floor <= base < self.revision and self.session.replayable(values)))
+            ):
+                self._reject("stale_view")
+                return
             try:
-                changes = self.session.prepare(values, intent=ident)
+                changes = self.session.prepare(values, intent=self._event_id)
             except ValueError:
                 self._reject("invalid_input")
                 return
@@ -380,7 +396,10 @@ class Runner:
             if not self._closed.is_set():
                 self._timed(self.session.run)
         processed = 0
+        deadline = time.monotonic() + self._SLICE_SECONDS
         while not self._closed.is_set() and processed < self._SLICE_LIMIT:
+            if processed and time.monotonic() >= deadline:
+                break
             item = self._pop_next()
             if item is None:
                 break
@@ -390,13 +409,14 @@ class Runner:
                 self._closed.set()
                 break
             self._dispatch(kind, value)
-            if self._draining and not self._command_pending():
+            if self._draining and not self._effects():
                 # The normal ready path delivers async results before this
                 # acknowledgement. It is not a receipt for a remote effect.
                 self._emit({"op": "drained"})
                 self._draining = False
 
     def _step(self) -> None:
+        self._wait_us = max(0, int((time.monotonic() - self._queued_at) * 1_000_000))
         with observing(self._observe):
             try:
                 self._run()
@@ -418,17 +438,15 @@ class Runner:
                 if requeue:
                     self._shard.submit(self)
 
-    def _command_pending(self) -> bool:
+    def _effects(self) -> list[str]:
         screen = self.session.screen
         if screen is None:
-            return False
-        # Only commands launch jobs with an intent. Queries and live streams
-        # must not keep an otherwise idle session alive for the whole grace.
+            return []
         with screen.jobs.lock:
-            return any(
-                ticket.flight is not None and ticket.flight.ctx.intent_id is not None
-                for ticket in screen.jobs.active
-            )
+            return [
+                ticket.flight.ctx.intent_id for ticket in screen.jobs.active
+                if ticket.flight is not None and ticket.flight.ctx.intent_id is not None
+            ]
 
     def _upload(self, message: dict, blob: bytes) -> None:
         from .ui.extras import UploadedFile
@@ -456,6 +474,8 @@ class Runner:
     def _timed(self, action, *args, chat_mount: bool = False) -> None:
         self.session.begin_run()
         stamp = self._native()
+        if self._event_id and args and callable(args[0]):
+            stamp["command"] = True
         if chat_mount:
             stamp["chat_mount"] = True
         self._emit({"op": "run", "busy": True, "native": stamp})
@@ -483,9 +503,15 @@ class Runner:
             if self._restoring:
                 done["restored"] = not self.session.last_cancelled
                 self._restoring = False
+            done["native"]["effects"] = self._effects()
+            done["native"]["queue_us"], self._wait_us = self._wait_us, 0
             if not self.session.last_cancelled and env_bool("PALIER_WORKER_CHECKPOINT"):
                 saved = self.session.checkpoint()
                 size = len(json.dumps(saved, ensure_ascii=False).encode("utf-8"))
+                screen = self.session.screen
+                if (size <= 65536 and not saved.get("!skipped") and screen
+                        and screen.chat is None and screen.fatal is None):
+                    done["native"]["checkpoint_revision"] = self.revision
                 self._emit({"op": "checkpoint", "state": saved if size <= 65536 else None})
             self._emit(done)
             if (
@@ -879,13 +905,10 @@ class Worker:
             values = message.get("values") or {}
             payload = (values, message.get("trace_id")) if kind == "events" else message.get("values")
             if not runner.enqueue(kind, payload):
-                runner.pipe.send({
-                    "op": "toast",
-                    "sid": sid,
-                    "body": "Session event queue is full; action was not queued. Please retry.",
-                    "icon": "⚠️",
-                })
-                runner.pipe.send({"op": "run", "sid": sid, "busy": False, "rejected": "queue_full"})
+                rejected = {"op": "run", "sid": sid, "busy": False, "rejected": "queue_full"}
+                if kind == "events" and isinstance(values, dict):
+                    rejected["native"] = {"event": _event_id(values.get("__palier_event__"))}
+                runner.pipe.send(rejected)
 
     def _watched_snapshot(self) -> dict[Path, int | tuple[int, ...] | None]:
         """Track the project config, script, themes and local imports."""

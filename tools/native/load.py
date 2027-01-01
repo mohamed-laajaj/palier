@@ -88,6 +88,14 @@ class Client:
         self.channel = await stack.enter_async_context(websockets.connect(f"ws://127.0.0.1:{port}/ws"))
         await self.receive(start, "North", None)
 
+    async def check_table(self, port):
+        table = next(e["props"] for e in self.elements.values() if e["kind"] == "dataframe")
+        page = await asyncio.to_thread(_get, port, f"table/{self.sid}/{table['ref']}?limit=10")
+        rows = page["rows"]
+        region = self.samples[-1]["region"]
+        if len(rows) != table["rows"] or any(row[0] != region for row in rows):
+            raise ValueError("Published table does not match the committed region")
+
     async def click(self, n):
         region = ("South", "West", "North")[n % 3]
         envelope = {"v": 1, "generation": self.version["generation"], "base": self.version["revision"], "id": str(n)}
@@ -162,7 +170,11 @@ async def sample(app, count, repeats, inspect, workers=1, waves=1):
                     raise ValueError("Expected distinct sessions")
                 for idx in range(repeats):
                     await asyncio.gather(*(client.click(idx) for client in clients))
+                # Exercise the actual HTTP grant, outside the WebSocket timing window.
+                await asyncio.gather(*(client.check_table(port) for client in clients))
                 active = _sample(proc.pid, port)
+                if active["publication_failures"] or active["lost_events"] or active["outstanding_events"]:
+                    raise ValueError("Incomplete publication or unsettled event")
                 if active["active_sessions"] != count or sum(active["worker_loads"]) != count:
                     raise ValueError("Lost session")
             end = time.monotonic() + 8
@@ -203,7 +215,7 @@ def main():
     args = parser.parse_args()
     if min(*args.sessions, args.repeats, args.workers, args.waves) < 1:
         parser.error("Use positive limits")
-    report = {"build": provenance(Path(_find_server())), "scope": "loopback WebSocket to committed UI model, no paint or table downloads",
+    report = {"build": provenance(Path(_find_server())), "scope": "loopback WebSocket to committed UI model, no paint; HTTP table reads verified separately",
               "machine": platform.platform(), "python": platform.python_version(), "workers": args.workers, "waves":args.waves,
               "cpu_count": os.cpu_count(), "engine": engine_build_stamp(), "runs": [], "errors": []}
     app = Path(__file__).resolve().parents[2] / "examples/reactive/sales.py"

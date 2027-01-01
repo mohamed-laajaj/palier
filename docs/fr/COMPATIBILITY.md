@@ -2,14 +2,9 @@
 
 [English](../COMPATIBILITY.md) · [Accueil](README.md) · [Migration](MIGRATION.md) · [Exploitation](OPERATIONS.md) · [Limites de confiance](THREAT_MODEL.md)
 
-Cette page sépare deux choses :
+Cette page précise les règles de compatibilité, de plateformes et de prise en charge pour la ligne Palier 1.x. Rien ici ne constitue une garantie ni un niveau de service. La [licence Apache 2.0](../../LICENSE) s’applique, y compris son exclusion de garantie et de responsabilité.
 
-- **Déclaré aujourd’hui** : ce que le dépôt et ses paquets annoncent déjà.
-- **Proposé** : une politique pour la ligne 1.x que le mainteneur **n’a pas adoptée**. N’y voyez pas un engagement.
-
-Rien ici ne constitue une garantie ni un niveau de service. La [licence Apache 2.0](../../LICENSE) s’applique, y compris son exclusion de garantie et de responsabilité.
-
-## Déclaré aujourd’hui
+## Python, plateformes et dépendances
 
 ### Python et dépendances
 
@@ -35,48 +30,44 @@ Si le fournisseur de données renvoie `Any` ou `Unknown` (par exemple une table 
 
 ### Plateformes
 
-- Paquets binaires : macOS sur Apple silicon, Windows x86-64, Linux x86-64 (`manylinux_2_28`, glibc 2.28 ou plus récente).
-- Ailleurs : compiler depuis les sources avec Rust. Aucun wheel n’est publié pour Linux sur ARM, musl ou les Mac Intel.
-- Le workflow d’intégration continue est configuré pour Python 3.11 sous Ubuntu, macOS et Windows, avec des parcours Chromium et WebKit sous Linux. Cela décrit sa configuration, pas son résultat pour une version donnée. Firefox ne fait pas partie de ces parcours.
+- Paquets binaires : macOS sur Apple silicon, Windows x86-64, Linux x86-64 et Linux ARM64 (`manylinux_2_28`, glibc 2.28 ou plus récente).
+- Ailleurs : compiler depuis les sources avec Rust. Aucun wheel n’est publié pour musl ou les Mac Intel.
+- Le workflow d’intégration continue tourne sous Python 3.11 (plus compatibilité 3.13) sur Ubuntu, macOS et Windows, avec des parcours Chromium et WebKit sous Linux, les contrôles statiques (`ruff`, `mypy`, `clippy`, `rustfmt`) et la construction du wheel Linux ARM64. Firefox ne fait pas partie de ces parcours.
 - La prise en charge de BigQuery est testée avec un SDK simulé, pas sur Google Cloud. Voir [les tables distantes](REMOTE_TABLES.md#bigquery--contrat-testé-hors-ligne).
 
 ### Migration, contributions et publication
 
 - [Migrer vers Palier](MIGRATION.md) couvre le passage de 1.0.x à 1.1.0 ainsi que les versions de développement et les prototypes antérieurs. Palier ne remplace pas directement Streamlit.
-- Pour travailler sur les sources, suivez la section [Exemples disponibles dans les sources](README.md#exemples-disponibles-dans-les-sources), qui donne les commandes de contribution.
+- Pour contribuer, suivez [CONTRIBUTING.md](../../CONTRIBUTING.md).
 - La section 5 de la licence s’applique aux contributions : sauf mention contraire de votre part, ce que vous proposez à l’intégration est sous la même licence.
 - Le signalement privé de vulnérabilités est activé sur le dépôt ; voir [SECURITY.md](../../SECURITY.md).
-- Le workflow de publication est prévu pour un tag `v*` conforme à la version de `pyproject.toml`. Il exige la qualification du même commit et des distributions vérifiées avant l’étape de publication de confiance. La configuration des comptes et autorisations est externe.
+- Le workflow de publication construit et vérifie les 5 distributions publiables (Linux x86-64, Linux ARM64, macOS ARM64, Windows x86-64, sdist) pour un tag `v*` conforme à `pyproject.toml`, avec qualification sur le même SHA et sceau SHA-256 avant publication de confiance.
 
-### Non déclaré
+## Politique de stabilité 1.x
 
-Le projet ne déclare ni liste d’API stables ou expérimentales, ni règle de dépréciation, ni durée de prise en charge des versions, ni liste de mainteneurs. Ne publiez ni détail d’exploitation d’une faille, ni secret, ni donnée personnelle dans un lieu public.
+### Ce que couvre la promesse
 
-## Politique 1.x proposée, non adoptée
+Certains éléments provisoires passent aussi par un nom stable. Quand les deux lignes s’appliquent, la ligne provisoire garde la priorité : les méthodes qu’un adaptateur `p.ChatStore` doit fournir, le côté navigateur de `p.component`, les champs servis par `/metrics` et le comportement propre à BigQuery sont provisoires.
 
-### Ce que couvrirait la promesse
-
-Certains éléments provisoires passent aussi par un nom stable. Quand les deux lignes s’appliqueraient, la ligne provisoire aurait la priorité : les méthodes qu’un adaptateur `p.ChatStore` doit fournir, le côté navigateur de `p.component`, les champs servis par `/metrics` et le comportement propre à BigQuery seraient tous provisoires.
-
-| Niveau | Contenu | Règle proposée |
+| Niveau | Contenu | Règle |
 |---|---|---|
 | Stable | `import palier as p` ; les noms de `palier.__all__` avec leurs paramètres, méthodes et attributs documentés ; les commandes `init`, `run`, `docs`, `theme` et `export html` avec leurs options documentées ; les clés `[ui]`, `[sources]` et `[warehouses]` de `palier.toml` ; les réglages d’exploitation du [guide d’exploitation](OPERATIONS.md#réglages) ; les routes `/health`, `/ready` et `/metrics` | Changement incompatible uniquement dans une version majeure |
-| Provisoire | `palier.chat_adapters`, qui suit des formats tiers ; le contrat navigateur de `p.component` ; le protocole `p.ChatStore` et le schéma SQLite, sans numéro de version ; la prise en charge de BigQuery ; `palier.design` ; les noms des champs de métriques et de télémétrie | Peut changer dans une version mineure, avec une note de version |
+| Provisoire | `palier.chat_adapters`, qui suit des formats tiers ; le contrat navigateur de `p.component` ; le protocole `p.ChatStore` (la base SQLite porte `PRAGMA user_version = 1`) ; la prise en charge de BigQuery ; `palier.design` ; les noms des champs de métriques et de télémétrie | Peut changer dans une version mineure, avec une note de version |
 | Interne | Tous les autres modules, dont `palier.reactive`, `palier.ui` et `palier.dataset` ; les noms commençant par `_` ; les autres routes HTTP et le protocole WebSocket ; les formats de reprise et d’échange ; la structure HTML et les classes CSS de la page ; les réglages internes | Aucune promesse de compatibilité |
 
-La correction d’un défaut ou d’un problème de sécurité peut changer un comportement qui contredit la documentation. Les notes de version le diraient.
+La correction d’un défaut ou d’un problème de sécurité peut changer un comportement qui contredit la documentation. Les notes de version le précisent.
 
 ### Versions et dépréciation
 
 - Les versions correctives réparent ; les mineures ajoutent sans rompre le niveau stable ; les majeures peuvent le rompre.
-- Un élément stable serait déprécié dans au moins une version mineure avant son retrait dans une majeure, avec une note de version nommant le remplacement et un `DeprecationWarning` quand le code peut l’émettre.
+- Un élément stable est déprécié dans au moins une version mineure avant son retrait dans une majeure, avec une note de version nommant le remplacement et un `DeprecationWarning` quand le code peut l’émettre.
 - Un correctif de sécurité peut se passer de cette étape, avec une explication.
-- Une version qui demande une action aux utilisateurs ajouterait une section à [Migration](MIGRATION.md).
-- L’abandon d’une version de Python ou d’une plateforme serait annoncé une version mineure à l’avance.
+- Une version qui demande une action aux utilisateurs ajoute une section à [Migration](MIGRATION.md).
+- L’abandon d’une version de Python ou d’une plateforme est annoncé une version mineure à l’avance.
 
 ### Versions prises en charge
 
-Les correctifs iraient uniquement à la dernière version 1.x, sans rétroportage. Aucun délai de réponse ou de correction n’est promis.
+Les correctifs vont uniquement à la dernière version 1.x, sans rétroportage. Aucun délai de réponse ou de correction n’est promis.
 
 ### Signalement
 

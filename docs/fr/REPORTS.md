@@ -1,4 +1,4 @@
-# Exports tabulaires et types de cellules XLSX — Palier 1.0
+# Exports tabulaires et types de cellules XLSX — Palier 1.1
 
 [English](../REPORTS.md) · [Accueil](README.md) · [Tables SQL](REMOTE_TABLES.md)
 
@@ -16,7 +16,9 @@ Le nouveau fichier ne reprend pas les attributs étendus ni les règles d’acc�
 
 ## Contrat par défaut des types de cellules XLSX
 
-Un montant comme `9007199254740993.07` est une cellule de texte, pas un nombre arrondi. Le tableau décrit le fichier et sa lecture par openpyxl, pas son affichage dans un tableur. Pour les horodatages avec fuseau, le fichier indique un décalage ou l’heure UTC, pas le nom du fuseau. Un ancien décalage comportant des secondes (par exemple `Europe/Paris` avant 1911) est écrit en UTC (`Z`) : l’instant est exact, mais le jour calendaire peut différer de l’heure locale.
+Les feuilles XLSX sont diffusées en flux avec compression DEFLATE (descripteurs ZIP64), ce qui réduit la taille des fichiers d’un ordre de grandeur à mémoire constante.
+
+Un montant comme `9007199254740993.07` est par défaut une cellule de texte, pas un nombre arrondi. Le tableau décrit le fichier et sa lecture par openpyxl, pas son affichage dans un tableur. Pour les horodatages avec fuseau, le fichier indique un décalage ou l’heure UTC, pas le nom du fuseau. Un ancien décalage comportant des secondes (par exemple `Europe/Paris` avant 1911) est écrit en UTC (`Z`) : l’instant est exact, mais le jour calendaire peut différer de l’heure locale.
 
 | Type Arrow | Cellule OOXML (`sheet1.xml`) | `openpyxl` `data_type` / type Python | Comportement et compromis de précision |
 | --- | --- | --- | --- |
@@ -35,15 +37,16 @@ Un montant comme `9007199254740993.07` est une cellule de texte, pas un nombre a
 | `Dictionary(keys, values)` | Hérite du type de `values` | Identique à `values` | Les mêmes seuils s’appliquent aux entiers encodés ; les chaînes (`"00123"`), décimaux et dates restent texte. |
 | `Binary`, `List`, `Struct` | Texte (`t="inlineStr"`) | `'s'` / `str` | Texte formaté (hexadécimal pour le binaire). Préférer le CSV ou une projection SQL explicite pour les champs imbriqués volumineux. |
 
-## Utiliser des décimaux et dates texte dans un tableur
+## Décimaux, dates natives et formules CSV
 
 Les sommes et regroupements par date du tableur peuvent ignorer le texte. Choisissez une représentation adaptée avant d’utiliser les chiffres exportés.
 
 Stratégies recommandées selon le besoin :
 
 1. **Calculer les totaux faisant foi dans Palier.** Produire les KPI, regroupements et contrôles via `p.data(...)` ou des mesures SQL plutôt que de dépendre d’une ré-agrégation dans un classeur.
-2. **Convertir explicitement à l’import.** Dans Excel ou Power Query, typer les colonnes de dates ISO `AAAA-MM-JJ` et de montants bornés à l’import, tout en laissant les identifiants et grands décimaux en texte.
-3. **Convertir en `Float64` avant export uniquement si la précision flottante suffit.** Si un classeur aval exige des cellules numériques natives sur un montant borné, convertir explicitement cette colonne en `Float64` en SQL ou Polars avant `p.table(...)` en vérifiant l’arrondi admissible.
+2. **Activer les types Excel natifs si le classeur attend des dates ou des sommes.** Passez `excel_types="native"` à `p.download(..., format="xlsx", excel_types="native")` pour écrire les dates `Date32` post-1900 en dates sérielles Excel (`numFmtId="14"`) et les `Decimal` bornés (`|v| < 10^15`) en cellules numériques, tout en gardant les dates antérieures à 1900, les horodatages et les grands décimaux exacts en texte.
+3. **Neutraliser les formules CSV sur du texte non maîtrisé.** Par défaut, le CSV conserve les chaînes brutes pour les pipelines de données ; ouvrir un CSV non fiable dans Excel peut exécuter des cellules commençant par `=`, `+`, `-`, `@`, tabulation ou retour chariot. Passez `safe_formulas=True` à `p.download(..., format="csv", safe_formulas=True)` pour préfixer ces cellules par une apostrophe (`'`).
+4. **Téléchargements de fichiers bruts.** `p.download("Télécharger", data=raw_bytes, filename="rapport.json", mime="application/json")` accepte aussi `bytes`, `str`, une fonction sans argument ou un `Signal` pour livrer un fichier arbitraire lié à la session sans monter de table.
 
 ## Vérification depuis le dépôt
 

@@ -22,6 +22,8 @@ Install the `data` extra. Run `palier run examples/reactive/charts.py`, or creat
 
 Finite NumPy scalars, including pandas aggregates, work as `y_ref`, `start`, `target` and point `size`. `bins` requires an integer from 1 to 200. Booleans, arrays and durations are not numbers here.
 
+On `p.bar`, `p.line` and `p.area`, `order="data"` preserves first-appearance row order for local datasets (use a `polars.Enum` column when you need a fixed domain order across filtered subsets). By default, `p.line` and `p.area` sort numeric and temporal x-axes ascending while keeping string categories in input order; `p.bar` accepts `order="label"`, `"value"` or `"data"`. `p.metric(..., format=...)` supports `"EUR"`, `"USD"`, `"GBP"`, `"percent"` or any Python format specifier, displaying `NaN` as `"—"` and normalizing `-0.0` to `0`.
+
 Pass signals or datasets, not a repeatedly reconstructed component tree. `select=` names the logical value; use the returned selection or filtered dataset in the detail view. Hover is not a committed filter. Use a shared selection state when views should stay linked. Do not identify a row by the position of a sampled point. A stale selection must be checked against its data version.
 
 Missing values and gaps in a declared cadence break a line. Sampling preserves gap boundaries and extrema across series. A budget too small for mandatory points must not silently join segments. The inspector and strict export are useful when checking dense charts. A day without records may mean zero in a complete register, but the chart cannot infer that assumption; express it in the source.

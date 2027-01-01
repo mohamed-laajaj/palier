@@ -37,11 +37,21 @@ exclude = ["python/palier/notices/lock-inventory.json"]
 pythonpath = ["python", "."]
 testpaths = ["tests"]
 
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = false
+
 [tool.hatch.build.targets.wheel.hooks.custom]
 path = "hatch_build.py"
 
 [tool.hatch.build.targets.sdist]
 include = [
+    "/CONTRIBUTING.md",
     "/python/palier", "/hatch_build.py", "/Dockerfile", "/.dockerignore",
     "/tools/native/third_party_notices.py", "/tools/native/docker_healthcheck.py",
     "/server/Cargo.toml", "/server/Cargo.lock", "/server/src", "/server/web",

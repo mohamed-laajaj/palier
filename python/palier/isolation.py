@@ -168,6 +168,13 @@ class _Child:
                 PALIER_WORKER_HELLO="0",
                 PALIER_WORKER_CHECKPOINT="1" if self.parent.checkpointing else "0",
             )
+            for secret_var in (
+                "PALIER_JWT_SECRET",
+                "PALIER_PROXY_SECRET",
+                "PALIER_METRICS_TOKEN",
+                "PALIER_JWKS_FILE",
+            ):
+                env.pop(secret_var, None)
             results = None
             try:
                 # Own the child's result files outside the killable process.

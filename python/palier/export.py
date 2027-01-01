@@ -56,22 +56,10 @@ _MD_BG_COLORS = {
     "grey": "light-dark(rgba(107,114,128,0.16), rgba(107,114,128,0.22))",
     "primary": "color-mix(in srgb, var(--accent, light-dark(#2f60b2, #98beff)) 14%, transparent)",
 }
-_MD_INLINE_RE = re.compile(
-    r"(`[^`]+`)"
-    r"|(\*\*[^*]+\*\*)"
-    r"|((?<!\w)__[^_\s][^_]*?__(?!\w))"
-    r"|(~~[^~]+~~)"
-    r"|(\*[^*\s][^*]*?\*)"
-    r"|((?<!\w)_[^_\s][^_]*?_(?!\w))"
-    r"|(!\[[^\]]*\]\((?:\([^)\s]*\)|[^()\s])+\))"
-    r"|(\[[^\]]+\]\((?:\([^)\s]*\)|[^()\s])+\))"
-    r"|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])"
-    r"|(\$(?!\s)[^$\n]+?(?<!\s)\$)"
-    r"|(:[a-z0-9_+-]+:)"
+_MD_COLOR_START_RE = re.compile(
+    r":(red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(-background)?\["
 )
-_MD_IMG_RE = re.compile(r"^!\[([^\]]*)\]\((.+)\)$")
-_MD_LINK_RE = re.compile(r"^\[([^\]]+)\]\((.+)\)$")
-_MD_COLOR_RE = re.compile(r"^:([a-z]+)(-background)?\[([^\]]+)\]$")
+_MD_SHORTCODE_RE = re.compile(r":[a-z0-9_+-]+:")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _MD_HR_RE = re.compile(r"^(-{3,}|\*{3,})$")
 _MD_ITEM_RE = re.compile(r"^\s*(?:[-*]|([0-9]{1,9})\.)\s+")
@@ -87,9 +75,7 @@ _COMPACT_SIDEBAR_KINDS = frozenset(
         "number_input",
         "text_input",
         "date_input",
-        "time_input",
-        "color_picker",
-        "checkbox",
+        "date_range",
         "toggle",
     }
 )
@@ -481,6 +467,33 @@ def _warn_markdown(warnings: list[str], degraded: list[str], element_id: str) ->
         warnings.append(f"Markdown {kind} omitted from offline export{suffix}.")
 
 
+def _scan_md_dest(text: str, open_paren: int) -> int:
+    """Scan a link/image destination starting at '(' in O(n) with single-level balanced parens."""
+    n = len(text)
+    if open_paren >= n or text[open_paren] != "(":
+        return -1
+    i = open_paren + 1
+    inner = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            return -1
+        if ch == "(":
+            if inner > 0:
+                return -1
+            inner = 1
+        elif ch == ")":
+            if inner == 0:
+                return i if i > open_paren + 1 else -1
+            inner = 0
+        i += 1
+    return -1
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
 def _render_inline_md(
     text: str,
     *,
@@ -490,70 +503,143 @@ def _render_inline_md(
     if _depth >= 12:
         return _escape(text)
     out: list[str] = []
-    last = 0
-    for match in _MD_INLINE_RE.finditer(text):
-        if match.start() > last:
-            out.append(_escape(text[last : match.start()]))
-        token = match.group(0)
-        if match.group(1):
-            out.append(f"<code>{_escape(token[1:-1])}</code>")
-        elif match.group(2) or match.group(3):
-            inner = _render_inline_md(token[2:-2], degraded=degraded, _depth=_depth + 1)
-            out.append(f"<strong>{inner}</strong>")
-        elif match.group(4):
-            inner = _render_inline_md(token[2:-2], degraded=degraded, _depth=_depth + 1)
-            out.append(f"<del>{inner}</del>")
-        elif match.group(5) or match.group(6):
-            inner = _render_inline_md(token[1:-1], degraded=degraded, _depth=_depth + 1)
-            out.append(f"<em>{inner}</em>")
-        elif match.group(7):
-            img = _MD_IMG_RE.match(token)
-            if img:
-                alt, href = img.group(1), img.group(2).strip()
-                if degraded is not None and (
-                    _relative_destination(href) or href.lower().startswith(("http:", "https:"))
-                ):
-                    degraded.append("image")
-                out.append(_escape(alt))
-            else:
-                out.append(_escape(token))
-        elif match.group(8):
-            link = _MD_LINK_RE.match(token)
-            if link:
-                label, href = link.group(1), link.group(2).strip()
-                if href.lower().startswith(_SAFE_LINK_PREFIXES):
-                    if href.startswith("#"):
-                        out.append(f'<a href="{_escape(href)}">{_escape(label)}</a>')
+    n = len(text)
+    i = 0
+    plain_start = 0
+    no_close: set[str] = set()
+
+    def find_close(delim: str, start: int) -> int:
+        if delim in no_close:
+            return -1
+        pos = text.find(delim, start)
+        if pos < 0:
+            no_close.add(delim)
+        return pos
+
+    def flush(end: int) -> None:
+        if end > plain_start:
+            out.append(_escape(text[plain_start:end]))
+
+    while i < n:
+        ch = text[i]
+        if ch == "`":
+            end = find_close("`", i + 1)
+            if end > i + 1:
+                flush(i)
+                out.append(f"<code>{_escape(text[i + 1 : end])}</code>")
+                i = plain_start = end + 1
+                continue
+        elif ch == "*":
+            if i + 1 < n and text[i + 1] == "*":
+                end = find_close("**", i + 2)
+                if end > i + 2 and "*" not in text[i + 2 : end]:
+                    flush(i)
+                    inner = _render_inline_md(text[i + 2 : end], degraded=degraded, _depth=_depth + 1)
+                    out.append(f"<strong>{inner}</strong>")
+                    i = plain_start = end + 2
+                    continue
+            if i + 1 < n and text[i + 1] != "*" and not text[i + 1].isspace():
+                end = find_close("*", i + 1)
+                if end > i + 1:
+                    flush(i)
+                    inner = _render_inline_md(text[i + 1 : end], degraded=degraded, _depth=_depth + 1)
+                    out.append(f"<em>{inner}</em>")
+                    i = plain_start = end + 1
+                    continue
+        elif ch == "_":
+            if i == 0 or not _is_word_char(text[i - 1]):
+                if i + 1 < n and text[i + 1] == "_" and i + 2 < n and text[i + 2] != "_" and not text[i + 2].isspace():
+                    end = find_close("__", i + 2)
+                    if end > i + 2 and "_" not in text[i + 2 : end] and (end + 2 == n or not _is_word_char(text[end + 2])):
+                        flush(i)
+                        inner = _render_inline_md(text[i + 2 : end], degraded=degraded, _depth=_depth + 1)
+                        out.append(f"<strong>{inner}</strong>")
+                        i = plain_start = end + 2
+                        continue
+                if i + 1 < n and text[i + 1] != "_" and not text[i + 1].isspace():
+                    end = find_close("_", i + 1)
+                    if end > i + 1 and (end + 1 == n or not _is_word_char(text[end + 1])):
+                        flush(i)
+                        inner = _render_inline_md(text[i + 1 : end], degraded=degraded, _depth=_depth + 1)
+                        out.append(f"<em>{inner}</em>")
+                        i = plain_start = end + 1
+                        continue
+        elif ch == "~" and i + 1 < n and text[i + 1] == "~":
+            end = find_close("~~", i + 2)
+            if end > i + 2 and "~" not in text[i + 2 : end]:
+                flush(i)
+                inner = _render_inline_md(text[i + 2 : end], degraded=degraded, _depth=_depth + 1)
+                out.append(f"<del>{inner}</del>")
+                i = plain_start = end + 2
+                continue
+        elif ch == "!" and i + 1 < n and text[i + 1] == "[":
+            close_b = find_close("]", i + 2)
+            if close_b >= i + 2 and close_b + 1 < n and text[close_b + 1] == "(":
+                close_p = _scan_md_dest(text, close_b + 1)
+                if close_p > 0:
+                    flush(i)
+                    alt = text[i + 2 : close_b]
+                    href = text[close_b + 2 : close_p].strip()
+                    if degraded is not None and (
+                        _relative_destination(href) or href.lower().startswith(("http:", "https:"))
+                    ):
+                        degraded.append("image")
+                    out.append(_escape(alt))
+                    i = plain_start = close_p + 1
+                    continue
+        elif ch == "[":
+            close_b = find_close("]", i + 1)
+            if close_b > i + 1 and close_b + 1 < n and text[close_b + 1] == "(":
+                close_p = _scan_md_dest(text, close_b + 1)
+                if close_p > 0:
+                    flush(i)
+                    label = text[i + 1 : close_b]
+                    href = text[close_b + 2 : close_p].strip()
+                    if href.lower().startswith(_SAFE_LINK_PREFIXES):
+                        if href.startswith("#"):
+                            out.append(f'<a href="{_escape(href)}">{_escape(label)}</a>')
+                        else:
+                            out.append(f'<a href="{_escape(href)}" rel="noreferrer">{_escape(label)}</a>')
                     else:
-                        out.append(f'<a href="{_escape(href)}" rel="noreferrer">{_escape(label)}</a>')
-                else:
-                    if degraded is not None and _relative_destination(href):
-                        degraded.append("relative link")
-                    out.append(_escape(label))
-            else:
-                out.append(_escape(token))
-        elif match.group(9):
-            color = _MD_COLOR_RE.match(token)
-            if color:
-                cname, is_bg, body = color.group(1), bool(color.group(2)), color.group(3)
-                inner = _render_inline_md(body, degraded=degraded, _depth=_depth + 1)
-                if cname == "rainbow":
-                    cls = "md-badge md-rainbow-bg" if is_bg else "md-rainbow"
-                    out.append(f'<span class="{cls}">{inner}</span>')
-                elif is_bg:
-                    style = f"background:{_MD_BG_COLORS[cname]};color:{_MD_COLORS[cname]};padding:0 4px;border-radius:4px"
-                    out.append(f'<span class="md-badge" style="{style}">{inner}</span>')
-                else:
-                    out.append(f'<span class="md-color" style="color:{_MD_COLORS[cname]}">{inner}</span>')
-            else:
-                out.append(_escape(token))
-        elif match.group(10):
-            out.append(f'<span class="md-math">{_escape(token[1:-1])}</span>')
-        elif match.group(11):
-            out.append(_escape(_MD_SHORTCODES.get(token[1:-1], token)))
-        last = match.end()
-    if last < len(text):
-        out.append(_escape(text[last:]))
+                        if degraded is not None and _relative_destination(href):
+                            degraded.append("relative link")
+                        out.append(_escape(label))
+                    i = plain_start = close_p + 1
+                    continue
+        elif ch == ":":
+            cm = _MD_COLOR_START_RE.match(text, i)
+            if cm:
+                close_b = find_close("]", cm.end())
+                if close_b > cm.end():
+                    flush(i)
+                    cname, is_bg, body = cm.group(1), bool(cm.group(2)), text[cm.end() : close_b]
+                    inner = _render_inline_md(body, degraded=degraded, _depth=_depth + 1)
+                    if cname == "rainbow":
+                        cls = "md-badge md-rainbow-bg" if is_bg else "md-rainbow"
+                        out.append(f'<span class="{cls}">{inner}</span>')
+                    elif is_bg:
+                        style = f"background:{_MD_BG_COLORS[cname]};color:{_MD_COLORS[cname]};padding:0 4px;border-radius:4px"
+                        out.append(f'<span class="md-badge" style="{style}">{inner}</span>')
+                    else:
+                        out.append(f'<span class="md-color" style="color:{_MD_COLORS[cname]}">{inner}</span>')
+                    i = plain_start = close_b + 1
+                    continue
+            sm = _MD_SHORTCODE_RE.match(text, i)
+            if sm:
+                flush(i)
+                token = sm.group(0)
+                out.append(_escape(_MD_SHORTCODES.get(token[1:-1], token)))
+                i = plain_start = sm.end()
+                continue
+        elif ch == "$" and i + 1 < n and not text[i + 1].isspace():
+            end = find_close("$", i + 1)
+            if end > i + 1 and "\n" not in text[i + 1 : end] and not text[end - 1].isspace():
+                flush(i)
+                out.append(f'<span class="md-math">{_escape(text[i + 1 : end])}</span>')
+                i = plain_start = end + 1
+                continue
+        i += 1
+    flush(n)
     return "".join(out)
 
 
@@ -1271,11 +1357,18 @@ def _display_cell(value: Any, numeric: bool, french: bool, numbers: str = "") ->
 
 def _metric_text(props: dict[str, Any], numbers: str) -> str:
     text = str(props.get("value", "—"))
-    if not numbers or not props.get("number_kind"):
+    if not numbers or not props.get("number_kind") or text == "—":
         return text
-    if props["number_kind"] == "EUR" and text.endswith(" €"):
+    kind = props["number_kind"]
+    if kind == "EUR" and text.endswith(" €"):
         raw = text[:-2].replace(" ", "").replace(",", ".")
         return _display_cell(raw, True, False, numbers) + "\u00a0€"
+    if kind == "USD" and text.startswith("$"):
+        return "$" + _display_cell(text[1:], True, False, numbers)
+    if kind == "GBP" and text.startswith("£"):
+        return "£" + _display_cell(text[1:], True, False, numbers)
+    if kind == "percent" and text.endswith("%"):
+        return _display_cell(text[:-1], True, False, numbers) + "%"
     return _display_cell(text, True, False, numbers)
 
 
@@ -1436,6 +1529,8 @@ def _render_widget_snapshot(kind: str, props: dict[str, Any], label: str) -> str
             body = f'<span class="muted">{_escape(props.get("placeholder") or "—")}</span>'
     elif value is None or value == "":
         body = '<span class="muted">—</span>'
+    elif props.get("type") == "password":
+        body = "<span>••••••••</span>"
     else:
         body = f"<span>{_escape(value)}</span>"
 
@@ -1473,6 +1568,7 @@ def export_html(
     project = load_project(path)
     page_cfg: dict[str, Any] = {}
     tables_ipc: dict[str, bytes | bytearray | memoryview | pa.Buffer] = {}
+    assets_ipc: dict[str, tuple[bytes, str]] = {}
 
     def emit(op: dict[str, Any]) -> None:
         kind = op.get("op")
@@ -1485,6 +1581,12 @@ def export_html(
             blob = op.get("blob")
             if isinstance(ref, str) and isinstance(blob, (bytes, bytearray, memoryview, pa.Buffer)):
                 tables_ipc[ref] = blob
+        elif kind == "asset":
+            ref = op.get("ref")
+            blob = op.get("blob")
+            mime = str(op.get("mime") or "application/octet-stream")
+            if isinstance(ref, str) and isinstance(blob, (bytes, bytearray, memoryview)):
+                assets_ipc[ref] = (bytes(blob), mime)
 
     added_sys_path: str | None = None
     try:
@@ -1583,6 +1685,46 @@ def export_html(
         if kind == "text":
             return wrap_span(f'<div class="text">{_escape(props.get("body", ""))}</div>')
 
+        if kind == "code":
+            lang = str(props.get("language") or "").strip()
+            head = f'<div class="pal-code-head"><span class="pal-code-lang">{_escape(lang)}</span></div>' if lang else ""
+            return wrap_span(f'<div class="pal-code">{head}<pre><code>{_escape(props.get("body", ""))}</code></pre></div>')
+
+        if kind == "progress":
+            val = props.get("value")
+            lbl = str(props.get("label") or "")
+            pct = f"{round(float(val) * 100)}%" if isinstance(val, (int, float)) else ""
+            head = (
+                f'<div class="pal-progress-head"><span>{_escape(lbl)}</span>'
+                f'<span class="pal-progress-pct">{_escape(pct)}</span></div>'
+                if (lbl or pct)
+                else ""
+            )
+            val_attr = f' value="{float(val):.6g}"' if isinstance(val, (int, float)) else ""
+            aria = f' aria-label="{_escape(lbl)}"' if lbl else ""
+            return wrap_span(f'<div class="pal-progress">{head}<progress max="1"{val_attr}{aria}></progress></div>')
+
+        if kind == "image":
+            alt = _escape(props.get("alt") or "")
+            cap = props.get("caption")
+            cap_html = f"<figcaption>{inline(str(cap))}</figcaption>" if cap else ""
+            width = props.get("width")
+            w_attr = f' style="max-width:{int(width)}px"' if isinstance(width, int) and width > 0 else ""
+            ref = props.get("ref")
+            if isinstance(ref, str) and ref in assets_ipc:
+                raw_blob, mime = assets_ipc[ref]
+                b64 = base64.b64encode(raw_blob).decode("ascii")
+                return wrap_span(f'<figure class="pal-image"><img src="data:{_escape(mime)};base64,{b64}" alt="{alt}"{w_attr}>{cap_html}</figure>')
+            warnings.append(f"External image {eid} is omitted from the offline HTML snapshot.")
+            note = "Image externe omise dans l’export hors ligne." if french else "External image omitted in offline export."
+            return wrap_span(f'<figure class="pal-image"><div class="pal-static-widget"><span class="muted">{note}</span></div>{cap_html}</figure>')
+
+        if kind == "expander":
+            label = inline(str(props.get("label") or ""))
+            open_attr = " open" if props.get("expanded") else ""
+            inner = "".join(render_element(k) for k in kids)
+            return wrap_span(f'<details class="expander pal-expander"{open_attr}><summary><span>{label}</span></summary><div class="stack">{inner}</div></details>')
+
         if kind == "error":
             where = f'<div class="muted">line {_escape(props["line"])}</div>' if props.get("line") else ""
             trace = f"<pre>{_escape(props['trace'])}</pre>" if props.get("trace") else ""
@@ -1649,8 +1791,8 @@ def export_html(
                 french=french, searchable=props.get("searchable", True), numbers=numbers,
             ))
 
-        if kind == "table_download":
-            # There is no live Rust cursor or unlimited warehouse export in a snapshot.
+        if kind in ("table_download", "download_button"):
+            # There is no live Rust cursor or server asset endpoint in an offline snapshot.
             return wrap_span(_render_widget_snapshot("button", props, inline(str(props.get("label") or ""))))
 
         if kind == "card":

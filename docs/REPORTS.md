@@ -16,7 +16,9 @@ The new file does not inherit the old inode's extended attributes or custom acce
 
 ## Default XLSX cell-type contract
 
-A price such as `9007199254740993.07` is a text cell, not a rounded number. The table describes the file and how openpyxl reads it, not how a spreadsheet will display it. For zoned timestamps, the file includes an offset or UTC, not the time zone name. A historical offset with seconds (for example `Europe/Paris` before 1911) is written in UTC (`Z`): the instant is exact, but the calendar day can differ from local time.
+XLSX worksheets are streamed with DEFLATE compression (ZIP64 Data Descriptors), cutting file size by roughly an order of magnitude while keeping constant server memory.
+
+A price such as `9007199254740993.07` is a text cell by default, not a rounded number. The table describes the file and how openpyxl reads it, not how a spreadsheet will display it. For zoned timestamps, the file includes an offset or UTC, not the time zone name. A historical offset with seconds (for example `Europe/Paris` before 1911) is written in UTC (`Z`): the instant is exact, but the calendar day can differ from local time.
 
 | Arrow type | OOXML cell (`sheet1.xml`) | `openpyxl` `data_type` / Python type | Behavior and precision tradeoff |
 |---|---|---|---|
@@ -35,15 +37,16 @@ A price such as `9007199254740993.07` is a text cell, not a rounded number. The 
 | `Dictionary(keys, values)` | Inherits `values` cell kind | Same as `values` | The same size limits apply to encoded integers; strings (`"00123"`), decimals and dates stay text. |
 | `Binary`, `List`, `Struct` | Text (`t="inlineStr"`) | `'s'` / `str` | Formatted text (hex for binary). Prefer CSV or explicit SQL projection for large nested values. |
 
-## Working with text decimals and dates in spreadsheets
+## Working with text decimals, dates, and CSV formulas
 
 Spreadsheet sums and date groups may ignore text. Choose the appropriate representation before using the exported figures.
 
 Choose the approach that fits your workflow:
 
 1. **Keep authoritative totals in Palier.** Compute KPIs, grouped totals and reconciliation checks with `p.data(...)` or SQL measures rather than re-summing an exported sheet.
-2. **Convert explicitly on import.** In Excel or Power Query, parse ISO `YYYY-MM-DD` dates and bounded decimal columns in a typed import step while keeping wide IDs and high-precision decimals as text.
-3. **Cast bounded columns before export only when float precision is acceptable.** If a downstream workbook requires native numeric cells for bounded amounts, project that column explicitly to `Float64` in SQL or Polars before `p.table(...)` and verify rounding tolerances.
+2. **Use native Excel types when downstream sheets expect dates or sums.** Pass `excel_types="native"` on `p.download(..., format="xlsx", excel_types="native")` to write post-1900 `Date32` values as Excel serial dates (`numFmtId="14"`) and bounded `Decimal` values (`|v| < 10^15`) as numeric cells, while keeping pre-1900 dates, timestamps, and wide decimals exact as text.
+3. **Neutralize spreadsheet formulas in CSV exports when cells contain untrusted text.** By default, CSV preserves exact raw strings for round-trip data pipelines; opening an untrusted CSV directly in Excel can execute cells starting with `=`, `+`, `-`, `@`, tab or carriage return. Pass `safe_formulas=True` on `p.download(..., format="csv", safe_formulas=True)` to prefix such cells with a leading apostrophe (`'`).
+4. **Raw file downloads.** `p.download("Download", data=raw_bytes, filename="report.json", mime="application/json")` also accepts `bytes`, `str`, a zero-argument callable or a `Signal` to download arbitrary session-scoped files without mounting a table.
 
 ## Verification from a checkout
 

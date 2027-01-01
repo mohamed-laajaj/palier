@@ -289,8 +289,27 @@ class WorkerLoop:
         with self._lock:
             if self._loop is None:
                 return False
-            loop = self._loop.loop
-            loop.call_soon_threadsafe(lambda: loop.create_task(func(*args)), context=contextvars.Context())
+            driver = self._loop
+
+            def schedule() -> None:
+                driver._count += 1
+                try:
+                    task = driver.loop.create_task(func(*args))
+                except BaseException:
+                    driver._count -= 1
+                    driver._stop_if_idle()
+                    raise
+
+                def done(_: Any) -> None:
+                    driver._count -= 1
+                    driver._stop_if_idle()
+
+                task.add_done_callback(done)
+
+            try:
+                driver.loop.call_soon_threadsafe(schedule, context=contextvars.Context())
+            except RuntimeError:
+                return False
             return True
 
     def release(self) -> None:
@@ -327,7 +346,37 @@ class Broker:
         self.flights: dict[Key, _Flight] = {}
         self.entries: OrderedDict[Key, _Entry] = OrderedDict()
         self.cuts: OrderedDict[Key, tuple[float, dt.datetime]] = OrderedDict()
+        self.resident_tables: dict[str, set[object]] = {}
         self.size = 0
+
+    def claim_table(self, ref: str, scope: object) -> bool:
+        """Register a live table reference; returns True if another live session already published it."""
+        with self.lock:
+            holders = self.resident_tables.get(ref)
+            already = holders is not None and any(h is not scope for h in holders)
+            if holders is None:
+                self.resident_tables[ref] = {scope}
+            else:
+                holders.add(scope)
+            return already
+
+    def release_table(self, ref: str, scope: object) -> None:
+        if not ref:
+            return
+        with self.lock:
+            holders = self.resident_tables.get(ref)
+            if holders is not None:
+                holders.discard(scope)
+                if not holders:
+                    del self.resident_tables[ref]
+
+    def release_scope_tables(self, scope: object) -> None:
+        with self.lock:
+            for ref in [key for key, holders in self.resident_tables.items() if scope in holders]:
+                holders = self.resident_tables[ref]
+                holders.discard(scope)
+                if not holders:
+                    del self.resident_tables[ref]
 
     def snapshot_time(self, key: Key, ttl: float, *, refresh: bool) -> dt.datetime:
         # Snapshot identity must be shared *before* building the SQL parameters,
@@ -348,6 +397,9 @@ class Broker:
             for key in list(self.entries):
                 if key[: len(prefix)] == prefix:
                     self.size -= self.entries.pop(key).size
+            for key in list(self.cuts):
+                if key[: len(prefix)] == prefix:
+                    del self.cuts[key]
             # Existing readers keep their own ticket, but a pre-invalidation
             # response can no longer repopulate the cache or accept new readers.
             for key in list(self.flights):

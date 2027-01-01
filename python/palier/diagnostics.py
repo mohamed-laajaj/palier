@@ -135,10 +135,22 @@ def _kind(error: BaseException) -> str:
     return text if cause is None else f"{text} from {_printable(type(cause).__name__, 80)}"
 
 
+def _terminal_inspect() -> bool:
+    """True when --inspect is set or on a local loopback interactive developer terminal."""
+    if env_bool("PALIER_INSPECT"):
+        return True
+    if os.environ.get("_PALIER_LOCAL_TERMINAL") == "1":
+        try:
+            return bool(sys.stderr is not None and sys.stderr.isatty())
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def _detail(error: BaseException) -> str:
-    """The developer's terminal. Messages can hold application data: explicit --inspect only."""
+    """The developer's terminal. Messages stay off piped logs and browsers unless --inspect is set."""
     try:
-        if not env_bool("PALIER_INSPECT"):
+        if not _terminal_inspect():
             return ""
         # Ordinary Python adapters may translate a failed formula several
         # times. Follow only visible causes, stopping at the first stand-in:

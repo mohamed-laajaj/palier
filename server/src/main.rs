@@ -11,16 +11,22 @@ mod session;
 mod tables;
 
 use std::error::Error;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ConnectInfo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use app::{App, AuthMode, IpNet, ServerConfig};
+
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -78,10 +84,16 @@ const KNOWN_PALIER_ENV_VARS: &[&str] = &[
     "PALIER_JWKS_FILE",
     "PALIER_JWT_AUDIENCE",
     "PALIER_JWT_ISSUER",
+    "PALIER_JWT_LEEWAY_S",
     "PALIER_JWT_REQUIRE_EXP",
     "PALIER_JWT_SECRET",
     "PALIER_MAX_CONNECTIONS",
+    "PALIER_MAX_PG_SNAPSHOTS",
+    "PALIER_MAX_REMOTE_EXPORTS",
+    "PALIER_MAX_REMOTE_PAGES",
     "PALIER_MAX_SESSIONS",
+    "PALIER_MAX_SESSIONS_PER_IP",
+    "PALIER_MAX_TABLE_BYTES",
     "PALIER_METRICS_TOKEN",
     "PALIER_PREBUILT_SERVER",
     "PALIER_PROXY_SECRET",
@@ -108,6 +120,7 @@ struct StartupConfig {
     server: ServerConfig,
     worker_count: usize,
     worker_checkpoint: bool,
+    watch: bool,
 }
 
 fn parse_u64_range_strict(
@@ -233,17 +246,33 @@ fn permissive_mode_warnings(config: &ServerConfig) -> Vec<&'static str> {
              (valid until PALIER_JWT_SECRET rotates); set PALIER_JWT_REQUIRE_EXP=1 to require expiration.",
         );
     }
+    if config.auth_mode == AuthMode::Jwt
+        && config.jwks.is_none()
+        && config
+            .jwt_secret
+            .as_deref()
+            .is_some_and(|secret| secret.len() < 32)
+    {
+        warnings.push(
+            "PALIER_JWT_SECRET is shorter than 32 bytes; use a secret of at least 32 random bytes for HS256.",
+        );
+    }
     warnings
 }
 
 fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>> {
     let max_sessions = env_usize_strict("PALIER_MAX_SESSIONS", 500, 1, 100_000)?;
+    let max_sessions_per_ip = env_usize_strict("PALIER_MAX_SESSIONS_PER_IP", 0, 0, 100_000)?;
     let max_connections = env_usize_strict("PALIER_MAX_CONNECTIONS", 2048, 1, 100_000)?;
+    let max_table_bytes = env_u64_strict("PALIER_MAX_TABLE_BYTES", 0, 0)? as usize;
+    let max_remote_exports = env_usize_strict("PALIER_MAX_REMOTE_EXPORTS", 4, 1, 256)?;
+    let max_remote_pages = env_usize_strict("PALIER_MAX_REMOTE_PAGES", 8, 1, 256)?;
+    let _max_pg_snapshots = env_usize_strict("PALIER_MAX_PG_SNAPSHOTS", 16, 1, 1024)?;
     let session_ttl = Duration::from_secs(env_u64_strict("PALIER_SESSION_TTL_S", 600, 1)?);
     let ws_ping_interval = Duration::from_secs(env_u64_strict("PALIER_WS_PING_S", 20, 1)?);
     let cancel_on_disconnect = env_bool_strict("PALIER_CANCEL_ON_DISCONNECT", true)?;
     let worker_checkpoint = env_bool_strict("PALIER_WORKER_CHECKPOINT", true)?;
-    let _watch = env_bool_strict("PALIER_WATCH", true)?;
+    let watch = env_bool_strict("PALIER_WATCH", local_only)?;
     let _inspect = env_bool_strict("PALIER_INSPECT", false)?;
     let seconds = env_u64_strict("PALIER_RUN_TIMEOUT_S", 0, 0)?;
     let run_timeout = (seconds > 0).then_some(Duration::from_secs(seconds));
@@ -270,6 +299,7 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let jwt_require_exp = env_bool_strict("PALIER_JWT_REQUIRE_EXP", false)?;
+    let jwt_leeway_s = env_u64_range_strict("PALIER_JWT_LEEWAY_S", 0, 0, 300)?;
     let setting = |name| {
         std::env::var(name)
             .ok()
@@ -360,7 +390,11 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
     let server = ServerConfig {
         local_only,
         max_sessions,
+        max_sessions_per_ip,
         max_connections,
+        max_table_bytes,
+        max_remote_exports,
+        max_remote_pages,
         session_ttl,
         export_idle,
         ws_ping_interval,
@@ -372,6 +406,7 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
         jwt_issuer: setting("PALIER_JWT_ISSUER"),
         jwt_audience: setting("PALIER_JWT_AUDIENCE"),
         jwt_require_exp,
+        jwt_leeway_s,
         metrics_token: setting("PALIER_METRICS_TOKEN"),
         base_path,
         frame_ancestors,
@@ -388,6 +423,7 @@ fn load_server_config(local_only: bool) -> Result<StartupConfig, Box<dyn Error>>
         server,
         worker_count,
         worker_checkpoint,
+        watch,
     })
 }
 
@@ -419,28 +455,40 @@ fn spawn_worker(
     python: &str,
     script: &str,
     worker_checkpoint: bool,
+    watch: bool,
 ) -> std::io::Result<Child> {
     // The Rust supervisor owns the outer directory. A killed interpreter
     // cannot run TemporaryDirectory finalizers, even on a normal shutdown.
     let results = app.upload_dir().join(format!("results-{slot}"));
     std::fs::create_dir_all(&results)?;
-    Command::new(python)
-        .env("PALIER_RESULT_DIR", results)
+    let mut cmd = Command::new(python);
+    cmd.env("PALIER_RESULT_DIR", results)
         .args(["-m", "palier.worker", script])
         .env_remove("PALIER_ISOLATED_CHILD")
+        // Server authentication secrets stay in the Rust process; workers never need them.
+        .env_remove("PALIER_JWT_SECRET")
+        .env_remove("PALIER_PROXY_SECRET")
+        .env_remove("PALIER_METRICS_TOKEN")
+        .env_remove("PALIER_JWKS_FILE")
         .env("PALIER_WORKER_HELLO", "1")
         .env("PALIER_TABLE_SLICES", "1")
+        .env("PALIER_WATCH", if watch { "1" } else { "0" })
         .env(
             "PALIER_WORKER_CHECKPOINT",
             if worker_checkpoint { "1" } else { "0" },
         )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    if app.config.local_only && app.config.auth_mode == AuthMode::None {
+        cmd.env("_PALIER_LOCAL_TERMINAL", "1");
+    } else {
+        cmd.env_remove("_PALIER_LOCAL_TERMINAL");
+    }
+    cmd.spawn()
 }
 
-async fn run_worker(app: &App, slot: usize, child: &mut Child) -> std::io::Result<()> {
+async fn run_worker(app: &Arc<App>, slot: usize, child: &mut Child) -> std::io::Result<()> {
     let input = child
         .stdin
         .take()
@@ -471,6 +519,7 @@ async fn supervise(
     python: String,
     script: String,
     worker_checkpoint: bool,
+    watch: bool,
 ) {
     let min_delay = Duration::from_millis(100);
     let mut delay = min_delay;
@@ -498,7 +547,7 @@ async fn supervise(
                 return;
             }
             delay = (delay * 2).min(Duration::from_secs(10));
-            match spawn_worker(&app, slot, &python, &script, worker_checkpoint) {
+            match spawn_worker(&app, slot, &python, &script, worker_checkpoint, watch) {
                 Ok(replacement) => {
                     child = replacement;
                     break;
@@ -507,6 +556,79 @@ async fn supervise(
             }
         }
     }
+}
+
+async fn serve_http(
+    listener: TcpListener,
+    app: Arc<App>,
+    mut graceful_rx: tokio::sync::oneshot::Receiver<()>,
+) -> std::io::Result<()> {
+    let router = http::router(app.clone());
+    // Reserve extra accept headroom beyond max_connections so /health and /ready
+    // remain reachable even when all application connection slots are busy.
+    let accept_permits = Arc::new(Semaphore::new(
+        app.config.max_connections.saturating_add(256),
+    ));
+    let (active_tx, mut active_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let mut http1 = hyper::server::conn::http1::Builder::new();
+    http1
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADER_READ_TIMEOUT);
+
+    loop {
+        let accepted = tokio::select! {
+            _ = &mut graceful_rx => {
+                app.begin_drain();
+                break;
+            }
+            res = listener.accept() => res,
+        };
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::Interrupted
+                ) {
+                    continue;
+                }
+                // Back off briefly on transient fd exhaustion instead of hot-looping.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&accept_permits).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let io = TokioIo::new(stream);
+        let service = TowerToHyperService::new(
+            router
+                .clone()
+                .layer(axum::Extension(ConnectInfo(peer_addr))),
+        );
+        let mut conn_shutdown = app.shutdown_watch();
+        let conn_guard = active_tx.clone();
+        let http1_conn = http1.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _guard = conn_guard;
+            let mut conn = std::pin::pin!(http1_conn.serve_connection(io, service).with_upgrades());
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                _ = conn_shutdown.changed() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
+        });
+    }
+    drop(active_tx);
+    let _ = active_rx.recv().await;
+    Ok(())
 }
 
 async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
@@ -529,11 +651,12 @@ async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     };
     let worker_count = startup.worker_count;
     let worker_checkpoint = startup.worker_checkpoint;
+    let watch = startup.watch;
     let shutdown_grace = startup.server.shutdown_grace;
-    let app = Arc::new(App::starting(worker_count, startup.server));
+    let app = Arc::new(App::try_starting(worker_count, startup.server)?);
     let mut workers = JoinSet::new();
     for slot in 0..worker_count {
-        let child = spawn_worker(&app, slot, python, script, worker_checkpoint)?;
+        let child = spawn_worker(&app, slot, python, script, worker_checkpoint, watch)?;
         workers.spawn(supervise(
             app.clone(),
             slot,
@@ -541,6 +664,7 @@ async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             python.clone(),
             script.clone(),
             worker_checkpoint,
+            watch,
         ));
     }
 
@@ -579,17 +703,7 @@ async fn serve_main(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
     let drain_app = app.clone();
-    let mut server_task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            http::router(drain_app.clone()).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = graceful_rx.await;
-            drain_app.begin_drain();
-        })
-        .await
-    });
+    let mut server_task = tokio::spawn(serve_http(listener, drain_app, graceful_rx));
 
     let mut exit_err: Option<Box<dyn Error>> = None;
     tokio::select! {
@@ -832,5 +946,19 @@ mod tests {
             ..Default::default()
         };
         assert!(permissive_mode_warnings(&hdr_cfg).is_empty());
+
+        // Short HS256 secret (< 32 bytes) warns without exposing the secret.
+        let short_secret = "too-short-secret";
+        let short_cfg = ServerConfig {
+            local_only: false,
+            auth_mode: AuthMode::Jwt,
+            jwt_secret: Some(short_secret.into()),
+            jwt_require_exp: true,
+            ..Default::default()
+        };
+        let w_short = permissive_mode_warnings(&short_cfg);
+        assert_eq!(w_short.len(), 1);
+        assert!(w_short[0].contains("32 bytes"));
+        assert!(!w_short[0].contains(short_secret));
     }
 }

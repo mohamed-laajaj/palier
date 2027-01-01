@@ -3,13 +3,13 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::Cursor;
+use std::io::{Cursor, Write as _};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
     TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -19,6 +19,8 @@ use arrow_ord::sort::{SortOptions, sort_to_indices};
 use arrow_schema::{ArrowError, DataType};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::{take, take_record_batch};
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
@@ -249,8 +251,8 @@ impl Table {
             return Err(invalid());
         }
         let mut positions = Vec::with_capacity(bytes.len() / 4);
-        for raw in bytes.chunks_exact(4) {
-            let i = u32::from_le_bytes(raw.try_into().unwrap());
+        for raw in bytes.as_chunks::<4>().0 {
+            let i = u32::from_le_bytes(*raw);
             if i as usize >= self.batch.num_rows()
                 || positions.last().is_some_and(|last| *last >= i)
             {
@@ -372,13 +374,23 @@ impl Table {
         Ok(view)
     }
 
+    #[cfg(test)]
     pub fn export_xlsx(
         &self,
         order: Option<Order>,
         filter: &TableFilter,
     ) -> Result<TableExport, ArrowError> {
+        self.export_xlsx_with_options(order, filter, false)
+    }
+
+    pub fn export_xlsx_with_options(
+        &self,
+        order: Option<Order>,
+        filter: &TableFilter,
+        native_excel_types: bool,
+    ) -> Result<TableExport, ArrowError> {
         let mut view = self.export_view(order, filter)?;
-        view.encoder = ExportEncoder::Xlsx(XlsxWriter::new(&view)?);
+        view.encoder = ExportEncoder::Xlsx(XlsxWriter::new(&view, native_excel_types)?);
         Ok(view)
     }
 
@@ -401,6 +413,7 @@ impl Table {
             indices,
             encoder: ExportEncoder::Csv,
             csv_header: true,
+            safe_formulas: false,
             offset: 0,
             finished: false,
         })
@@ -605,6 +618,7 @@ pub struct TableExport {
     indices: Option<UInt32Array>,
     encoder: ExportEncoder,
     csv_header: bool,
+    safe_formulas: bool,
     offset: usize,
     rows: usize,
     finished: bool,
@@ -617,6 +631,11 @@ enum ExportEncoder {
 }
 
 impl TableExport {
+    pub fn with_safe_formulas(mut self, safe_formulas: bool) -> Self {
+        self.safe_formulas = safe_formulas;
+        self
+    }
+
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -676,6 +695,7 @@ impl TableExport {
 
     /// Attach the next Arrow lot to one continuous CSV or workbook. The
     /// previous lot has left the HTTP body before the worker gets a credit.
+    #[cfg(test)]
     pub fn remote_part(
         table: Table,
         previous: Option<Self>,
@@ -683,8 +703,21 @@ impl TableExport {
         total: usize,
         last: bool,
     ) -> Result<Self, ArrowError> {
+        Self::remote_part_with_options(table, previous, xlsx, total, last, false, false)
+    }
+
+    pub fn remote_part_with_options(
+        table: Table,
+        previous: Option<Self>,
+        xlsx: bool,
+        total: usize,
+        last: bool,
+        safe_formulas: bool,
+        native_excel_types: bool,
+    ) -> Result<Self, ArrowError> {
         let mut view = table.export_view(None, &TableFilter::default())?;
         view.csv_header = previous.is_none();
+        view.safe_formulas = safe_formulas;
         if xlsx {
             let mismatch = || ArrowError::InvalidArgumentError("Inconsistent XLSX stream".into());
             let mut writer = if let Some(previous) = previous {
@@ -703,7 +736,7 @@ impl TableExport {
                 XlsxWriter::validate_columns(&view, writer.start)?;
                 writer
             } else {
-                XlsxWriter::new(&view)?
+                XlsxWriter::new(&view, native_excel_types)?
             };
             let end = writer.start + view.rows;
             if total >= XLSX_MAX_ROWS || end > total || last != (end == total) {
@@ -717,12 +750,13 @@ impl TableExport {
 
     fn csv_chunk(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
+        let safe = self.safe_formulas;
         if self.offset == 0 && self.csv_header {
             for (c, field) in self.batch.schema().fields().iter().enumerate() {
                 if c > 0 {
                     out.push(b',');
                 }
-                write_csv_field(&mut out, field.name());
+                write_csv_field_opt(&mut out, field.name(), safe);
             }
             out.extend_from_slice(b"\r\n");
         }
@@ -756,7 +790,7 @@ impl TableExport {
                     if single_col && cell.is_empty() {
                         out.extend_from_slice(b"\"\"");
                     } else {
-                        write_csv_field(&mut out, &cell);
+                        write_csv_field_opt(&mut out, &cell, safe);
                     }
                 } else if single_col {
                     out.extend_from_slice(b"\"\"");
@@ -931,6 +965,9 @@ impl<'a> Decimal<'a> {
 
 fn split_predicate(raw: &str) -> (&str, &str) {
     let s = raw.trim();
+    if let Some(literal) = s.strip_prefix('~') {
+        return ("", literal);
+    }
     [">=", "<=", ">", "<", "="]
         .into_iter()
         .find_map(|op| s.strip_prefix(op).map(|v| (op, v.trim())))
@@ -1044,6 +1081,8 @@ enum ColumnReader<'a> {
     LargeUtf8(&'a LargeStringArray),
     Utf8View(&'a StringViewArray),
     Dictionary(Box<ColumnReader<'a>>, Box<ColumnReader<'a>>),
+    Date32(&'a Date32Array, ArrayFormatter<'a>),
+    DecimalText(ArrayFormatter<'a>),
     FormattedFloat(ArrayFormatter<'a>),
     FormattedText(ArrayFormatter<'a>),
     DuckTimestamp(&'a TimestampNanosecondArray, ArrayFormatter<'a>),
@@ -1098,6 +1137,20 @@ impl<'a> ColumnReader<'a> {
             }
             DataType::Float16 => match ArrayFormatter::try_new(array, options) {
                 Ok(fmt) => Self::FormattedFloat(fmt),
+                Err(e) => Self::FallbackError(format!("<format error: {e}>")),
+            },
+            DataType::Date32 => {
+                let dates = any.downcast_ref::<Date32Array>().unwrap();
+                match ArrayFormatter::try_new(array, options) {
+                    Ok(fmt) => Self::Date32(dates, fmt),
+                    Err(e) => Self::FallbackError(format!("<format error: {e}>")),
+                }
+            }
+            DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..) => match ArrayFormatter::try_new(array, options) {
+                Ok(fmt) => Self::DecimalText(fmt),
                 Err(e) => Self::FallbackError(format!("<format error: {e}>")),
             },
             _ => match ArrayFormatter::try_new(array, options) {
@@ -1173,7 +1226,9 @@ impl<'a> ColumnReader<'a> {
                     .and_then(Number::from_f64)
                     .map_or(Value::String(text), Value::Number)
             }
-            Self::FormattedText(fmt) => Value::String(fmt.value(row).to_string()),
+            Self::FormattedText(fmt) | Self::DecimalText(fmt) | Self::Date32(_, fmt) => {
+                Value::String(fmt.value(row).to_string())
+            }
             Self::DuckTimestamp(_, _) => {
                 let mut text = String::new();
                 self.write_text(row, &mut text);
@@ -1272,7 +1327,10 @@ impl<'a> ColumnReader<'a> {
                     vals.write_text(idx, buf);
                 }
             }
-            Self::FormattedFloat(fmt) | Self::FormattedText(fmt) => {
+            Self::FormattedFloat(fmt)
+            | Self::FormattedText(fmt)
+            | Self::DecimalText(fmt)
+            | Self::Date32(_, fmt) => {
                 let _ = write!(buf, "{}", fmt.value(row));
             }
             Self::DuckTimestamp(values, fmt) => match values.value(row) {
@@ -1332,6 +1390,7 @@ impl<'a> ColumnReader<'a> {
         row: usize,
         col: &str,
         excel_row: usize,
+        native_excel_types: bool,
         scratch: &mut String,
         out: &mut String,
     ) {
@@ -1464,8 +1523,33 @@ impl<'a> ColumnReader<'a> {
             }
             Self::Dictionary(keys, vals) => {
                 if let Some(idx) = keys.integer(row).and_then(|k| usize::try_from(k).ok()) {
-                    vals.write_xlsx_cell(idx, col, excel_row, scratch, out);
+                    vals.write_xlsx_cell(idx, col, excel_row, native_excel_types, scratch, out);
                 }
+            }
+            Self::Date32(dates, fmt) => {
+                let days = dates.value(row);
+                // 1900-03-01 is day -25508 from Unix epoch; avoids Excel's 1900-02-29 leap bug.
+                if native_excel_types && days >= -25_508 {
+                    let serial = i64::from(days) + 25_569;
+                    let _ = write!(out, r#"<c r="{col}{excel_row}" s="2"><v>{serial}</v></c>"#);
+                    return;
+                }
+                scratch.clear();
+                let _ = write!(scratch, "{}", fmt.value(row));
+                let _ = write!(out, r#"<c r="{col}{excel_row}" t="inlineStr"><is>"#);
+                write_xml_text_elem(out, scratch);
+                out.push_str("</is></c>");
+            }
+            Self::DecimalText(fmt) => {
+                scratch.clear();
+                let _ = write!(scratch, "{}", fmt.value(row));
+                if native_excel_types && decimal_fits_excel_number(scratch) {
+                    let _ = write!(out, r#"<c r="{col}{excel_row}"><v>{scratch}</v></c>"#);
+                    return;
+                }
+                let _ = write!(out, r#"<c r="{col}{excel_row}" t="inlineStr"><is>"#);
+                write_xml_text_elem(out, scratch);
+                out.push_str("</is></c>");
             }
             Self::FormattedFloat(fmt) => {
                 scratch.clear();
@@ -1524,6 +1608,58 @@ fn to_rows(
     Ok(rows)
 }
 
+fn decimal_fits_excel_number(s: &str) -> bool {
+    let trimmed = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let mut digits = 0usize;
+    let mut seen_nonzero = false;
+    let mut trailing_zeros = 0usize;
+    for b in trimmed.bytes() {
+        match b {
+            b'0' => {
+                if seen_nonzero {
+                    digits += 1;
+                    trailing_zeros += 1;
+                }
+            }
+            b'1'..=b'9' => {
+                seen_nonzero = true;
+                digits += 1;
+                trailing_zeros = 0;
+            }
+            b'.' => {}
+            _ => return false,
+        }
+    }
+    let significant = digits.saturating_sub(trailing_zeros);
+    significant <= 15 && s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn write_csv_field_opt(out: &mut Vec<u8>, s: &str, safe_formulas: bool) {
+    if safe_formulas && needs_formula_neutralization(s) {
+        let mut neutralized = String::with_capacity(s.len() + 1);
+        neutralized.push('\'');
+        neutralized.push_str(s);
+        write_csv_field(out, &neutralized);
+        return;
+    }
+    write_csv_field(out, s);
+}
+
+fn needs_formula_neutralization(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if matches!(first, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r') {
+        return true;
+    }
+    let trimmed = s.trim_start_matches(' ');
+    trimmed
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| matches!(b, b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r'))
+}
+
 fn write_csv_field(out: &mut Vec<u8>, s: &str) {
     let needs_quote = s.bytes().any(|b| matches!(b, b',' | b'"' | b'\n' | b'\r'));
     if !needs_quote {
@@ -1557,6 +1693,7 @@ struct XlsxWriter {
     columns: Vec<(String, usize)>,
     part: SheetPart,
     col: usize,
+    native_excel_types: bool,
 }
 
 // Measure formatted Arrow values without building an unbounded string when a
@@ -1624,6 +1761,8 @@ impl XlsxWriter {
                 | ColumnReader::LargeUtf8(_)
                 | ColumnReader::Utf8View(_)
                 | ColumnReader::FormattedText(_)
+                | ColumnReader::DecimalText(_)
+                | ColumnReader::Date32(_, _)
                 | ColumnReader::DuckTimestamp(_, _) => view.rows,
                 _ => sample,
             };
@@ -1659,7 +1798,10 @@ impl XlsxWriter {
                             start + pos + 2
                         )));
                     }
-                    ColumnReader::FormattedText(fmt) | ColumnReader::DuckTimestamp(_, fmt) => {
+                    ColumnReader::FormattedText(fmt)
+                    | ColumnReader::DecimalText(fmt)
+                    | ColumnReader::Date32(_, fmt)
+                    | ColumnReader::DuckTimestamp(_, fmt) => {
                         // Never present Arrow's display error as an exported value.
                         if write!(measured, "{}", fmt.value(row)).is_err() {
                             if measured.0 > XLSX_MAX_TEXT {
@@ -1694,11 +1836,11 @@ impl XlsxWriter {
         Ok(columns)
     }
 
-    fn new(view: &TableExport) -> Result<Self, ArrowError> {
+    fn new(view: &TableExport, native_excel_types: bool) -> Result<Self, ArrowError> {
         let columns = Self::validate_columns(view, 0)?;
         let ncols = columns.len();
         Ok(Self {
-            archive: WorksheetZip::new(),
+            archive: WorksheetZip::new(native_excel_types),
             start: 0,
             total: view.rows,
             columns,
@@ -1708,6 +1850,7 @@ impl XlsxWriter {
                 SheetPart::Widths
             },
             col: 0,
+            native_excel_types,
         })
     }
 
@@ -1793,6 +1936,7 @@ impl XlsxWriter {
                                 row,
                                 &self.columns[c].0,
                                 excel_row,
+                                self.native_excel_types,
                                 &mut cell,
                                 &mut sheet,
                             );
@@ -1925,6 +2069,32 @@ const XLSX_STYLES: &str = concat!(
     r#"</styleSheet>"#,
 );
 
+const XLSX_STYLES_NATIVE: &str = concat!(
+    r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
+    r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    r#"<fonts count="2">"#,
+    r#"<font><sz val="11"/><name val="Calibri"/></font>"#,
+    r#"<font><b/><sz val="11"/><name val="Calibri"/></font>"#,
+    r#"</fonts>"#,
+    r#"<fills count="3">"#,
+    r#"<fill><patternFill patternType="none"/></fill>"#,
+    r#"<fill><patternFill patternType="gray125"/></fill>"#,
+    r#"<fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F2"/><bgColor indexed="64"/></patternFill></fill>"#,
+    r#"</fills>"#,
+    r#"<borders count="2">"#,
+    r#"<border><left/><right/><top/><bottom/><diagonal/></border>"#,
+    r#"<border><left/><right/><top/><bottom style="thin"><color rgb="FFD9D9D9"/></bottom><diagonal/></border>"#,
+    r#"</borders>"#,
+    r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#,
+    r#"<cellXfs count="3">"#,
+    r#"<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>"#,
+    r#"<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>"#,
+    r#"<xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>"#,
+    r#"</cellXfs>"#,
+    r#"<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#,
+    r#"</styleSheet>"#,
+);
+
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
     let mut i = 0usize;
@@ -1965,21 +2135,28 @@ const XLSX_SHEET: &str = "xl/worksheets/sheet1.xml";
 struct ZipEntry {
     name: &'static str,
     crc: u32,
-    size: u64,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    method: u16,
     offset: u32,
 }
 
 impl ZipEntry {
-    // All parts are STORED (no compression). Only the final sheet has an
-    // unknown length: flag 3, ZIP64 sizes and a descriptor after the payload.
+    // Static OOXML parts are STORED; the streamed sheet uses DEFLATE (method 8)
+    // with flag 3, ZIP64 sizes, and a trailing data descriptor.
     fn header(&self, out: &mut Vec<u8>, central: bool) {
         let streamed = self.name == XLSX_SHEET;
         let version: u16 = if streamed { 45 } else { 20 };
         let flags: u16 = if streamed { 8 } else { 0 };
-        let size = if streamed {
+        let comp = if streamed {
             u32::MAX
         } else {
-            u32::try_from(self.size).expect("static OOXML part")
+            u32::try_from(self.compressed_size).expect("static OOXML part")
+        };
+        let uncomp = if streamed {
+            u32::MAX
+        } else {
+            u32::try_from(self.uncompressed_size).expect("static OOXML part")
         };
         let extra: u16 = if streamed { 20 } else { 0 };
         if central {
@@ -1990,10 +2167,11 @@ impl ZipEntry {
         }
         out.extend_from_slice(&version.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&[0, 0, 0, 0, 0x21, 0]); // STORED, time 00:00, date 1980-01-01
+        out.extend_from_slice(&self.method.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0x21, 0]); // time 00:00, date 1980-01-01
         out.extend_from_slice(&self.crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&comp.to_le_bytes());
+        out.extend_from_slice(&uncomp.to_le_bytes());
         out.extend_from_slice(&(self.name.len() as u16).to_le_bytes());
         out.extend_from_slice(&extra.to_le_bytes());
         if central {
@@ -2002,42 +2180,56 @@ impl ZipEntry {
         }
         out.extend_from_slice(self.name.as_bytes());
         if streamed {
+            // PKWARE APPNOTE 4.5.3: Original (uncompressed) size first, then compressed size.
             out.extend_from_slice(&[1, 0, 16, 0]); // ZIP64 extended information
-            out.extend_from_slice(&self.size.to_le_bytes());
-            out.extend_from_slice(&self.size.to_le_bytes());
+            out.extend_from_slice(&self.uncompressed_size.to_le_bytes());
+            out.extend_from_slice(&self.compressed_size.to_le_bytes());
         }
     }
 }
 
-/// The only retained ZIP data is a small directory for the six fixed parts.
-/// Sheet bytes are consumed once; size and CRC survive successive body polls.
+/// The only retained ZIP data is a small directory for the six fixed parts plus
+/// the streaming DEFLATE state. Sheet bytes are compressed once on the fly.
 struct WorksheetZip {
     directory: Vec<u8>,
     data_offset: u64,
     sheet_offset: u32,
     crc: u32,
     size: u64,
+    compressed_size: u64,
+    encoder: Option<DeflateEncoder<Vec<u8>>>,
+    native_excel_types: bool,
 }
 
 impl WorksheetZip {
-    fn new() -> Self {
+    fn new(native_excel_types: bool) -> Self {
         Self {
             directory: Vec::new(),
             data_offset: 0,
             sheet_offset: 0,
             crc: 0,
             size: 0,
+            compressed_size: 0,
+            encoder: Some(DeflateEncoder::new(Vec::new(), Compression::fast())),
+            native_excel_types,
         }
     }
 
     fn emit(&mut self, data: Vec<u8>, last: bool) -> Vec<u8> {
         let mut out = if self.size == 0 {
-            let mut head = Vec::with_capacity(data.len() + 8192);
-            for (name, body) in XLSX_PARTS {
+            let mut head = Vec::with_capacity(4096);
+            for (name, raw_body) in XLSX_PARTS {
+                let body = if name == "xl/styles.xml" && self.native_excel_types {
+                    XLSX_STYLES_NATIVE
+                } else {
+                    raw_body
+                };
                 let entry = ZipEntry {
                     name,
                     crc: crc32_update(0, body.as_bytes()),
-                    size: body.len() as u64,
+                    compressed_size: body.len() as u64,
+                    uncompressed_size: body.len() as u64,
+                    method: 0,
                     offset: u32::try_from(head.len()).expect("static OOXML prefix"),
                 };
                 entry.header(&mut head, false);
@@ -2048,7 +2240,9 @@ impl WorksheetZip {
             ZipEntry {
                 name: XLSX_SHEET,
                 offset: self.sheet_offset,
-                size: 0,
+                compressed_size: 0,
+                uncompressed_size: 0,
+                method: 8, // DEFLATE
                 crc: 0,
             }
             .header(&mut head, false);
@@ -2059,27 +2253,48 @@ impl WorksheetZip {
         };
         self.crc = crc32_update(self.crc, &data);
         self.size += data.len() as u64;
-        if out.is_empty() {
-            out = data;
-        } else {
-            out.extend_from_slice(&data);
+        if let Some(enc) = self.encoder.as_mut() {
+            let _ = enc.write_all(&data);
+            if !last {
+                let _ = enc.flush();
+                let chunk = std::mem::take(enc.get_mut());
+                self.compressed_size += chunk.len() as u64;
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+            }
         }
         if last {
+            if let Some(enc) = self.encoder.take()
+                && let Ok(tail) = enc.finish()
+            {
+                self.compressed_size += tail.len() as u64;
+                if out.is_empty() {
+                    out = tail;
+                } else {
+                    out.extend_from_slice(&tail);
+                }
+            }
             self.finish(&mut out);
         }
         out
     }
 
     fn finish(&mut self, out: &mut Vec<u8>) {
+        // ZIP64 Data Descriptor: CRC-32, Compressed Size, Uncompressed Size.
         out.extend_from_slice(b"PK\x07\x08");
         out.extend_from_slice(&self.crc.to_le_bytes());
+        out.extend_from_slice(&self.compressed_size.to_le_bytes());
         out.extend_from_slice(&self.size.to_le_bytes());
-        out.extend_from_slice(&self.size.to_le_bytes());
-        let cd_offset = self.data_offset + self.size + 24; // includes ZIP64 descriptor
+        let cd_offset = self.data_offset + self.compressed_size + 24; // includes ZIP64 descriptor
         ZipEntry {
             name: XLSX_SHEET,
             offset: self.sheet_offset,
-            size: self.size,
+            compressed_size: self.compressed_size,
+            uncompressed_size: self.size,
+            method: 8,
             crc: self.crc,
         }
         .header(&mut self.directory, true);
@@ -2121,6 +2336,51 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn unzip_sheet_xml(zip_bytes: &[u8]) -> String {
+        use flate2::read::DeflateDecoder;
+        use std::io::Read as _;
+
+        // Walk local file headers from byte 0 to find xl/worksheets/sheet1.xml,
+        // verify DEFLATE method (8), and inflate up to the ZIP64 data descriptor.
+        let mut cursor = 0usize;
+        while cursor + 30 <= zip_bytes.len() && &zip_bytes[cursor..cursor + 4] == b"PK\x03\x04" {
+            let method = u16::from_le_bytes([zip_bytes[cursor + 8], zip_bytes[cursor + 9]]);
+            let comp_u32 =
+                u32::from_le_bytes(zip_bytes[cursor + 18..cursor + 22].try_into().unwrap());
+            let name_len =
+                u16::from_le_bytes([zip_bytes[cursor + 26], zip_bytes[cursor + 27]]) as usize;
+            let extra_len =
+                u16::from_le_bytes([zip_bytes[cursor + 28], zip_bytes[cursor + 29]]) as usize;
+            let name_start = cursor + 30;
+            let name = std::str::from_utf8(&zip_bytes[name_start..name_start + name_len]).unwrap();
+            let data_start = name_start + name_len + extra_len;
+            if name == XLSX_SHEET {
+                assert_eq!(method, 8, "sheet1.xml must be DEFLATE-compressed");
+                let dd_pos = zip_bytes[data_start..]
+                    .windows(4)
+                    .position(|w| w == b"PK\x07\x08")
+                    .expect("ZIP64 data descriptor present")
+                    + data_start;
+                let compressed = &zip_bytes[data_start..dd_pos];
+                let dd_crc =
+                    u32::from_le_bytes(zip_bytes[dd_pos + 4..dd_pos + 8].try_into().unwrap());
+                let dd_comp =
+                    u64::from_le_bytes(zip_bytes[dd_pos + 8..dd_pos + 16].try_into().unwrap());
+                let dd_uncomp =
+                    u64::from_le_bytes(zip_bytes[dd_pos + 16..dd_pos + 24].try_into().unwrap());
+                assert_eq!(dd_comp, compressed.len() as u64);
+                let mut decoder = DeflateDecoder::new(compressed);
+                let mut xml = Vec::new();
+                decoder.read_to_end(&mut xml).expect("valid DEFLATE stream");
+                assert_eq!(dd_uncomp, xml.len() as u64);
+                assert_eq!(dd_crc, crc32_update(0, &xml));
+                return String::from_utf8(xml).expect("valid UTF-8 sheet XML");
+            }
+            cursor = data_start + comp_u32 as usize;
+        }
+        panic!("sheet1.xml local header not found in ZIP");
+    }
 
     fn to_table(batch: RecordBatch) -> Table {
         let mut bytes = Vec::new();
@@ -2574,7 +2834,7 @@ mod tests {
             .unwrap()
             .collect_bytes()
             .unwrap();
-        let xml = String::from_utf8_lossy(&bytes);
+        let xml = unzip_sheet_xml(&bytes);
         assert!(xml.contains(r#"<c r="B4" t="inlineStr"><is><t>-9223372036854775808</t>"#));
         assert!(xml.contains(r#"<c r="C3" t="inlineStr"><is><t>18446744073709551615</t>"#));
     }
@@ -2785,7 +3045,7 @@ mod tests {
         }
         assert!(export.next_chunk().unwrap().is_empty());
         assert!(chunks >= 8);
-        let text = String::from_utf8_lossy(&output);
+        let text = unzip_sheet_xml(&output);
         assert_eq!(text.matches(r#"<row r="2">"#).count(), 1);
         assert_eq!(text.matches("&quot;").count(), 8 * XLSX_MAX_TEXT);
         assert_eq!(text.matches("</worksheet>").count(), 1);
@@ -2805,7 +3065,7 @@ mod tests {
         let mut bytes = export.next_chunk().unwrap();
         assert!(!export.finished());
         bytes.extend(export.collect_bytes().unwrap());
-        let text = String::from_utf8_lossy(&bytes);
+        let text = unzip_sheet_xml(&bytes);
         assert_eq!(text.matches(r#"s="1" t="inlineStr""#).count(), 100);
         assert!(text.contains(r#"<dimension ref="A1:CV1"/>"#));
         assert!(text.contains("</sheetData></worksheet>"));
@@ -2860,16 +3120,18 @@ mod tests {
     fn xlsx_zip64_uses_the_absolute_directory_offset_and_incremental_crc() {
         let crc = crc32_update(crc32_update(0, b"1234"), b"56789");
         assert_eq!(crc, 0xcbf4_3926);
-        let mut zip = WorksheetZip::new();
+        let mut zip = WorksheetZip::new(false);
         let _prefix = zip.emit(b"start".to_vec(), false);
         // Simulate the byte counter after crossing the ZIP32 boundary, without
         // allocating or hashing a multi-GiB file in this unit test.
-        zip.size = u64::from(u32::MAX) + 37;
-        let offset = zip.data_offset + zip.size + 24;
+        zip.compressed_size = u64::from(u32::MAX) + 37;
+        zip.size = u64::from(u32::MAX) + 100;
+        let offset = zip.data_offset + zip.compressed_size + 24;
         let mut tail = Vec::new();
         zip.finish(&mut tail);
         assert_eq!(&tail[0..4], b"PK\x07\x08");
-        assert_eq!(&tail[8..16], &zip.size.to_le_bytes());
+        assert_eq!(&tail[8..16], &zip.compressed_size.to_le_bytes());
+        assert_eq!(&tail[16..24], &zip.size.to_le_bytes());
         let record = tail.len() - 22 - 20 - 56;
         assert_eq!(&tail[record..record + 4], b"PK\x06\x06");
         assert_eq!(&tail[record + 48..record + 56], &offset.to_le_bytes());
@@ -2923,11 +3185,12 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("xl/worksheets/sheet1.xml"));
         assert!(text.contains("xl/styles.xml"));
-        assert!(text.contains(r#"state="frozen""#));
-        assert!(text.contains("A &amp; B &lt;1&gt;"));
-        assert!(text.contains(r#"<c r="B2"><v>42.5</v></c>"#));
-        assert!(text.contains(r#"<c r="C2" t="b"><v>1</v></c>"#));
-        assert!(text.contains(r#"<c r="C3" t="b"><v>0</v></c>"#));
+        let sheet = unzip_sheet_xml(&bytes);
+        assert!(sheet.contains(r#"state="frozen""#));
+        assert!(sheet.contains("A &amp; B &lt;1&gt;"));
+        assert!(sheet.contains(r#"<c r="B2"><v>42.5</v></c>"#));
+        assert!(sheet.contains(r#"<c r="C2" t="b"><v>1</v></c>"#));
+        assert!(sheet.contains(r#"<c r="C3" t="b"><v>0</v></c>"#));
         assert_eq!(xlsx_col_name(0), "A");
         assert_eq!(xlsx_col_name(25), "Z");
         assert_eq!(xlsx_col_name(26), "AA");
@@ -3170,5 +3433,64 @@ mod tests {
         assert!(view_table.logical_bytes() < expected_view_logical * 2);
         assert!(view_table.approx_bytes() >= view_table.logical_bytes());
         assert!(view_table.approx_bytes() < expected_view_logical * 2);
+    }
+
+    #[test]
+    fn tilde_escape_matches_literal_operator_prefixes() {
+        assert_eq!(split_predicate("~>=10"), ("", ">=10"));
+        assert_eq!(split_predicate("~~abc"), ("", "~abc"));
+        assert_eq!(split_predicate(">=10"), (">=", "10"));
+        let vals = Arc::new(StringArray::from(vec![">=10", "20", "~abc"])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("code", vals)]).unwrap();
+        let table = to_table(batch);
+        let filter = TableFilter {
+            query: None,
+            column_filters: vec![(0, "~>=10".into())],
+        };
+        let page = table.page_filtered(0, 10, None, &filter).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.rows[0][0], ">=10");
+    }
+
+    #[test]
+    fn csv_safe_formulas_and_xlsx_native_excel_types() {
+        let formulas = Arc::new(StringArray::from(vec![
+            "=1+1", "+cmd", "-2+3", "@SUM(A1)", "\t=x", "plain",
+        ])) as ArrayRef;
+        let dates = Arc::new(Date32Array::from(vec![
+            Some(20_587),  // 2026-05-14
+            Some(-43_664), // 1850-06-15
+            Some(0),       // 1970-01-01
+            None,
+            Some(20_587),
+            Some(20_587),
+        ])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("f", formulas), ("d", dates)]).unwrap();
+        let table = to_table(batch);
+
+        let safe_csv = String::from_utf8(
+            table
+                .export_csv(None, &TableFilter::default())
+                .unwrap()
+                .with_safe_formulas(true)
+                .collect_bytes()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(safe_csv.contains("'=1+1"));
+        assert!(safe_csv.contains("'+cmd"));
+        assert!(safe_csv.contains("'-2+3"));
+        assert!(safe_csv.contains("'@SUM(A1)"));
+        assert!(safe_csv.contains("'\t=x"));
+        assert!(safe_csv.contains("\nplain,"));
+
+        let native_xlsx = table
+            .export_xlsx_with_options(None, &TableFilter::default(), true)
+            .unwrap()
+            .collect_bytes()
+            .unwrap();
+        let xml = unzip_sheet_xml(&native_xlsx);
+        assert!(xml.contains(r#"s="2"><v>46156</v>"#));
+        assert!(xml.contains("1850-06-15"));
     }
 }

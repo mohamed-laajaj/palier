@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from copy import copy
 from datetime import date, datetime
@@ -18,6 +18,7 @@ from struct import pack
 from time import perf_counter_ns
 from typing import Any, Generic, TypeVar, cast
 
+from ..dataset.selection import Selection, _Predicate
 from ..diagnostics import Failure, Refusal, follow, freeze_failure
 from .owner import Owner, ReactiveError, current_owner, evaluating
 
@@ -67,7 +68,7 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
     kind = type(before)
     if kind is not type(after):
         return False
-    if kind is bool or kind is int or kind is str or kind is bytes or before is None:
+    if kind is bool or kind is int or kind is str or kind is bytes or before is None or kind is _Predicate:
         return before == after
     if kind is date:
         return before == after
@@ -77,6 +78,9 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
         return a.tzinfo is b.tzinfo and a.fold == b.fold and a.replace(tzinfo=None) == b.replace(tzinfo=None)
     if kind is Decimal:
         return cast(Decimal, before).as_tuple() == cast(Decimal, after).as_tuple()
+    if kind is Selection:
+        left_sel, right_sel = cast(Selection[Any], before), cast(Selection[Any], after)
+        return left_sel.empty == right_sel.empty and _same(left_sel.keys, right_sel.keys, depth + 1, budget)
     if kind is tuple:
         left, right = cast(tuple[Any, ...], before), cast(tuple[Any, ...], after)
         if budget is None:
@@ -85,6 +89,17 @@ def _same(before: object, after: object, depth: int = 0, budget: list[int] | Non
             return False
         budget[0] -= len(left)
         return all(_same(x, y, depth + 1, budget) for x, y in zip(left, right, strict=True))
+    if kind is frozenset:
+        left_set, right_set = cast(frozenset[Any], before), cast(frozenset[Any], after)
+        if budget is None:
+            budget = [256]
+        if depth >= 8 or len(left_set) != len(right_set) or len(left_set) > budget[0]:
+            return False
+        budget[0] -= len(left_set)
+        safe = (bool, int, str, bytes, date, _Predicate, type(None))
+        if not (all(type(x) in safe for x in left_set) and all(type(y) in safe for y in right_set)):
+            return False
+        return {(type(x), x) for x in left_set} == {(type(y), y) for y in right_set}
     if kind is float:
         return pack("d", before) == pack("d", after)
     return before is after and before is _PENDING
@@ -276,52 +291,103 @@ class Derived(Signal[T]):
         super()._release()
 
     def _pull(self) -> None:
-        turn = self.owner.runtime._turn
-        if turn is not None and turn.previewing is not None:
-            if self.kind not in ("derived", "options"):
-                raise _LiveGuardRead
-            if self not in turn.undo:
-                turn.remember(self)
-                self._dirty = True
-        if not self._dirty:
+        runtime = self.owner.runtime
+        turn = runtime._turn
+        previewing = turn is not None and turn.previewing is not None
+        if not self._dirty and not previewing:
             return
-        if turn is not None:
-            turn.remember(self)
-        path = self.owner.runtime._path
-        if self in path:
-            # Do not install the back edge. Subscribe the failed read to the
-            # guards that led here so even the innermost node can recover.
-            chain = list(path)
-            cycle = chain[chain.index(self) :]
-            reader = evaluating.get()
-            if reader is not None:
-                for member in cycle:
-                    for source, version in member._inputs.items():
-                        if source not in path:
-                            reader._inputs.setdefault(source, version)
-            ids = " -> ".join(str(node.id) for node in (*cycle, self))
-            raise ReactiveError(f"Reactive dependency cycle: {ids}.")
-        path[self] = None
-        try:
-            # Validate in read order. If a branch guard changed, don't force
-            # the (possibly expensive or now invalid) abandoned branch.
-            if self.executions and not self._changed_input():
-                self.owner.runtime._tick.skipped.add(self.id)
-            else:
-                self._evaluate()
-            self._dirty = False
-        finally:
-            del path[self]
+        path = runtime._path
+        # Iterative post-order traversal over already-recorded inputs avoids
+        # RecursionError on deep derived chains while preserving exact read order.
+        frames: list[list[Any]] = []
 
-    def _changed_input(self) -> bool:
-        for source, version in self._inputs.items():
-            if source in self.owner.runtime._path:
-                # Check the live branch, not a back edge from an older tick.
-                return True
-            source._pull()
-            if source.version != version:
-                return True
-        return False
+        def enter(node: Derived[Any]) -> None:
+            if previewing:
+                if node.kind not in ("derived", "options"):
+                    raise _LiveGuardRead
+                if node not in turn.undo:  # type: ignore[union-attr]
+                    turn.remember(node)  # type: ignore[union-attr]
+                    node._dirty = True
+            if not node._dirty:
+                return
+            if turn is not None:
+                turn.remember(node)
+            if node in path:
+                # Do not install the back edge. Subscribe the failed read to the
+                # guards that led here so even the innermost node can recover.
+                chain = list(path)
+                cycle = chain[chain.index(node) :]
+                reader = evaluating.get()
+                if reader is not None:
+                    for member in cycle:
+                        for source, version in member._inputs.items():
+                            if source not in path:
+                                reader._inputs.setdefault(source, version)
+                ids = " -> ".join(str(member.id) for member in (*cycle, node))
+                raise ReactiveError(f"Reactive dependency cycle: {ids}.")
+            path[node] = None
+            if not node.executions:
+                try:
+                    node._evaluate()
+                    node._dirty = False
+                finally:
+                    del path[node]
+                return
+            frames.append([node, iter(node._inputs.items()), None])
+
+        try:
+            enter(self)
+            while frames:
+                frame = frames[-1]
+                node: Derived[Any] = frame[0]
+                it: Iterator[tuple[Signal[Any], int]] = frame[1]
+                pending: tuple[Signal[Any], int] | None = frame[2]
+                if pending is not None:
+                    frame[2] = None
+                    src, expected = pending
+                    if src.version != expected:
+                        frames.pop()
+                        try:
+                            node._evaluate()
+                            node._dirty = False
+                        finally:
+                            del path[node]
+                        continue
+                nxt = next(it, None)
+                if nxt is None:
+                    frames.pop()
+                    runtime._tick.skipped.add(node.id)
+                    node._dirty = False
+                    del path[node]
+                    continue
+                source, version = nxt
+                if source in path:
+                    # Check the live branch, not a back edge from an older tick.
+                    frames.pop()
+                    try:
+                        node._evaluate()
+                        node._dirty = False
+                    finally:
+                        del path[node]
+                    continue
+                if isinstance(source, Derived):
+                    if source._dirty or previewing:
+                        frame[2] = (source, version)
+                        enter(source)
+                        continue
+                else:
+                    source._pull()
+                if source.version != version:
+                    frames.pop()
+                    try:
+                        node._evaluate()
+                        node._dirty = False
+                    finally:
+                        del path[node]
+        finally:
+            while frames:
+                leftover: Derived[Any] = frames.pop()[0]
+                path.pop(leftover, None)
 
     def _read_stale(self) -> bool:
         return any(source._stale for source in self._inputs)

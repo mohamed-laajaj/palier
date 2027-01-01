@@ -16,7 +16,7 @@ Palier valide ses réglages d’exécution dès le démarrage dans la CLI (`pali
   - Texte non entier, flottant (pour un paramètre entier) ou valeur hors bornes : refus au démarrage.
 - **Priorité de la CLI** : les options explicites de `palier run` (`--workers`, `--run-timeout`, `--isolate-sessions`, `--cancel-grace-ms`, `--inspect`) prennent le pas sur les variables d’environnement correspondantes.
 - **Variables `PALIER_*` inconnues** : Palier émet un avertissement sur `stderr` citant **uniquement les noms** (jamais les valeurs) sans bloquer le démarrage. Les variables privées d’une application (comme une cible `dsn_env`) restent donc autorisées. Les valeurs sensibles (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, ou toute variable inconnue) ne sont jamais journalisées.
-- **Avertissements de modes permissifs** : Palier journalise au démarrage un avertissement explicite sur `stderr` (sans aucun secret ni jeton) lorsque `PALIER_AUTH_MODE=none` écoute hors boucle locale (y compris avec la commande par défaut du `Dockerfile` sur `0.0.0.0`), ou lorsque `PALIER_AUTH_MODE=jwt` utilise HS256 (`PALIER_JWT_SECRET`) sans `PALIER_JWT_REQUIRE_EXP=1`.
+- **Avertissements de modes permissifs** : Palier journalise au démarrage un avertissement explicite sur `stderr` (sans aucun secret ni jeton) lorsque `PALIER_AUTH_MODE=none` écoute hors boucle locale (y compris avec la commande par défaut du `Dockerfile` sur `0.0.0.0`), lorsque `PALIER_AUTH_MODE=jwt` utilise HS256 (`PALIER_JWT_SECRET`) sans `PALIER_JWT_REQUIRE_EXP=1`, ou si un secret HS256 fait moins de 32 octets. Les secrets d’authentification (`PALIER_JWT_SECRET`, `PALIER_PROXY_SECRET`, `PALIER_METRICS_TOKEN`, `PALIER_JWKS_FILE`) sont retirés de l’environnement des workers Python et des sessions isolées.
 
 ## Politique de délai d’exécution et d’isolation
 
@@ -53,9 +53,10 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 | `PALIER_CANCEL_GRACE_MS` | `--cancel-grace-ms` | entier `0..=60000` | `2000` | Millisecondes avant arrêt forcé d’un interpréteur isolé bloqué |
 | `PALIER_CANCEL_ON_DISCONNECT` | — | booléen | `true` | Annuler le travail en cours quand le dernier onglet se déconnecte |
 | `PALIER_WORKER_CHECKPOINT` | — | booléen | `true` (serveur) / `false` (worker autonome) | Conserver un état de reprise borné à 64 Kio en cas de redémarrage du worker |
-| `PALIER_WATCH` | — | booléen | `true` | Recharger les sessions lors d’une modification du script, de `palier.toml` ou des imports locaux |
+| `PALIER_WATCH` | — | booléen | `true` sur boucle locale, `false` sinon | Recharger les sessions lors d’une modification du script, de `palier.toml` ou des imports locaux |
 | `PALIER_INSPECT` | `--inspect` | booléen | `false` | Émettre les métadonnées d’inspection du graphe (`palier run` retire `PALIER_INSPECT` hérité et réserve `--inspect` à la boucle locale) |
 | `PALIER_RESULT_MAX_BYTES` | — | entier `>= 1` | `2147483648` (2 Gio) | Budget disque en octets par processus Python pour les résultats SQL Parquet distants |
+| `PALIER_MAX_PG_SNAPSHOTS` | — | entier `1..=1024` | `16` | Nombre maximal de transactions snapshot PostgreSQL simultanées par worker Python |
 | `PALIER_TELEMETRY_LOG` | — | chemin de fichier | absent | Chemin JSONL optionnel des durées d’exécution (droits `0600`, liens symboliques refusés) |
 
 ### Capacité serveur, HTTP et authentification
@@ -63,7 +64,11 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 | Variable | Valeurs acceptées | Défaut | Rôle |
 |---|---|---|---|
 | `PALIER_MAX_SESSIONS` | entier `1..=100000` | `500` | Nombre maximal de sessions suivies (éviction LRU des sessions détachées) |
-| `PALIER_MAX_CONNECTIONS` | entier `1..=100000` | `2048` | Nombre maximal de connexions HTTP/WebSocket simultanées |
+| `PALIER_MAX_SESSIONS_PER_IP` | entier `0..=100000` (`0` désactive) | `0` | Nombre maximal de sessions par adresse IP cliente |
+| `PALIER_MAX_CONNECTIONS` | entier `1..=100000` | `2048` | Nombre maximal de connexions HTTP/WebSocket simultanées (`/health` et `/ready` exemptés ; délai d’en-têtes 15 s) |
+| `PALIER_MAX_TABLE_BYTES` | entier `>= 0` (`0` désactive) | `0` | Budget mémoire en octets pour les tables locales en cache Rust |
+| `PALIER_MAX_REMOTE_EXPORTS` | entier `1..=256` | `4` | Nombre maximal d’exports distants en flux simultanés par instance |
+| `PALIER_MAX_REMOTE_PAGES` | entier `1..=256` | `8` | Nombre maximal de requêtes simultanées de pages distantes par instance |
 | `PALIER_SESSION_TTL_S` | entier `>= 1` | `600` | Durée en secondes avant expiration d’une session détachée |
 | `PALIER_WS_PING_S` | entier `>= 1` | `20` | Intervalle de battement WebSocket en secondes |
 | `PALIER_SHUTDOWN_GRACE_S` | entier `>= 1` | `5` | Délai en secondes partagé par les requêtes HTTP ouvertes et les commandes admises. L’arrêt des workers peut ensuite prendre autant de temps. |
@@ -79,6 +84,7 @@ Pour lever un conflit délai/isolation, choisissez l’une de ces options :
 | `PALIER_JWT_ISSUER` | chaîne | absent | Émetteur JWT (`iss`) attendu |
 | `PALIER_JWT_AUDIENCE` | chaîne | absent | Destinataire JWT (`aud`) attendu |
 | `PALIER_JWT_REQUIRE_EXP` | booléen | `false` | Exiger une revendication `exp` sur les JWT HS256 (RS256/JWKS exige toujours `exp`) |
+| `PALIER_JWT_LEEWAY_S` | entier `0..=300` | `0` | Tolérance d’horloge en secondes pour `exp` et `nbf` |
 | `PALIER_METRICS_TOKEN` | chaîne opaque (sensible) | absent | Jeton Bearer exigé sur `/metrics` lorsqu’il est défini |
 
 ### Surcharge de binaire et variables internes

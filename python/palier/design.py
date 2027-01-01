@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, ClassVar, TypeGuard
 
 from .errors import PalierError
-from .sanitize import sanitize_css
+from .sanitize import has_unsafe_css_constructs, sanitize_css, strip_css_comments
 
 PUBLIC_TOKENS: frozenset[str] = frozenset(
     {
@@ -82,13 +82,6 @@ CONTRACT_CLASSES: tuple[str, ...] = (
 )
 
 _SIDEBAR_MODES = frozenset({"side", "bar"})
-_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_UNSAFE_CSS_RE = re.compile(
-    r"(?:@import\b|expression\s*\(|javascript\s*:|vbscript\s*:|behavior\s*:|-moz-binding\s*:|</\s*style)",
-    re.IGNORECASE,
-)
-_CSS_URL_RE = re.compile(r"url\s*\(([^)]*)\)", re.IGNORECASE)
-_DATA_IMAGE_RE = re.compile(r"^data:image/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$", re.IGNORECASE)
 _TOKEN_FORBIDDEN_CHARS_RE = re.compile(r"[;{}<>\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _HEX_COLOR_RE = re.compile(r"^#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 
@@ -205,15 +198,6 @@ def _is_hex_color(value: str | None) -> TypeGuard[str]:
     return isinstance(value, str) and bool(_HEX_COLOR_RE.match(value.strip()))
 
 
-def _has_unsafe_css_url(text: str) -> bool:
-    for match in _CSS_URL_RE.finditer(text):
-        inner = match.group(1).strip().strip("\"'").strip()
-        norm = re.sub(r"[\x00-\x20\x7f]+", "", inner).lower()
-        if not (norm.startswith("#") or _DATA_IMAGE_RE.match(inner)):
-            return True
-    return False
-
-
 def _validate_token_map(mapping: dict[str, str], field_name: str) -> dict[str, str]:
     if not isinstance(mapping, dict):
         raise PalierError(f"Theme.{field_name} must be a dict mapping '--pal-*' token names to CSS values.")
@@ -227,13 +211,8 @@ def _validate_token_map(mapping: dict[str, str], field_name: str) -> dict[str, s
         if not isinstance(raw_val, str) or not raw_val.strip():
             raise PalierError(f"Design token {raw_key!r} in Theme.{field_name} must be a non-empty string.")
         val = raw_val.strip()
-        decommented = _CSS_COMMENT_RE.sub("", val)
-        if (
-            _TOKEN_FORBIDDEN_CHARS_RE.search(val)
-            or _UNSAFE_CSS_RE.search(val)
-            or _UNSAFE_CSS_RE.search(decommented)
-            or _has_unsafe_css_url(decommented)
-        ):
+        decommented = strip_css_comments(val)
+        if _TOKEN_FORBIDDEN_CHARS_RE.search(val) or has_unsafe_css_constructs(val):
             raise PalierError(f"Unsafe CSS value for design token {raw_key!r}: {raw_val!r}")
         sanitized = sanitize_css(val).strip()
         if sanitized != decommented.strip() or not sanitized:
@@ -247,9 +226,10 @@ def _validate_and_sanitize_css(raw_css: str) -> str:
         raise PalierError("Theme.css must be a string.")
     if not raw_css.strip():
         return ""
-    decommented = _CSS_COMMENT_RE.sub("", raw_css)
-    if _UNSAFE_CSS_RE.search(raw_css) or _UNSAFE_CSS_RE.search(decommented) or _has_unsafe_css_url(decommented):
-        raise PalierError("Theme.css contains forbidden CSS constructs (@import, expression(), javascript:, external url(), or </style>).")
+    if has_unsafe_css_constructs(raw_css):
+        raise PalierError(
+            "Theme.css contains forbidden CSS constructs (@import, expression(), javascript:, external url()/image-set()/src(), or </style>)."
+        )
     return sanitize_css(raw_css).strip()
 
 

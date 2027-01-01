@@ -123,12 +123,19 @@ def uv_launcher(script: Path, source: str, meta: ScriptMetadata) -> Iterator[Pat
     block = _runtime_block(next(m for m in PEP723_RE.finditer(normalized) if m["type"] == "script"))
     launcher = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", prefix=".palier-", suffix=".py",
-            dir=script.parent, delete=False,
-        ) as handle:
-            launcher = Path(handle.name)
-            handle.write(block + "\nfrom palier.cli import main\nraise SystemExit(main())\n")
+        content = block + "\nfrom palier.cli import main\nraise SystemExit(main())\n"
+        for target_dir in (script.parent, Path(tempfile.gettempdir())):
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", prefix=".palier-", suffix=".py",
+                    dir=target_dir, delete=False,
+                ) as handle:
+                    launcher = Path(handle.name)
+                    handle.write(content)
+                break
+            except OSError:
+                if target_dir != script.parent:
+                    raise
         yield launcher
     finally:
         if launcher is not None:

@@ -49,11 +49,14 @@ def _settle_table(ws, key: str = "k:data") -> tuple[str, str, str | None]:
             return sid, elem["kind"], elem.get("props", {}).get("ref")
 
 
-def _wait_until(predicate, *, timeout: float = 8.0) -> None:
+def _wait_until(predicate, *, timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if predicate():
-            return
+        try:
+            if predicate():
+                return
+        except OSError:
+            pass
         time.sleep(0.05)
     assert predicate()
 

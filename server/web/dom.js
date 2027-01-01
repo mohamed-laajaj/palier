@@ -78,7 +78,26 @@ const MD_BG_COLORS = {
   primary: "color-mix(in srgb, var(--accent, light-dark(#2f60b2, #98beff)) 14%, transparent)",
 };
 
-const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|((?<![\w])__[^_\s][^_]*?__(?![\w]))|(~~[^~]+~~)|(\*[^*\s][^*]*?\*)|((?<![\w])_[^_\s][^_]*?_(?![\w]))|(!\[[^\]]*\]\((?:\([^)\s]*\)|[^()\s])+\))|(\[[^\]]+\]\((?:\([^)\s]*\)|[^()\s])+\))|(:(?:red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(?:-background)?\[[^\]]+\])|(\$(?!\s)[^$\n]+?(?<!\s)\$)|(:[a-z0-9_+-]+:)/g;
+const MD_COLOR_START = /^:(red|orange|yellow|green|blue|violet|gray|grey|primary|rainbow)(-background)?\[/;
+const MD_SHORTCODE = /^:[a-z0-9_+-]+:/;
+const WORD_CHAR = /[A-Za-z0-9_]/;
+
+function scanDest(text, openParen) {
+  if (openParen >= text.length || text[openParen] !== "(") return -1;
+  let inner = 0;
+  for (let i = openParen + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (/\s/.test(ch)) return -1;
+    if (ch === "(") {
+      if (inner > 0) return -1;
+      inner = 1;
+    } else if (ch === ")") {
+      if (inner === 0) return i > openParen + 1 ? i : -1;
+      inner = 0;
+    }
+  }
+  return -1;
+}
 
 function safeLink(url) {
   try {
@@ -92,47 +111,146 @@ export function inline(text, images = true, depth = 0) {
   if (depth >= 12) return [text];
   const nested = value => inline(value, images, depth + 1);
   const out = [];
-  let last = 0;
-  for (const match of text.matchAll(INLINE)) {
-    out.push(text.slice(last, match.index));
-    const [token] = match;
-    if (match[1]) out.push(h("code", {}, token.slice(1, -1)));
-    else if (match[2] || match[3]) out.push(h("strong", {}, ...nested(token.slice(2, -2))));
-    else if (match[4]) out.push(h("del", {}, ...nested(token.slice(2, -2))));
-    else if (match[5] || match[6]) out.push(h("em", {}, ...nested(token.slice(1, -1))));
-    else if (match[7]) {
-      const [, alt, url] = token.match(/^!\[([^\]]*)\]\((.+)\)$/);
-      out.push(images && safeLink(url) ? h("img", { src: url, alt, class: "md-img", loading: "lazy" }) : alt);
-    } else if (match[8]) {
-      const [, label, url] = token.match(/^\[([^\]]+)\]\((.+)\)$/);
-      if (!images && !/^https?:\/\//i.test(url)) out.push(label);
-      else if (url.startsWith("#")) out.push(h("a", { href: url }, label));
-      else out.push(safeLink(url) ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, label) : label);
-    } else if (match[9]) {
-      const m = token.match(/^:([a-z]+)(-background)?\[([^\]]+)\]$/);
-      if (m) {
-        const [, cname, isBg, body] = m;
-        if (cname === "rainbow") {
-          out.push(h("span", { class: isBg ? "md-badge md-rainbow-bg" : "md-rainbow" }, ...nested(body)));
-        } else {
-          const style = isBg
-            ? { background: MD_BG_COLORS[cname], color: MD_COLORS[cname], padding: "0 4px", borderRadius: "4px" }
-            : { color: MD_COLORS[cname] };
-          out.push(h("span", { class: isBg ? "md-badge" : "md-color", style }, ...nested(body)));
-        }
-      } else {
-        out.push(token);
+  const n = text.length;
+  const noClose = new Set();
+  let plainStart = 0;
+  const flush = end => { if (end > plainStart) out.push(text.slice(plainStart, end)); };
+  const findClose = (delim, from) => {
+    if (noClose.has(delim)) return -1;
+    const pos = text.indexOf(delim, from);
+    if (pos < 0) noClose.add(delim);
+    return pos;
+  };
+  for (let i = 0; i < n; ) {
+    const ch = text[i];
+    if (ch === "`") {
+      const end = findClose("`", i + 1);
+      if (end > i + 1) {
+        flush(i);
+        out.push(h("code", {}, text.slice(i + 1, end)));
+        i = plainStart = end + 1;
+        continue;
       }
-    } else if (match[10]) {
-      out.push(h("span", { class: "md-math" }, token.slice(1, -1)));
-    } else if (match[11]) {
-      const glyph = SHORTCODES[token.slice(1, -1)];
-      out.push(glyph ?? token);
+    } else if (ch === "*") {
+      if (text[i + 1] === "*") {
+        const end = findClose("**", i + 2);
+        if (end > i + 2 && !text.slice(i + 2, end).includes("*")) {
+          flush(i);
+          out.push(h("strong", {}, ...nested(text.slice(i + 2, end))));
+          i = plainStart = end + 2;
+          continue;
+        }
+      }
+      if (i + 1 < n && text[i + 1] !== "*" && !/\s/.test(text[i + 1])) {
+        const end = findClose("*", i + 1);
+        if (end > i + 1) {
+          flush(i);
+          out.push(h("em", {}, ...nested(text.slice(i + 1, end))));
+          i = plainStart = end + 1;
+          continue;
+        }
+      }
+    } else if (ch === "_") {
+      if (i === 0 || !WORD_CHAR.test(text[i - 1])) {
+        if (text[i + 1] === "_" && i + 2 < n && text[i + 2] !== "_" && !/\s/.test(text[i + 2])) {
+          const end = findClose("__", i + 2);
+          if (end > i + 2 && !text.slice(i + 2, end).includes("_") && (end + 2 === n || !WORD_CHAR.test(text[end + 2]))) {
+            flush(i);
+            out.push(h("strong", {}, ...nested(text.slice(i + 2, end))));
+            i = plainStart = end + 2;
+            continue;
+          }
+        }
+        if (i + 1 < n && text[i + 1] !== "_" && !/\s/.test(text[i + 1])) {
+          const end = findClose("_", i + 1);
+          if (end > i + 1 && (end + 1 === n || !WORD_CHAR.test(text[end + 1]))) {
+            flush(i);
+            out.push(h("em", {}, ...nested(text.slice(i + 1, end))));
+            i = plainStart = end + 1;
+            continue;
+          }
+        }
+      }
+    } else if (ch === "~" && text[i + 1] === "~") {
+      const end = findClose("~~", i + 2);
+      if (end > i + 2 && !text.slice(i + 2, end).includes("~")) {
+        flush(i);
+        out.push(h("del", {}, ...nested(text.slice(i + 2, end))));
+        i = plainStart = end + 2;
+        continue;
+      }
+    } else if (ch === "!" && text[i + 1] === "[") {
+      const closeB = findClose("]", i + 2);
+      if (closeB >= i + 2 && text[closeB + 1] === "(") {
+        const closeP = scanDest(text, closeB + 1);
+        if (closeP > 0) {
+          flush(i);
+          const alt = text.slice(i + 2, closeB);
+          const url = text.slice(closeB + 2, closeP);
+          out.push(images && safeLink(url) ? h("img", { src: url, alt, class: "md-img", loading: "lazy" }) : alt);
+          i = plainStart = closeP + 1;
+          continue;
+        }
+      }
+    } else if (ch === "[") {
+      const closeB = findClose("]", i + 1);
+      if (closeB > i + 1 && text[closeB + 1] === "(") {
+        const closeP = scanDest(text, closeB + 1);
+        if (closeP > 0) {
+          flush(i);
+          const label = text.slice(i + 1, closeB);
+          const url = text.slice(closeB + 2, closeP);
+          if (!images && !/^https?:\/\//i.test(url)) out.push(label);
+          else if (url.startsWith("#")) out.push(h("a", { href: url }, label));
+          else out.push(safeLink(url) ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, label) : label);
+          i = plainStart = closeP + 1;
+          continue;
+        }
+      }
+    } else if (ch === ":") {
+      const tail = text.slice(i);
+      const cm = MD_COLOR_START.exec(tail);
+      if (cm) {
+        const bodyStart = i + cm[0].length;
+        const closeB = findClose("]", bodyStart);
+        if (closeB > bodyStart) {
+          flush(i);
+          const [, cname, isBg] = cm;
+          const body = text.slice(bodyStart, closeB);
+          if (cname === "rainbow") {
+            out.push(h("span", { class: isBg ? "md-badge md-rainbow-bg" : "md-rainbow" }, ...nested(body)));
+          } else {
+            const style = isBg
+              ? { background: MD_BG_COLORS[cname], color: MD_COLORS[cname], padding: "0 4px", borderRadius: "4px" }
+              : { color: MD_COLORS[cname] };
+            out.push(h("span", { class: isBg ? "md-badge" : "md-color", style }, ...nested(body)));
+          }
+          i = plainStart = closeB + 1;
+          continue;
+        }
+      }
+      const sm = MD_SHORTCODE.exec(tail);
+      if (sm) {
+        flush(i);
+        const token = sm[0];
+        const glyph = SHORTCODES[token.slice(1, -1)];
+        out.push(glyph ?? token);
+        i = plainStart = i + token.length;
+        continue;
+      }
+    } else if (ch === "$" && i + 1 < n && !/\s/.test(text[i + 1])) {
+      const end = findClose("$", i + 1);
+      if (end > i + 1 && !text.slice(i + 1, end).includes("\n") && !/\s/.test(text[end - 1])) {
+        flush(i);
+        out.push(h("span", { class: "md-math" }, text.slice(i + 1, end)));
+        i = plainStart = end + 1;
+        continue;
+      }
     }
-    last = match.index + token.length;
+    i++;
   }
-  out.push(text.slice(last));
-  return out.filter((part) => part !== "");
+  flush(n);
+  return out;
 }
 
 export function splitTableRow(line) {
@@ -235,14 +353,26 @@ export const numberLocale = () => document.documentElement.dataset.numbers || (f
 // Keep every digit (including decimal trailing zeroes and integral values above
 // 2**53). Authored strings, dates, IDs and explicit Python formats are opaque.
 export function metricNumber({value, number_kind}, locale = numberLocale()) {
-  if (!locale || !number_kind) return value;
+  if (!locale || !number_kind || value === "—") return value;
   const euros = number_kind === "EUR";
-  const raw = euros ? value.replace(/[\u202f\u00a0 ]/g, "").replace("€", "").replace(",", ".") : value;
+  const usd = number_kind === "USD";
+  const gbp = number_kind === "GBP";
+  const pct = number_kind === "percent";
+  let raw = value;
+  if (euros) raw = value.replace(/[\u202f\u00a0 ]/g, "").replace("€", "").replace(",", ".");
+  else if (usd && value.startsWith("$")) raw = value.slice(1);
+  else if (gbp && value.startsWith("£")) raw = value.slice(1);
+  else if (pct && value.endsWith("%")) raw = value.slice(0, -1).trim();
   if (!/^-?\d+(\.\d+)?$/.test(raw)) return value;
   const [whole, fraction] = raw.split(".");
   const fr = locale === "fr-FR";
-  return whole.replace(/\B(?=(\d{3})+(?!\d))/g, fr ? "\u202f" : ",") +
-    (fraction ? (fr ? "," : ".") + fraction : "") + (euros ? "\u00a0€" : "");
+  const formatted = whole.replace(/\B(?=(\d{3})+(?!\d))/g, fr ? "\u202f" : ",") +
+    (fraction ? (fr ? "," : ".") + fraction : "");
+  if (euros) return formatted + "\u00a0€";
+  if (usd) return "$" + formatted;
+  if (gbp) return "£" + formatted;
+  if (pct) return formatted + (fr ? "\u00a0%" : "%");
+  return formatted;
 }
 
 // Match _delta_html: a following comparison or exponent is not part of the change.

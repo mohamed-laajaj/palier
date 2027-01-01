@@ -1,7 +1,7 @@
 {
   "schema": "palier-third-party-inventory/v1",
-  "cargo_toml_sha256": "f4c26ac78d2158872b39f8d3ebd47460fd631a47f76a5185d312c04019313eed",
-  "cargo_lock_sha256": "4571752d2eb13456aab541b18c3fa7cb91b93ee9245d49588a456315085bfc65",
+  "cargo_toml_sha256": "1bc3ec62b50fceed18ae4c873113761e60746d7473fea69769e422af89436cf3",
+  "cargo_lock_sha256": "314f725b770bc0dacc35ab1d57a63aebbf5852682783abfd2c309c074bde9711",
   "ofl_sha256": "1781d2806a07d91c4edf4740b88449fab7d0eadad53f7c351b94cd4d4eb8c00f",
   "bundled_assets": [
     {
@@ -21,6 +21,7 @@
   ],
   "targets": {
     "aarch64-apple-darwin": [
+      "adler2@2.0.1",
       "ahash@0.8.17",
       "arrow-array@60.3.0",
       "arrow-bit-utils@60.3.0",
@@ -46,11 +47,13 @@
       "chrono-tz@0.10.4",
       "core-foundation-sys@0.8.7",
       "cpufeatures@0.2.17",
+      "crc32fast@1.5.2",
       "crypto-common@0.1.7",
       "data-encoding@2.11.1",
       "digest@0.10.7",
       "errno@0.3.15",
       "flatbuffers@26.12.11",
+      "flate2@1.1.10",
       "form_urlencoded@1.2.3",
       "futures-core@0.3.34",
       "futures-sink@0.3.34",
@@ -83,6 +86,7 @@
       "matchit@0.8.4",
       "memchr@2.8.4",
       "mime@0.3.18",
+      "miniz_oxide@0.9.1",
       "mio@1.2.6",
       "num-bigint@0.5.1",
       "num-complex@0.4.6",
@@ -107,6 +111,7 @@
       "sha1@0.10.7",
       "sha2@0.10.9",
       "signal-hook-registry@1.4.9",
+      "simd-adler32@0.3.10",
       "siphasher@1.0.6",
       "slab@0.4.12",
       "smallvec@1.16.7",
@@ -127,6 +132,7 @@
       "zmij@1.0.23"
     ],
     "x86_64-apple-darwin": [
+      "adler2@2.0.1",
       "ahash@0.8.17",
       "arrow-array@60.3.0",
       "arrow-bit-utils@60.3.0",
@@ -152,11 +158,13 @@
       "chrono-tz@0.10.4",
       "core-foundation-sys@0.8.7",
       "cpufeatures@0.2.17",
+      "crc32fast@1.5.2",
       "crypto-common@0.1.7",
       "data-encoding@2.11.1",
       "digest@0.10.7",
       "errno@0.3.15",
       "flatbuffers@26.12.11",
+      "flate2@1.1.10",
       "form_urlencoded@1.2.3",
       "futures-core@0.3.34",
       "futures-sink@0.3.34",
@@ -189,6 +197,7 @@
       "matchit@0.8.4",
       "memchr@2.8.4",
       "mime@0.3.18",
+      "miniz_oxide@0.9.1",
       "mio@1.2.6",
       "num-bigint@0.5.1",
       "num-complex@0.4.6",
@@ -213,6 +222,7 @@
       "sha1@0.10.7",
       "sha2@0.10.9",
       "signal-hook-registry@1.4.9",
+      "simd-adler32@0.3.10",
       "siphasher@1.0.6",
       "slab@0.4.12",
       "smallvec@1.16.7",
@@ -233,6 +243,7 @@
       "zmij@1.0.23"
     ],
     "x86_64-unknown-linux-gnu": [
+      "adler2@2.0.1",
       "ahash@0.8.17",
       "arrow-array@60.3.0",
       "arrow-bit-utils@60.3.0",
@@ -257,11 +268,13 @@
       "chrono@0.4.46",
       "chrono-tz@0.10.4",
       "cpufeatures@0.2.17",
+      "crc32fast@1.5.2",
       "crypto-common@0.1.7",
       "data-encoding@2.11.1",
       "digest@0.10.7",
       "errno@0.3.15",
       "flatbuffers@26.12.11",
+      "flate2@1.1.10",
       "form_urlencoded@1.2.3",
       "futures-core@0.3.34",
       "futures-sink@0.3.34",
@@ -294,6 +307,7 @@
       "matchit@0.8.4",
       "memchr@2.8.4",
       "mime@0.3.18",
+      "miniz_oxide@0.9.1",
       "mio@1.2.6",
       "num-bigint@0.5.1",
       "num-complex@0.4.6",
@@ -318,6 +332,7 @@
       "sha1@0.10.7",
       "sha2@0.10.9",
       "signal-hook-registry@1.4.9",
+      "simd-adler32@0.3.10",
       "siphasher@1.0.6",
       "slab@0.4.12",
       "smallvec@1.16.7",
@@ -338,6 +353,7 @@
       "zmij@1.0.23"
     ],
     "aarch64-unknown-linux-gnu": [
+      "adler2@2.0.1",
       "ahash@0.8.17",
       "arrow-array@60.3.0",
       "arrow-bit-utils@60.3.0",
@@ -362,11 +378,13 @@
       "chrono@0.4.46",
       "chrono-tz@0.10.4",
       "cpufeatures@0.2.17",
+      "crc32fast@1.5.2",
       "crypto-common@0.1.7",
       "data-encoding@2.11.1",
       "digest@0.10.7",
       "errno@0.3.15",
       "flatbuffers@26.12.11",
+      "flate2@1.1.10",
       "form_urlencoded@1.2.3",
       "futures-core@0.3.34",
       "futures-sink@0.3.34",
@@ -399,6 +417,7 @@
       "matchit@0.8.4",
       "memchr@2.8.4",
       "mime@0.3.18",
+      "miniz_oxide@0.9.1",
       "mio@1.2.6",
       "num-bigint@0.5.1",
       "num-complex@0.4.6",
@@ -423,6 +442,7 @@
       "sha1@0.10.7",
       "sha2@0.10.9",
       "signal-hook-registry@1.4.9",
+      "simd-adler32@0.3.10",
       "siphasher@1.0.6",
       "slab@0.4.12",
       "smallvec@1.16.7",
@@ -443,6 +463,7 @@
       "zmij@1.0.23"
     ],
     "x86_64-unknown-linux-musl": [
+      "adler2@2.0.1",
       "ahash@0.8.17",
       "arrow-array@60.3.0",
       "arrow-bit-utils@60.3.0",
@@ -467,11 +488,13 @@
       "chrono@0.4.46",
       "chrono-tz@0.10.4",
       "cpufeatures@0.2.17",
+      "crc32fast@1.5.2",
       "crypto-common@0.1.7",
       "data-encoding@2.11.1",
       "digest@0.10.7",
       "errno@0.3.15",
       "flatbuffers@26.12.11",
+      "flate2@1.1.10",
       "form_urlencoded@1.2.3",
       "futures-core@0.3.34",
       "futures-sink@0.3.34",
@@ -504,6 +527,7 @@
       "matchit@0.8.4",
       "memchr@2.8.4",
       "mime@0.3.18",
+      "miniz_oxide@0.9.1",
       "mio@1.2.6",
       "num-bigint@0.5.1",
       "num-complex@0.4.6",
@@ -528,6 +552,7 @@
       "sha1@0.10.7",
       "sha2@0.10.9",
       "signal-hook-registry@1.4.9",
+      "simd-adler32@0.3.10",
       "siphasher@1.0.6",
       "slab@0.4.12",
       "smallvec@1.16.7",
@@ -548,6 +573,7 @@
       "zmij@1.0.23"
     ],
     "aarch64-unknown-linux-musl": [
+      "adler2@2.0.1",
       "ahash@0.8.17",
       "arrow-array@60.3.0",
       "arrow-bit-utils@60.3.0",
@@ -572,11 +598,13 @@
       "chrono@0.4.46",
       "chrono-tz@0.10.4",
       "cpufeatures@0.2.17",
+      "crc32fast@1.5.2",
       "crypto-common@0.1.7",
       "data-encoding@2.11.1",
       "digest@0.10.7",
       "errno@0.3.15",
       "flatbuffers@26.12.11",
+      "flate2@1.1.10",
       "form_urlencoded@1.2.3",
       "futures-core@0.3.34",
       "futures-sink@0.3.34",
@@ -609,6 +637,7 @@
       "matchit@0.8.4",
       "memchr@2.8.4",
       "mime@0.3.18",
+      "miniz_oxide@0.9.1",
       "mio@1.2.6",
       "num-bigint@0.5.1",
       "num-complex@0.4.6",
@@ -633,6 +662,7 @@
       "sha1@0.10.7",
       "sha2@0.10.9",
       "signal-hook-registry@1.4.9",
+      "simd-adler32@0.3.10",
       "siphasher@1.0.6",
       "slab@0.4.12",
       "smallvec@1.16.7",
@@ -653,6 +683,7 @@
       "zmij@1.0.23"
     ],
     "x86_64-pc-windows-msvc": [
+      "adler2@2.0.1",
       "ahash@0.8.17",
       "arrow-array@60.3.0",
       "arrow-bit-utils@60.3.0",
@@ -677,10 +708,12 @@
       "chrono@0.4.46",
       "chrono-tz@0.10.4",
       "cpufeatures@0.2.17",
+      "crc32fast@1.5.2",
       "crypto-common@0.1.7",
       "data-encoding@2.11.1",
       "digest@0.10.7",
       "flatbuffers@26.12.11",
+      "flate2@1.1.10",
       "form_urlencoded@1.2.3",
       "futures-core@0.3.34",
       "futures-sink@0.3.34",
@@ -711,6 +744,7 @@
       "matchit@0.8.4",
       "memchr@2.8.4",
       "mime@0.3.18",
+      "miniz_oxide@0.9.1",
       "mio@1.2.6",
       "num-bigint@0.5.1",
       "num-complex@0.4.6",
@@ -734,6 +768,7 @@
       "serde_urlencoded@0.7.1",
       "sha1@0.10.7",
       "sha2@0.10.9",
+      "simd-adler32@0.3.10",
       "siphasher@1.0.6",
       "slab@0.4.12",
       "smallvec@1.16.7",
@@ -810,6 +845,28 @@
     "zerocopy-derive@0.8.66"
   ],
   "crates": [
+    {
+      "id": "adler2@2.0.1",
+      "name": "adler2",
+      "version": "2.0.1",
+      "license": "0BSD OR MIT OR Apache-2.0",
+      "repository": "https://github.com/oyvindln/adler2",
+      "targets": [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc"
+      ],
+      "license_files": [
+        "LICENSE-0BSD",
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "notice_files": []
+    },
     {
       "id": "ahash@0.8.17",
       "name": "ahash",
@@ -1336,6 +1393,27 @@
       "notice_files": []
     },
     {
+      "id": "crc32fast@1.5.2",
+      "name": "crc32fast",
+      "version": "1.5.2",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/srijs/rust-crc32fast",
+      "targets": [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc"
+      ],
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
+      "notice_files": []
+    },
+    {
       "id": "crypto-common@0.1.7",
       "name": "crypto-common",
       "version": "0.1.7",
@@ -1433,6 +1511,27 @@
         "x86_64-pc-windows-msvc"
       ],
       "license_files": [],
+      "notice_files": []
+    },
+    {
+      "id": "flate2@1.1.10",
+      "name": "flate2",
+      "version": "1.1.10",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/rust-lang/flate2-rs",
+      "targets": [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc"
+      ],
+      "license_files": [
+        "LICENSE-APACHE",
+        "LICENSE-MIT"
+      ],
       "notice_files": []
     },
     {
@@ -2106,6 +2205,29 @@
       "notice_files": []
     },
     {
+      "id": "miniz_oxide@0.9.1",
+      "name": "miniz_oxide",
+      "version": "0.9.1",
+      "license": "MIT OR Zlib OR Apache-2.0",
+      "repository": "https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide",
+      "targets": [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc"
+      ],
+      "license_files": [
+        "LICENSE",
+        "LICENSE-APACHE.md",
+        "LICENSE-MIT.md",
+        "LICENSE-ZLIB.md"
+      ],
+      "notice_files": []
+    },
+    {
       "id": "mio@1.2.6",
       "name": "mio",
       "version": "1.2.6",
@@ -2606,6 +2728,26 @@
       "license_files": [
         "LICENSE-APACHE",
         "LICENSE-MIT"
+      ],
+      "notice_files": []
+    },
+    {
+      "id": "simd-adler32@0.3.10",
+      "name": "simd-adler32",
+      "version": "0.3.10",
+      "license": "MIT",
+      "repository": "https://github.com/mcountryman/simd-adler32",
+      "targets": [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc"
+      ],
+      "license_files": [
+        "LICENSE.md"
       ],
       "notice_files": []
     },

@@ -30,9 +30,11 @@ class Spool:
         self._recent: WeakValueDictionary[bytes, Snapshot] = WeakValueDictionary()
 
     def _release(self, directory: tempfile.TemporaryDirectory[str], size: int) -> None:
-        directory.cleanup()
-        with self.lock:
-            self.used -= size
+        try:
+            directory.cleanup()
+        finally:
+            with self.lock:
+                self.used = max(0, self.used - size)
 
     @contextmanager
     def writer(self, hint: bytes) -> Iterator[_Writer]:

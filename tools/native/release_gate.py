@@ -15,13 +15,14 @@ ROOT = Path(__file__).resolve().parents[2]
 PRECHECK_SCHEMA = "palier-release-precheck/v1"
 MANIFEST_SCHEMA = "palier-release-manifest/v1"
 PROMOTION_SCHEMA = "palier-release-promotion/v1"
-REQUIRED_RUNNERS = ("Linux", "macOS", "Windows")
+REQUIRED_RUNNERS = ("Linux", "Linux-arm64", "macOS", "Windows")
 RUNNER_EXPECTED_SLOTS = {
-    "Linux": ("manylinux", "source"),
+    "Linux": ("manylinux_x86_64", "source"),
+    "Linux-arm64": ("manylinux_aarch64",),
     "macOS": ("macosx",),
     "Windows": ("win_amd64",),
 }
-ALL_SLOTS = frozenset({"manylinux", "macosx", "win_amd64", "source"})
+ALL_SLOTS = frozenset({"manylinux_x86_64", "manylinux_aarch64", "macosx", "win_amd64", "source"})
 REQUIRED_WHEEL_CHECKS = ("minimal_install", "chat_restart", "numpy_reload", "studio")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -86,7 +87,7 @@ def _validate_positive_size(size: object, label: str) -> int:
 
 
 def classify_distribution(filename: str, version: str) -> tuple[str, str] | None:
-    """Classify one of the four publishable distributions; return None for anything else."""
+    """Classify one of the five publishable distributions; return None for anything else."""
     if not isinstance(filename, str) or not filename or filename.startswith("."):
         return None
     if "/" in filename or "\\" in filename or any(ch.isspace() for ch in filename):
@@ -94,8 +95,10 @@ def classify_distribution(filename: str, version: str) -> tuple[str, str] | None
     if filename == f"palier-{version}.tar.gz":
         return ("sdist", "source")
     escaped = re.escape(version)
-    if re.fullmatch(rf"palier-{escaped}-py3-none-manylinux[^/\\]*\.whl", filename):
-        return ("wheel", "manylinux")
+    if re.fullmatch(rf"palier-{escaped}-py3-none-manylinux[^/\\]*_x86_64\.whl", filename):
+        return ("wheel", "manylinux_x86_64")
+    if re.fullmatch(rf"palier-{escaped}-py3-none-manylinux[^/\\]*_aarch64\.whl", filename):
+        return ("wheel", "manylinux_aarch64")
     if re.fullmatch(rf"palier-{escaped}-py3-none-macosx_[^/\\]*\.whl", filename):
         return ("wheel", "macosx")
     if filename == f"palier-{version}-py3-none-win_amd64.whl":
@@ -416,9 +419,13 @@ def record_manifest(
 
 
 def compute_bundle_seal(records: list[dict], *, prefix: str = "dist/") -> str:
-    """Derive the canonical bundle SHA-256 seal solely from the 4 approved distribution records."""
-    if not isinstance(records, list) or len(records) != 4:
-        raise ReleaseGateError(f"Expected 4 distribution records for bundle seal, got {len(records) if isinstance(records, list) else type(records).__name__}.")
+    """Derive the canonical bundle SHA-256 seal solely from the 5 approved distribution records."""
+    expected_count = len(ALL_SLOTS)
+    if not isinstance(records, list) or len(records) != expected_count:
+        raise ReleaseGateError(
+            f"Expected {expected_count} distribution records for bundle seal, got "
+            f"{len(records) if isinstance(records, list) else type(records).__name__}."
+        )
     seen_slots: set[str] = set()
     seen_names: set[str] = set()
     lines: list[tuple[bytes, str]] = []
@@ -607,9 +614,9 @@ def verify_and_promote(
             f"Refusing promotion: unexpected file(s) in manifests directory: {manifest_intruders}."
         )
 
-    if seen_slots != ALL_SLOTS or len(expected_by_name) != 4:
+    if seen_slots != ALL_SLOTS or len(expected_by_name) != len(ALL_SLOTS):
         raise ReleaseGateError(
-            f"Expected exactly 4 release distributions ({sorted(ALL_SLOTS)}), got {sorted(seen_slots)}."
+            f"Expected exactly {len(ALL_SLOTS)} release distributions ({sorted(ALL_SLOTS)}), got {sorted(seen_slots)}."
         )
 
     # Scan staged_dir strictly: reject subdirectories, symlinks, intruders, or missing distributions.
@@ -785,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.seal_out.parent.mkdir(parents=True, exist_ok=True)
                 args.seal_out.write_text(summary["bundle_digest"] + "\n", encoding="utf-8", newline="\n")
             mode = "dry-run" if args.dry_run else str(args.out)
-            print(f"OK: verified 4 distributions for {summary['tag']} ({args.sha[:12]}) -> {mode}")
+            print(f"OK: verified {len(ALL_SLOTS)} distributions for {summary['tag']} ({args.sha[:12]}) -> {mode}")
     except ReleaseGateError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

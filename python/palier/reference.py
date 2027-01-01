@@ -21,7 +21,7 @@ Use @p.view for structure. Declare its guards outside; pass local signals to lea
 Use with p.sidebar: (no parentheses), with p.grid(2):, with p.card("Title"):; span is in grid columns.
 Use with p.filters("Title") as f: and optionally with f.more("More", summary=signal): inside it.
 Use with p.metrics(): to group KPIs and with p.analysis(): for related charts. Children need no spans.
-p.grid(3, min_width=260) fits up to three cells per row without spans. Use p.badge for a short status, p.callout for a message.
+p.grid(3, min_width=260) fits up to three cells per row without spans. Use p.badge for a short status, p.callout for a message, p.code/p.progress/p.image/p.expander for content, p.input(..., secret=True) for masked secrets.
 a,b=p.tabs(["A","B"]); use with a: / with b:. For lazy=True use @a / @b on render functions; keep_alive=True suspends hidden panels.
 Declare shared state above p.navigation({"Sales":sales,"Orders":orders},keep_alive=False) at root. Optional labels={"Orders":"Commandes"} leaves p.page_link("Orders") and --param page=Orders unchanged.
 Use distinct keys for mounted controls. p.select expects a list, signal or zero-argument options function.
@@ -40,8 +40,8 @@ Use p.line(..., color="period", reference="prior") for a dashed comparison. p.me
 A metric with bind=state and key="revenue" sets the string state to "revenue" on activation. Otherwise it is read-only.
 Use palier theme app.py to preview and save a project brand; palier theme alone stays offline. Page theme and locale override [ui] in palier.toml. p.locale() defaults to 'en'; set locale='fr' for French.
 Direct d.where(city=chart.selection) filters show their scope on tables, charts and measures. No extra widget is needed.
-Use agg="count" with y omitted to count categories. order="value" sorts bars descending, nulls last.
-A selectable table requires a unique row_key. p.download(data=t.filtered,...) uses its live sorted/search view.
+Use agg="count" with y omitted to count categories. order="value" sorts bars descending; order="data" preserves input order on local Dataset (line/area preserve string category order by default).
+A selectable table requires a unique row_key. p.download(data=t.filtered,...) uses its live sorted/search view (safe_formulas=True, excel_types="native"); or pass raw bytes/str/callable/signal with filename= and mime=.
 p.table: highlight=bar previews a local horizontal bar's x selection. remember_columns="app.table" stores hidden column names, never row values.
 SQL: install palier[duckdb], palier[postgres] or palier[bigquery]. Use p.data(p.sql.duckdb(...)) or a name from palier.toml [warehouses.name] (driver, table); [sources] maps names to local files.
 SQL cache keywords: scope="session"|"user"|"global", ttl=0, swr=0 (seconds or "5m"). SQL d.refresh() invalidates.
@@ -191,7 +191,7 @@ def guide(machine: bool = False) -> str:
     signatures: list[str] = []
     for name, fn in functions.items():
         entry = name + _signature(fn)
-        if signatures and len(signatures[-1]) + 4 + len(entry) <= 155:
+        if signatures and len(signatures[-1]) + 4 + len(entry) <= 172:
             signatures[-1] += "    " + entry
         else:
             signatures.append(entry)

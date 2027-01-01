@@ -36,10 +36,16 @@ KNOWN_ENV_VARS: frozenset[str] = frozenset({
     "PALIER_JWKS_FILE",
     "PALIER_JWT_AUDIENCE",
     "PALIER_JWT_ISSUER",
+    "PALIER_JWT_LEEWAY_S",
     "PALIER_JWT_REQUIRE_EXP",
     "PALIER_JWT_SECRET",
     "PALIER_MAX_CONNECTIONS",
+    "PALIER_MAX_PG_SNAPSHOTS",
+    "PALIER_MAX_REMOTE_EXPORTS",
+    "PALIER_MAX_REMOTE_PAGES",
     "PALIER_MAX_SESSIONS",
+    "PALIER_MAX_SESSIONS_PER_IP",
+    "PALIER_MAX_TABLE_BYTES",
     "PALIER_METRICS_TOKEN",
     "PALIER_PREBUILT_SERVER",
     "PALIER_PROXY_SECRET",
@@ -217,6 +223,7 @@ def validate_worker_env(environ: Mapping[str, str] | None = None) -> bool:
         minimum=1,
         environ=env,
     )
+    env_int("PALIER_MAX_PG_SNAPSHOTS", default=16, minimum=1, maximum=1024, environ=env)
     return isolated
 
 
@@ -230,7 +237,11 @@ def validate_runtime_env(environ: Mapping[str, str] | None = None) -> tuple[bool
     env = _env_map(environ)
     isolated = validate_worker_env(env)
     env_int("PALIER_MAX_SESSIONS", default=500, minimum=1, maximum=100_000, environ=env)
+    env_int("PALIER_MAX_SESSIONS_PER_IP", default=0, minimum=0, maximum=100_000, environ=env)
     env_int("PALIER_MAX_CONNECTIONS", default=2048, minimum=1, maximum=100_000, environ=env)
+    env_int("PALIER_MAX_TABLE_BYTES", default=0, minimum=0, environ=env)
+    env_int("PALIER_MAX_REMOTE_EXPORTS", default=4, minimum=1, maximum=256, environ=env)
+    env_int("PALIER_MAX_REMOTE_PAGES", default=8, minimum=1, maximum=256, environ=env)
     env_int("PALIER_SESSION_TTL_S", default=600, minimum=1, environ=env)
     env_int("PALIER_WS_PING_S", default=20, minimum=1, environ=env)
     env_int("PALIER_SHUTDOWN_GRACE_S", default=5, minimum=1, environ=env)
@@ -239,6 +250,7 @@ def validate_runtime_env(environ: Mapping[str, str] | None = None) -> tuple[bool
     env_float("PALIER_RATE_LIMIT_RPS", default=0.0, minimum=0.0, environ=env)
     env_bool("PALIER_CANCEL_ON_DISCONNECT", default=True, environ=env)
     env_bool("PALIER_JWT_REQUIRE_EXP", default=False, environ=env)
+    env_int("PALIER_JWT_LEEWAY_S", default=0, minimum=0, maximum=300, environ=env)
     raw_auth = env.get("PALIER_AUTH_MODE", "").strip().lower()
     if raw_auth not in ("", "none", "headers", "jwt"):
         raise ValueError(

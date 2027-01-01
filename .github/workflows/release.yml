@@ -21,7 +21,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        include:
+          - os: ubuntu-24.04
+            target: Linux
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: Linux-arm64
+            arch: aarch64
+          - os: macos-15
+            target: macOS
+            arch: arm64
+          - os: windows-2022
+            target: Windows
+            arch: amd64
     steps:
       - uses: actions/checkout@v6
         with:
@@ -40,13 +52,15 @@ jobs:
         run: python tools/native/build_wheel.py
       - name: Build and audit manylinux wheel
         if: runner.os == 'Linux'
+        env:
+          LINUX_ARCH: ${{ matrix.arch }}
         run: |
-          docker run --rm -i -v "$PWD:/project" -w /project \
-            quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail <<'SCRIPT'
+          docker run --rm -i -e LINUX_ARCH -v "$PWD:/project" -w /project \
+            "quay.io/pypa/manylinux_2_28_${LINUX_ARCH}" bash -euo pipefail <<'SCRIPT'
           export PATH="/opt/python/cp312-cp312/bin:$HOME/.cargo/bin:$PATH"
           curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.95.0
           python -m pip install uv
-          export AUDITWHEEL_PLAT=manylinux_2_28_x86_64
+          export AUDITWHEEL_PLAT="manylinux_2_28_${LINUX_ARCH}"
           python tools/native/build_wheel.py
           auditwheel show dist/*.whl
           auditwheel repair --plat "$AUDITWHEEL_PLAT" -w repaired dist/*.whl
@@ -56,21 +70,24 @@ jobs:
           SCRIPT
       - name: Check final distributions and record same-SHA manifest
         shell: bash
+        env:
+          PALIER_TARGET_RUNNER: ${{ matrix.target }}
         run: |
           set -euo pipefail
+          target_runner="${PALIER_TARGET_RUNNER:-$RUNNER_OS}"
           meta_dir="${RUNNER_TEMP}/release-meta"
           mkdir -p "$meta_dir"
           python tools/native/release_gate.py snapshot \
             --dist dist \
-            --runner-os "$RUNNER_OS" \
+            --runner-os "$target_runner" \
             --sha "$GITHUB_SHA" \
             --tag "$GITHUB_REF_NAME" \
-            --out "${meta_dir}/precheck-${RUNNER_OS}.json"
+            --out "${meta_dir}/precheck-${target_runner}.json"
           python -m pip install twine "websockets>=14"
           python -m twine check --strict dist/*.whl dist/*.tar.gz
           python tools/native/third_party_notices.py --check-wheel dist/*.whl
-          options=(--report "${meta_dir}/wheel-check-${RUNNER_OS}.json")
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
+          options=(--report "${meta_dir}/wheel-check-${target_runner}.json")
+          if [[ "$target_runner" == "Linux" ]]; then
             python -m pip install playwright
             python -m playwright install --with-deps chromium
             options+=(--browser)
@@ -78,30 +95,30 @@ jobs:
           python tools/native/check_wheel.py dist/*.whl "${options[@]}"
           python tools/native/release_gate.py record \
             --dist dist \
-            --runner-os "$RUNNER_OS" \
+            --runner-os "$target_runner" \
             --sha "$GITHUB_SHA" \
             --tag "$GITHUB_REF_NAME" \
-            --precheck "${meta_dir}/precheck-${RUNNER_OS}.json" \
-            --wheel-report "${meta_dir}/wheel-check-${RUNNER_OS}.json" \
-            --out "${meta_dir}/manifest-${RUNNER_OS}.json"
+            --precheck "${meta_dir}/precheck-${target_runner}.json" \
+            --wheel-report "${meta_dir}/wheel-check-${target_runner}.json" \
+            --out "${meta_dir}/manifest-${target_runner}.json"
       - uses: actions/upload-artifact@v6
         with:
-          name: release-wheel-${{ runner.os }}
+          name: release-wheel-${{ matrix.target }}
           path: dist/*.whl
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
-        if: runner.os == 'Linux'
+        if: matrix.target == 'Linux'
         with:
           name: release-source
           path: dist/*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
-          name: release-manifest-${{ runner.os }}
+          name: release-manifest-${{ matrix.target }}
           path: |
-            ${{ runner.temp }}/release-meta/precheck-${{ runner.os }}.json
-            ${{ runner.temp }}/release-meta/manifest-${{ runner.os }}.json
-            ${{ runner.temp }}/release-meta/wheel-check-${{ runner.os }}.json
+            ${{ runner.temp }}/release-meta/precheck-${{ matrix.target }}.json
+            ${{ runner.temp }}/release-meta/manifest-${{ matrix.target }}.json
+            ${{ runner.temp }}/release-meta/wheel-check-${{ matrix.target }}.json
           if-no-files-found: error
 
   stage:
@@ -177,12 +194,13 @@ jobs:
           re_sha256='^[0-9a-f]{64}$'
           [[ "$EXPECTED" =~ $re_sha256 ]]
           files=(dist/*)
-          linux=(dist/palier-*-py3-none-manylinux*.whl)
+          linux_x64=(dist/palier-*-py3-none-manylinux*_x86_64.whl)
+          linux_arm64=(dist/palier-*-py3-none-manylinux*_aarch64.whl)
           mac=(dist/palier-*-py3-none-macosx_*.whl)
           win=(dist/palier-*-py3-none-win_amd64.whl)
           source=(dist/palier-*.tar.gz)
-          test "${#files[@]}" -eq 4
-          for count in "${#linux[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
+          test "${#files[@]}" -eq 5
+          for count in "${#linux_x64[@]}" "${#linux_arm64[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
             test "$count" -eq 1
           done
           for f in "${files[@]}"; do
@@ -222,12 +240,13 @@ jobs:
           re_sha256='^[0-9a-f]{64}$'
           [[ "$EXPECTED" =~ $re_sha256 ]]
           files=(dist/*)
-          linux=(dist/palier-*-py3-none-manylinux*.whl)
+          linux_x64=(dist/palier-*-py3-none-manylinux*_x86_64.whl)
+          linux_arm64=(dist/palier-*-py3-none-manylinux*_aarch64.whl)
           mac=(dist/palier-*-py3-none-macosx_*.whl)
           win=(dist/palier-*-py3-none-win_amd64.whl)
           source=(dist/palier-*.tar.gz)
-          test "${#files[@]}" -eq 4
-          for count in "${#linux[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
+          test "${#files[@]}" -eq 5
+          for count in "${#linux_x64[@]}" "${#linux_arm64[@]}" "${#mac[@]}" "${#win[@]}" "${#source[@]}"; do
             test "$count" -eq 1
           done
           for f in "${files[@]}"; do

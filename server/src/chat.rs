@@ -191,7 +191,10 @@ impl Turn {
     fn new(e: &Value) -> Option<Self> {
         let run = field(e, "run", 64)?;
         let turn = field(e, "turn", 64)?;
-        let question = field(e, "question", 8192)?;
+        let question = sanitize_text(field(e, "question", 8192)?, true);
+        if question.is_empty() {
+            return None;
+        }
         let intent = e["intent"].as_str().unwrap_or_default();
         if intent.len() > 384 {
             return None;
@@ -203,14 +206,14 @@ impl Turn {
                 if files.len() == 4 || name.len() > 1024 {
                     return None;
                 }
-                files.push(name.to_owned());
+                files.push(sanitize_text(name, false));
             }
         }
         Some(Self {
             turn: turn.into(),
             run: run.into(),
             intent: intent.into(),
-            question: question.into(),
+            question,
             files,
             parts: vec![],
             status: "running".into(),
@@ -273,7 +276,7 @@ impl Turn {
                     block: block.into(),
                     after_seq: seq,
                     frozen: true,
-                    summary: summary.into(),
+                    summary: sanitize_text(summary, true),
                 });
             } else {
                 let card = Card::read(part)?;
@@ -359,10 +362,26 @@ fn field<'a>(event: &'a Value, key: &str, max: usize) -> Option<&'a str> {
         .filter(|s| !s.is_empty() && s.len() <= max)
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn sanitize_text(text: &str, allow_newlines: bool) -> String {
+    text.chars()
+        .filter(|&c| {
+            !is_bidi_control(c)
+                && (!c.is_control() || (allow_newlines && matches!(c, '\n' | '\r' | '\t')))
+        })
+        .collect()
+}
+
 fn plain(text: &str, limit: usize, optional: bool) -> Option<String> {
     (text.len() <= limit
         && (optional || !text.trim().is_empty())
-        && !text.chars().any(char::is_control))
+        && !text.chars().any(|c| c.is_control() || is_bidi_control(c)))
     .then(|| text.to_owned())
 }
 
@@ -548,7 +567,7 @@ impl Transcript {
                     }
                     current.parts.push(Part::Block {
                         block: block.into(),
-                        summary: summary.into(),
+                        summary: sanitize_text(summary, true),
                         after_seq: seq,
                         frozen: false,
                     });
@@ -592,7 +611,7 @@ impl ChatBus {
         let Some(id) = field(&event, "conversation", 64) else {
             return;
         };
-        let mut chats = self.chats.lock().unwrap();
+        let mut chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         if event["op"] == "chat_clear" {
             if chats.remove(id).is_none() {
                 return;
@@ -621,7 +640,7 @@ impl ChatBus {
     }
 
     pub fn request_stop(&self, id: &str, run: &str) -> bool {
-        let mut chats = self.chats.lock().unwrap();
+        let mut chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         let Some(turn) = chats.get_mut(id).and_then(|t| t.turns.back_mut()) else {
             return false;
         };
@@ -633,7 +652,7 @@ impl ChatBus {
     }
 
     pub fn reset(&self) {
-        let mut chats = self.chats.lock().unwrap();
+        let mut chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         if !chats.is_empty() {
             chats.clear();
             let _ = self
@@ -644,7 +663,7 @@ impl ChatBus {
 
     // Snapshot and tail are cut under the same lock, including after lag.
     pub fn subscribe(&self, initial: bool) -> (Option<Arc<str>>, broadcast::Receiver<Arc<str>>) {
-        let chats = self.chats.lock().unwrap();
+        let chats = self.chats.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = (!initial || !chats.is_empty()).then(|| {
             format!(
                 r#"{{"op":"chat_snapshot","chats":{}}}"#,

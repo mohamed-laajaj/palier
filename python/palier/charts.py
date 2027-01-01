@@ -302,13 +302,15 @@ def chart_props(
     if mark == "bar":
         xs, series = _sum_duplicates(xs, series)
     if mark != "scatter" and sort and len(xs) > 1:
-        try:
-            order = sorted(range(len(xs)), key=lambda i: (xs[i] is None, xs[i]))
-        except TypeError:
-            pass  # Incomparable categories retain their input order.
-        else:
-            xs = [xs[i] for i in order]
-            series = {k: [vs[i] for i in order] for k, vs in series.items()}
+        should_sort = sort is True or (sort == "auto" and _x_kind(xs) in ("time", "number"))
+        if should_sort:
+            try:
+                order = sorted(range(len(xs)), key=lambda i: (xs[i] is None, xs[i]))
+            except TypeError:
+                pass  # Incomparable categories retain their input order.
+            else:
+                xs = [xs[i] for i in order]
+                series = {k: [vs[i] for i in order] for k, vs in series.items()}
     breaks: set[int] = set()
     if cadence:
         if _x_kind(xs) != "time":

@@ -4,7 +4,35 @@
 
 Build a data app in Python. Palier mounts a reactive graph once per session, then updates only the outputs affected by a change. A Rust server delivers views, tables and downloads. You do not need a JavaScript build step.
 
-Save this as `app.py`:
+## Installation
+
+Use Python 3.11 or newer in a virtual environment:
+
+```sh
+python -m pip install palier
+```
+
+For local CSV, Parquet or Polars datasets (including the `sales` starter below), install the `data` extra:
+
+```sh
+python -m pip install "palier[data]"
+```
+
+Wheels for macOS (Apple silicon), Windows (x86-64), Linux (manylinux x86-64) and Linux ARM64 (manylinux aarch64) include the Rust server. To build from source instead, install Rust and run:
+
+```sh
+git clone --branch v1.3.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
+cd palier
+python -m pip install ".[data,duckdb,plotly]"
+```
+
+The base install includes Arrow. Add `data` for Polars, `duckdb` for local SQL, `postgres` or `bigquery` for the corresponding warehouse, `bigquery-storage` for optional Storage Read, and `plotly` for Plotly figures. `remote` remains an alias for the DuckDB dependencies. The import is always `import palier as p`.
+
+The [template and Plotly guide](https://github.com/mohamed-laajaj/palier/blob/main/docs/EXAMPLES.md) lists the dependencies for `palier init --template sales`, figures and Plotly Express.
+
+## First app
+
+Save this as `app.py` (or scaffold it with `palier init my_app`):
 
 ```python
 import palier as p
@@ -19,25 +47,25 @@ p.metric("Amount", total, format="EUR")
 
 Run `palier run app.py` and open the local address it prints. Move the slider to 7. The amount becomes **175.00 €** without rerunning the title or recreating the controls. Try `palier run --inspect app.py` on loopback to see which dependencies changed.
 
-## Installation
+## Use your own CSV
 
-Use Python 3.11 or newer in a virtual environment:
-
-```sh
-python -m pip install palier
-```
-
-Wheels for macOS (Apple silicon), Windows (x86-64), Linux (manylinux x86-64) and Linux ARM64 (manylinux aarch64) include the Rust server. To build from source instead, install Rust and run:
+With `palier[data]` installed, scaffold the sales starter:
 
 ```sh
-git clone --branch v1.3.0 --depth 1 https://github.com/mohamed-laajaj/palier.git
-cd palier
-python -m pip install ".[data,duckdb,plotly]"
+palier init my_sales --template sales
 ```
 
-The base install includes Arrow. Add `data` for Polars, `duckdb` for local SQL, `postgres` or `bigquery` for the corresponding warehouse, `bigquery-storage` for optional Storage Read, and `plotly` for Plotly figures. `remote` remains an alias for the DuckDB dependencies. The import is always `import palier as p`.
+Place your CSV file next to `my_sales/app.py` (for example `sales.csv` with `region,product,sales` columns), replace the sample `sales = p.data(...)` line with `sales = p.data("sales.csv")` (optionally add `p.bar(orders, x="product", y="sales", agg="sum")`), and run:
 
-The [template and Plotly guide](https://github.com/mohamed-laajaj/palier/blob/main/docs/EXAMPLES.md) lists the dependencies for `palier init --template sales`, figures and Plotly Express.
+```sh
+palier run my_sales/app.py
+```
+
+To freeze a checked HTML report for a specific filter state:
+
+```sh
+palier export html my_sales/app.py --param region=North --param product=A --strict -o report.html
+```
 
 ## Build an app
 

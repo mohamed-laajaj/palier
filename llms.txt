@@ -126,9 +126,9 @@ def details():
 ## sales
 ```python
 import palier as p
-import polars as pl
 
-sales = p.data(pl.DataFrame({"region":["A","A","B"], "product":["x","y","x"], "sales":[3,4,8]}))
+# Replace with p.data("sales.csv") to load your own CSV file.
+sales = p.data({"region": ["A", "A", "B"], "product": ["x", "y", "x"], "sales": [3, 4, 8]})
 region = p.select("Region", sales.distinct("region"), key="region")
 local = sales.where(region=region)
 product = p.select("Product", local.distinct("product"), key="product")

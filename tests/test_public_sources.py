@@ -12,6 +12,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = [
+    ROOT / "AGENTS.md",
+    ROOT / "CONTRIBUTING.md",
     ROOT / "README.md",
     ROOT / "CHANGELOG.md",
     ROOT / "brand/README.md",

@@ -35,6 +35,15 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: python -m pip install -e ".[dev,postgres,bigquery,plotly]" ruff mypy
+      - run: python tools/check_version_bump.py
+      - name: Guard against accidental version bumps
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          python tools/check_version_bump.py --base FETCH_HEAD --head-ref "$HEAD_REF"
       - run: ruff check python tests tools
       - run: mypy python/palier
       - run: cargo fmt --manifest-path server/Cargo.toml --check

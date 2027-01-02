@@ -388,10 +388,53 @@ def test_bigquery_destination_reuse_exact_types_policy_cut_and_credits(
             config.query_parameters[0].value == "1'"
             and config.maximum_bytes_billed == 2000
         )
+        # Clients are pooled and reused across queries, pages, exports and transforms
+        # (2 concurrent mount queries on location=None + 1 reused client on resolved location='EU').
+        assert len(state.clients) <= 3
+        from palier.dataset.sql import close_bigquery_pools
+
+        close_bigquery_pools()
         assert all(c in state.closed for c in state.clients)
         assert not reads.readers
 
     _drive(result, exercise)
+
+
+def test_bigquery_client_pool_reuses_healthy_and_discards_failed():
+    from palier.dataset.sql import checkout_bigquery_client, close_bigquery_pools
+
+    created: list[object] = []
+    closed: list[object] = []
+
+    class FakeClient:
+        def __init__(self, *, project=None, location=None):
+            self.project = project
+            self.location = location
+            created.append(self)
+
+        def close(self):
+            closed.append(self)
+
+    fake_bq = SimpleNamespace(Client=FakeClient)
+    try:
+        # 5 sequential healthy checkouts reuse a single client instance.
+        for _ in range(5):
+            client, release = checkout_bigquery_client(fake_bq, "proj", "EU")
+            release(True)
+        assert len(created) == 1 and not closed
+
+        # An unhealthy release closes and discards the client so the next checkout allocates fresh.
+        client, release = checkout_bigquery_client(fake_bq, "proj", "EU")
+        assert client is created[0]
+        release(False)
+        assert closed == [created[0]]
+
+        client2, release2 = checkout_bigquery_client(fake_bq, "proj", "EU")
+        assert client2 is not created[0] and len(created) == 2
+        release2(True)
+    finally:
+        close_bigquery_pools()
+    assert len(closed) == 2
 
 
 def test_bigquery_disconnect_unblocks_the_transport(monkeypatch, mount):

@@ -25,6 +25,17 @@ from .owner import Owner, ReactiveError, current_owner, evaluating
 T = TypeVar("T")
 _EMPTY = object()
 _PENDING = object()
+_COLD_UNWIND_DEPTH = 48
+
+
+class _ColdPullNeeded(BaseException):
+    """Unwind a deep cold-evaluation chunk so the outer trampoline runs iteratively."""
+
+    __slots__ = ("suspended", "target")
+
+    def __init__(self, target: Derived[Any]) -> None:
+        self.target = target
+        self.suspended: list[Derived[Any]] = []
 structural_reads: ContextVar[tuple[Owner, dict[Signal[Any], int]] | None] = ContextVar(
     "palier_structure", default=None
 )
@@ -346,7 +357,21 @@ class Derived(Signal[T]):
         # RecursionError on deep derived chains while preserving exact read order.
         frames: list[list[Any]] = []
 
-        def enter(node: Derived[Any]) -> None:
+        def raise_cycle(node: Derived[Any]) -> None:
+            # Do not install the back edge. Subscribe the failed read to the
+            # guards that led here so even the innermost node can recover.
+            chain = list(path)
+            cycle = chain[chain.index(node) :]
+            reader = evaluating.get()
+            if reader is not None:
+                for member in cycle:
+                    for source, version in member._inputs.items():
+                        if source not in path:
+                            reader._inputs.setdefault(source, version)
+            ids = " -> ".join(str(member.id) for member in (*cycle, node))
+            raise ReactiveError(f"Reactive dependency cycle: {ids}.")
+
+        def prepare(node: Derived[Any]) -> bool:
             if previewing:
                 if node.kind not in ("derived", "options"):
                     raise _LiveGuardRead
@@ -354,30 +379,72 @@ class Derived(Signal[T]):
                     turn.remember(node)  # type: ignore[union-attr]
                     node._dirty = True
             if not node._dirty:
-                return
+                return False
             if turn is not None:
                 turn.remember(node)
             if node in path:
-                # Do not install the back edge. Subscribe the failed read to the
-                # guards that led here so even the innermost node can recover.
-                chain = list(path)
-                cycle = chain[chain.index(node) :]
-                reader = evaluating.get()
-                if reader is not None:
-                    for member in cycle:
-                        for source, version in member._inputs.items():
-                            if source not in path:
-                                reader._inputs.setdefault(source, version)
-                ids = " -> ".join(str(member.id) for member in (*cycle, node))
-                raise ReactiveError(f"Reactive dependency cycle: {ids}.")
-            path[node] = None
-            if not node.executions:
+                raise_cycle(node)
+            return True
+
+        def run_cold(root: Derived[Any]) -> None:
+            if runtime._cold_depth >= _COLD_UNWIND_DEPTH:
+                raise _ColdPullNeeded(root)
+            if runtime._cold_depth > 0:
+                path[root] = None
+                runtime._cold_depth += 1
                 try:
-                    node._evaluate()
-                    node._dirty = False
+                    root._evaluate()
+                    root._dirty = False
+                except _ColdPullNeeded as exc:
+                    exc.suspended.append(root)
+                    raise
+                except BaseException:
+                    path.pop(root, None)
+                    raise
+                else:
+                    path.pop(root, None)
                 finally:
-                    del path[node]
+                    runtime._cold_depth -= 1
                 return
+
+            # Top-level cold trampoline: unwind deep chains in fixed-depth chunks
+            # so cold pulls never hit RecursionError while preserving cycle tracking.
+            work: list[tuple[Derived[Any], bool]] = [(root, False)]
+            try:
+                while work:
+                    current, resumed = work.pop()
+                    if not resumed:
+                        if not prepare(current):
+                            continue
+                        path[current] = None
+                    runtime._cold_depth = 1
+                    try:
+                        current._evaluate()
+                        current._dirty = False
+                    except _ColdPullNeeded as exc:
+                        work.append((current, True))
+                        for suspended in reversed(exc.suspended):
+                            work.append((suspended, True))
+                        work.append((exc.target, False))
+                    except BaseException:
+                        path.pop(current, None)
+                        raise
+                    else:
+                        path.pop(current, None)
+                    finally:
+                        runtime._cold_depth = 0
+            finally:
+                for leftover, resumed in work:
+                    if resumed:
+                        path.pop(leftover, None)
+
+        def enter(node: Derived[Any]) -> None:
+            if not prepare(node):
+                return
+            if not node.executions:
+                run_cold(node)
+                return
+            path[node] = None
             frames.append([node, iter(node._inputs.items()), None])
 
         try:
@@ -450,6 +517,9 @@ class Derived(Signal[T]):
                 if iscoroutine(value):
                     value.close()
                 raise ReactiveError("@derived must return a value, not an awaitable or async stream.")
+        except _ColdPullNeeded:
+            self._inputs = previous
+            raise
         except _Pending:
             changed = self._replace(_PENDING)
         except Exception as exc:  # noqa: BLE001 - cache and propagate application errors to readers

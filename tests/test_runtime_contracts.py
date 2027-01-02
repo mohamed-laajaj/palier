@@ -302,8 +302,9 @@ def test_s2_hibernation_must_not_cancel_accepted_command(tmp_path):
         with tab(url) as (ws, _):
             _run(ws)
             _run(ws, {"k:approve": True})
-            wait_for((tmp_path / "starts").exists)
-            intent = (tmp_path / "starts").read_text().strip()
+            starts = tmp_path / "starts"
+            wait_for(lambda: starts.exists() and starts.read_text().strip())
+            intent = starts.read_text().strip()
         wait_for(lambda: json.loads(_get(url + "/metrics"))["hibernation_blocked"].get("event") == 1)
         metrics = json.loads(_get(url + "/metrics"))
         assert metrics["outstanding_events"] == 1

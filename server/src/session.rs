@@ -1079,17 +1079,17 @@ mod tests {
     }
 
     #[test]
-    fn editor_refs_are_retained_without_injecting_an_initial_page() {
+    fn chart_refs_are_retained_without_injecting_an_initial_page() {
         let mut session = Session::new();
         session.set(
-            "e".into(),
+            "c".into(),
             "main".into(),
             raw("[0,0]"),
-            "data_editor".into(),
+            "chart".into(),
             true,
             raw(r#"{"ref":"arrow-ref","rows":[[1]]}"#),
         );
-        assert_eq!(session.elements["e"].blob_ref.as_deref(), Some("arrow-ref"));
+        assert_eq!(session.elements["c"].blob_ref.as_deref(), Some("arrow-ref"));
         assert!(!session.snapshot().contains("initial_page"));
     }
 

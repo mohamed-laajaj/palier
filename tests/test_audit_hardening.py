@@ -66,6 +66,40 @@ def test_deep_derived_chain_iterative_pull():
     rt.close()
 
 
+def test_deep_derived_chain_cold_pull_and_deep_cycle():
+    from palier.reactive.owner import ReactiveError
+
+    rt = Runtime()
+    with rt.initial_mount():
+        base = State(1)
+        node: State[int] | Derived[int] = base
+        for _ in range(1_500):
+            prev = node
+            node = Derived(lambda p_node=prev: p_node() + 1)
+    # Cold pull directly from the leaf without bottom-up priming must not hit RecursionError.
+    assert node.peek() == 1_501
+    with rt.batch():
+        base.set(42)
+    assert node.peek() == 1_542
+    assert not rt._path
+    rt.close()
+
+    # Deep cycles spanning multiple trampoline chunks still report ReactiveError cleanly.
+    rt_cycle = Runtime()
+    holder: list[Derived[int]] = []
+    with rt_cycle.initial_mount():
+        head = Derived(lambda: holder[0]() + 1)
+        cur: Derived[int] = head
+        for _ in range(200):
+            prev = cur
+            cur = Derived(lambda p_node=prev: p_node() + 1)
+        holder.append(cur)
+    with pytest.raises(ReactiveError, match="Reactive dependency cycle"):
+        cur.peek()
+    assert not rt_cycle._path
+    rt_cycle.close()
+
+
 def test_structural_same_skips_redundant_downstream_recompute():
     assert _same(p.ALL, p.ALL)
     assert _same(p.NULL, p.NULL)

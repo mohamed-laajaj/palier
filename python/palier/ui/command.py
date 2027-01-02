@@ -246,6 +246,7 @@ def button(
 
     captured = Derived(snapshot)
     unset = object()
+    mount_id = next(screen.runtime._ids)
     binding_epoch = 0
     last_values: Any = unset
 
@@ -262,7 +263,7 @@ def button(
             fields["disabled_reason"] = "Action en cours…" if fr else "Action in progress..."
         elif is_stale:
             fields["disabled_reason"] = "En attente de données à jour…" if fr else "Waiting for fresh data..."
-        elif waiting_for_inputs:
+        elif raw_args is None and waiting_for_inputs:
             fields["disabled_reason"] = "Chargement des entrées…" if fr else "Waiting for inputs to load..."
         else:
             fields.pop("disabled_reason", None)
@@ -270,7 +271,7 @@ def button(
             if raw_args is not None and (last_values is unset or not _same(last_values, raw_args)):
                 binding_epoch += 1
                 last_values = raw_args
-            fields["binding"] = str(binding_epoch)
+            fields["binding"] = f"{mount_id}:{binding_epoch}"
         return fields
 
     props: Props = {

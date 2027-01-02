@@ -463,6 +463,13 @@ const views = new Views(
           : "Queue full (4 actions waiting). Wait for completion before clicking again.",
         "!",
       );
+    } else if (reason === "unavailable") {
+      showToast(
+        french()
+          ? "Action annulée : le bouton n’est plus disponible."
+          : "Action cancelled: button is no longer available.",
+        "!",
+      );
     }
   },
 );

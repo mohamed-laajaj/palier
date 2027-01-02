@@ -31,6 +31,21 @@ export class Views {
     return merged;
   }
 
+  dropQueuedState(predicate) {
+    const removed = [];
+    for (const entry of this.queue) {
+      if (entry.kind !== "state") continue;
+      for (const id of Object.keys(entry.values)) {
+        if (predicate(id)) {
+          delete entry.values[id];
+          removed.push(id);
+        }
+      }
+    }
+    this.queue = this.queue.filter(e => e.kind !== "state" || Object.keys(e.values).length > 0);
+    return removed;
+  }
+
   receive(message, apply, reconnect) {
     const resync = (reason, report = false) => {
       const pendingState = this._replayableState();
@@ -132,7 +147,8 @@ export class Views {
     while (!values && this.queue.length) {
       const entry = this.queue.shift();
       if (entry.kind === "state") {
-        if (Object.keys(entry.values).every(this.canReplay)) values = entry.values;
+        const entryKeys = Object.keys(entry.values);
+        if (entryKeys.length && entryKeys.every(this.canReplay)) values = entry.values;
       } else if (entry.kind === "action") {
         const eligible = this.canQueue(entry.key);
         const sameBinding = entry.binding === this.getBinding(entry.key);

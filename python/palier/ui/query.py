@@ -29,6 +29,8 @@ Inputs = Mapping[str, Any] | Callable[[], Mapping[str, Any]]
 
 
 class QueryUnavailable(Refusal, ReactiveError):
+    """Raised when a command reads a query whose value is pending, stale or failed."""
+
     public = "Query unavailable at command dispatch. Bind it to button args=."
 
 

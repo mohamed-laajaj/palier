@@ -388,7 +388,7 @@ struct RefOnly<'a> {
 
 /// Extract a table reference without parsing unrelated element props.
 pub fn extract_ref(kind: &str, props: &RawValue) -> Option<String> {
-    if !matches!(kind, "dataframe" | "data_editor" | "chart") {
+    if !matches!(kind, "dataframe" | "chart") {
         return None;
     }
     serde_json::from_str::<RefOnly<'_>>(props.get())

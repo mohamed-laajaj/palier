@@ -114,6 +114,7 @@ class Runtime:
         self._view_keys: dict[Owner, int] = {}
         self._nodes: dict[int, Signal[Any]] = {}
         self._path: dict[Derived[Any], None] = {}
+        self._cold_depth = 0
         self._staged: _Writes | None = None
         self._turn: _Turn | None = None
         self._publishing = False

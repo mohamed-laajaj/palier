@@ -1,4 +1,4 @@
-"""Shape tabular data (and Altair / Plotly / PyDeck specs) into browser payloads."""
+"""Shape tabular data and Plotly specs into browser payloads."""
 
 from __future__ import annotations
 

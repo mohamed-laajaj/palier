@@ -11,6 +11,7 @@ import re
 import threading
 import time
 from _thread import LockType
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -577,6 +578,75 @@ def close_duckdb_pools(database: str | Path | None = None) -> None:
 atexit.register(close_duckdb_pools)
 
 
+_BQ_LOCK = threading.Lock()
+_BQ_POOL: OrderedDict[tuple[Any, str | None, str | None], deque[Any]] = OrderedDict()
+_BQ_MAX_KEYS = 16
+_BQ_MAX_IDLE = 8
+
+
+def checkout_bigquery_client(
+    bq_module: Any, project: str | None, location: str | None
+) -> tuple[Any, Callable[[bool], None]]:
+    """Borrow a pooled BigQuery client keyed by (Client class, project, location)."""
+    client_cls = bq_module.Client
+    key = (client_cls, project, location)
+    client = None
+    with _BQ_LOCK:
+        bucket = _BQ_POOL.get(key)
+        if bucket:
+            client = bucket.pop()
+            _BQ_POOL.move_to_end(key)
+    if client is None:
+        client = client_cls(project=project, location=location)
+
+    released = False
+    release_lock = threading.Lock()
+
+    def release(healthy: bool = True) -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        evicted: list[Any] = []
+        keep = False
+        if healthy:
+            with _BQ_LOCK:
+                bucket = _BQ_POOL.get(key)
+                if bucket is None:
+                    while len(_BQ_POOL) >= _BQ_MAX_KEYS:
+                        _, old_bucket = _BQ_POOL.popitem(last=False)
+                        evicted.extend(old_bucket)
+                    bucket = deque()
+                    _BQ_POOL[key] = bucket
+                else:
+                    _BQ_POOL.move_to_end(key)
+                if len(bucket) < _BQ_MAX_IDLE:
+                    bucket.append(client)
+                    keep = True
+        for stale in evicted:
+            with suppress(Exception):
+                stale.close()
+        if not keep:
+            with suppress(Exception):
+                client.close()
+
+    return client, release
+
+
+def close_bigquery_pools() -> None:
+    """Close and discard all idle pooled BigQuery clients."""
+    with _BQ_LOCK:
+        idle = [client for bucket in _BQ_POOL.values() for client in bucket]
+        _BQ_POOL.clear()
+    for client in idle:
+        with suppress(Exception):
+            client.close()
+
+
+atexit.register(close_bigquery_pools)
+
+
 def duckdb(
     table: str = "_query",
     *,
@@ -882,13 +952,13 @@ def bigquery(
         if maximum_bytes_billed is not None:
             config.maximum_bytes_billed = maximum_bytes_billed
 
-        def submit() -> tuple[Any, Any]:
-            client = bq.Client(project=project, location=location)
+        def submit() -> tuple[Any, Any, Callable[[bool], None]]:
+            client, release = checkout_bigquery_client(bq, project, location)
             try:
                 ctx.cancel_token.raise_if_cancelled()
-                return client, client.query(statement.sql, job_config=config)
+                return client, client.query(statement.sql, job_config=config), release
             except BaseException:
-                client.close()
+                release(False)
                 raise
 
         # A query job can already be complete while its Storage read is
@@ -896,6 +966,7 @@ def bigquery(
         storage: Any = None
         lock = threading.Lock()
         stopped = threading.Event()
+        failed = False
 
         def close_storage() -> None:
             nonlocal storage
@@ -904,13 +975,13 @@ def bigquery(
             if reader is not None:
                 reader.transport.close()
 
-        def abort(pair: tuple[Any, Any]) -> None:
+        def abort(triple: tuple[Any, Any, Callable[[bool], None]]) -> None:
             stopped.set()
             try:
                 close_storage()
             finally:
                 if not statement.schema_only:
-                    pair[1].cancel()
+                    triple[1].cancel()
 
         def download(job: Any, consume: Callable[..., Any]) -> Any:
             nonlocal storage
@@ -957,25 +1028,35 @@ def bigquery(
             finally:
                 close_storage()
 
-        def collect(pair: tuple[Any, Any]) -> Any:
-            job = pair[1]
-            if statement.schema_only:
-                if not job.schema:
-                    raise ValueError("BigQuery did not return a schema for the dry run.")
-                return tuple(field.name for field in job.schema)
+        def collect(triple: tuple[Any, Any, Callable[[bool], None]]) -> Any:
+            nonlocal failed
+            client, job, _ = triple
             try:
-                if consume is not None:
-                    if (hasattr(consume, "bigquery") and hasattr(pair[0], "list_rows")
-                            and hasattr(pair[0], "get_table")):
-                        return consume.bigquery(pair[0], job, project, location, maximum_bytes_billed, read_api)
-                    return download(job, consume)
-                return job.to_arrow(create_bqstorage_client=False)
-            finally:
-                from ..ui._bigquery_usage import JobStats
+                if statement.schema_only:
+                    if not job.schema:
+                        raise ValueError("BigQuery did not return a schema for the dry run.")
+                    return tuple(field.name for field in job.schema)
+                try:
+                    if consume is not None:
+                        if (hasattr(consume, "bigquery") and hasattr(client, "list_rows")
+                                and hasattr(client, "get_table")):
+                            return consume.bigquery(client, job, project, location, maximum_bytes_billed, read_api)
+                        return download(job, consume)
+                    return job.to_arrow(create_bqstorage_client=False)
+                finally:
+                    from ..ui._bigquery_usage import JobStats
 
-                ctx._bq_jobs.append(JobStats.read(job))
+                    ctx._bq_jobs.append(JobStats.read(job))
+            except BaseException:
+                failed = True
+                raise
 
-        return await _blocking(submit, collect, abort, lambda pair: pair[0].close())
+        return await _blocking(
+            submit,
+            collect,
+            abort,
+            lambda triple: triple[2](not failed and not stopped.is_set()),
+        )
 
     return Source(
         "bigquery",

@@ -14,6 +14,7 @@ from typing import Any
 
 import pyarrow as pa
 
+from ..dataset.sql import checkout_bigquery_client
 from ._bigquery_usage import JobStats
 from ._filters import predicates
 from .results import (
@@ -167,9 +168,9 @@ class BigQueryResult(DirectResult):
         self.cache: OrderedDict[tuple[Any, ...], Destination] = OrderedDict()
         self.locks: dict[tuple[Any, ...], tuple[asyncio.Lock, int]] = {}
 
-    def _client(self) -> Any:
-        return import_module("google.cloud.bigquery").Client(
-            project=self.project, location=self.location
+    def _checkout(self) -> tuple[Any, Callable[[bool], None]]:
+        return checkout_bigquery_client(
+            import_module("google.cloud.bigquery"), self.project, self.location
         )
 
     async def resolve(self, reader: Reader) -> Destination:
@@ -230,7 +231,8 @@ class BigQueryResult(DirectResult):
         config = bq.QueryJobConfig(use_legacy_sql=False, query_parameters=params)
         if self.ceiling is not None:
             config.maximum_bytes_billed = self.ceiling
-        client = self._client()
+        client, release = self._checkout()
+        healthy = True
         try:
             with _translate():
                 job = client.query(sql, job_config=config)
@@ -238,24 +240,37 @@ class BigQueryResult(DirectResult):
                     reader.abort = job.cancel
                     if reader.stopped.is_set():
                         job.cancel()
+                        healthy = False
                         raise Expired
                     return _destination(client, job)
                 finally:
                     if self.usage:
                         operation = "search" if sort is None else "search_sort" if text or filters else "sort"
                         self.usage.add(JobStats.read(job), operation)
+        except BaseException:
+            healthy = False
+            raise
         finally:
             reader.abort = None
-            client.close()
+            release(healthy)
 
     async def fetch_page(
         self, reader: Reader, view: Destination, offset: int, limit: int
     ) -> Any:
         def read() -> Any:
-            client = self._client()
+            client, release = self._checkout()
+            aborted = False
+            healthy = True
+
+            def abort_client() -> None:
+                nonlocal aborted
+                aborted = True
+                client.close()
+
             try:
-                reader.abort = client.close
+                reader.abort = abort_client
                 if reader.stopped.is_set():
+                    healthy = False
                     raise Expired
                 return _page(
                     client,
@@ -264,9 +279,12 @@ class BigQueryResult(DirectResult):
                     min(limit, view.rows - offset),
                     self.base.schema,
                 )
+            except BaseException:
+                healthy = False
+                raise
             finally:
                 reader.abort = None
-                client.close()
+                release(healthy and not aborted)
 
         return await asyncio.to_thread(read)
 
@@ -274,19 +292,27 @@ class BigQueryResult(DirectResult):
         # gRPC is optional. Do not retry REST after a partial Storage read.
         closer: list[Callable[[], None]] = []
         guard = threading.Lock()
+        aborted = False
 
         def abort() -> None:
+            nonlocal aborted
+            aborted = True
             with guard:
                 while closer:
                     with suppress(Exception):
                         closer.pop()()
 
         def stream() -> Generator[Any, None, None]:
-            client = self._client()
+            client, release = self._checkout()
+            storage = None
+            healthy = True
+
+            def close_client() -> None:
+                release(False)
+
             with guard:
-                closer.append(client.close)
+                closer.append(close_client)
             try:
-                storage = None
                 if self.read_api == "auto":
                     try:
                         module = import_module("google.cloud.bigquery_storage")
@@ -298,6 +324,7 @@ class BigQueryResult(DirectResult):
                         with guard:
                             closer.append(storage.transport.close)
                 if reader.stopped.is_set():
+                    healthy = False
                     return
                 with _translate():
                     rows = client.list_rows(view.table, page_size=TILE)
@@ -312,6 +339,7 @@ class BigQueryResult(DirectResult):
                     try:
                         for batch in batches:
                             if reader.stopped.is_set():
+                                healthy = False
                                 return
                             if batch.num_rows:
                                 table = _public(pa.Table.from_batches([batch]), self.base.schema)
@@ -326,8 +354,18 @@ class BigQueryResult(DirectResult):
                     finally:
                         if hasattr(batches, "close"):
                             batches.close()
+            except GeneratorExit:
+                raise
+            except BaseException:
+                healthy = False
+                raise
             finally:
-                abort()
+                with guard:
+                    closer.clear()
+                if storage is not None:
+                    with suppress(Exception):
+                        storage.transport.close()
+                release(healthy and not aborted and not reader.stopped.is_set())
 
         reader.abort = abort
         iterator = stream()

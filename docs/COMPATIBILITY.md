@@ -52,7 +52,7 @@ Some provisional items are also reached through a stable name. Where both rows a
 | Level | Contents | Rule |
 |---|---|---|
 | Stable | `import palier as p`; the names in `palier.__all__` with their documented parameters, methods and attributes; the commands `init`, `run`, `docs`, `theme` and `export html` with their documented options; the `[ui]`, `[sources]` and `[warehouses]` keys of `palier.toml`; the operator settings in [operations](OPERATIONS.md#settings); the `/health`, `/ready` and `/metrics` routes | Incompatible changes only in a major version |
-| Provisional | `palier.chat_adapters`, which follows third-party formats; the browser contract of `p.component`; the `p.ChatStore` protocol (SQLite files carry `PRAGMA user_version = 1`); `p.QueryUnavailable`; the `columns=` option of `p.table`; BigQuery support; `palier.design`; metric and telemetry field names | May change in a minor version, with a release note |
+| Provisional | `palier.chat_adapters`, which follows third-party formats; the browser contract of `p.component`; the `p.ChatStore` protocol (SQLite files carry `PRAGMA user_version = 1`); `p.QueryUnavailable`; the `columns=` option of `p.table`; the `palier demo` command; BigQuery support; `palier.design`; metric and telemetry field names | May change in a minor version, with a release note |
 | Internal | Every other module, including `palier.reactive`, `palier.ui` and `palier.dataset`; names starting with `_`; the other HTTP routes and the WebSocket protocol; checkpoint and wire formats; the page's HTML structure and CSS classes; internal settings | No compatibility promise |
 
 A fix for a defect or a security problem may change behaviour that contradicts the documentation. The release notes state when that happens.

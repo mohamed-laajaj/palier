@@ -12,9 +12,10 @@ Use Python 3.11 or newer in a virtual environment:
 
 ```sh
 python -m pip install palier
+palier demo
 ```
 
-For local CSV, Parquet or Polars datasets (including the `sales` starter below), install the `data` extra:
+`palier demo` launches an interactive sales workbench directly from the base install (no clone or extra packages needed). For local CSV, Parquet or Polars datasets (including the `sales` starter below), install the `data` extra:
 
 ```sh
 python -m pip install "palier[data]"
@@ -94,12 +95,15 @@ Choose `default`, `contrast`, `editorial` or a local CSS file. `palier theme app
 ## Commands available after installation
 
 ```sh
+palier demo
 palier init my_app --template quote
 palier run my_app/app.py
 palier export html my_app/app.py --param n=7 --strict -o quote.html
 palier docs --llm
 palier docs --json
 ```
+
+Coming from Streamlit or Shiny for Python? Start with the [10-recipe transition guide](https://github.com/mohamed-laajaj/palier/blob/main/docs/FROM_STREAMLIT_SHINY.md).
 
 HTML export mounts a fresh anonymous session. It embeds the displayed data, native charts, fonts and Plotly figures when used. It does not execute commands or resume a chat. Review the content before sharing. Only run scripts you trust. See [execution boundaries](https://github.com/mohamed-laajaj/palier/blob/main/docs/THREAT_MODEL.md).
 

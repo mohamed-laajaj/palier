@@ -348,6 +348,7 @@ function button(props, ctx) {
     node.className = buttonClass(next);
     // Keep keyboard focus while the user's own action is in flight.
     node.disabled = next.disabled && !next.pending;
+    node.title = next.help || (next.disabled ? next.disabled_reason || "" : "");
     if (error) {
       node.setAttribute("aria-disabled", String(Boolean(next.pending || next.disabled)));
       node.setAttribute("aria-busy", String(Boolean(next.pending)));

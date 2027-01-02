@@ -2,6 +2,12 @@
 
 [Français](docs/fr/CHANGELOG.md) · [Getting started](README.md)
 
+## Unreleased
+
+- Exported `p.QueryUnavailable` in `palier.__all__` for handling refreshing/unavailable `@p.query` reads without importing internal modules.
+- Fixed browser event queue ordering in `Views.send()` so queued `p.button(..., queue=True)` clicks stay in chronological FIFO order ahead of later filter edits, drop safely with user feedback if the button's bound target changes before dispatch (`A -> B -> A`), and never replay across disconnects.
+- Added descriptive tooltips (`disabled_reason`) on command buttons while waiting on pending or stale query arguments.
+
 ## 1.3.0 — 2027-01-01
 
 - Shared workers now use a bounded thread pool instead of a thread per session. Each session keeps its thread affinity and its own Python context. Use `@p.resource` to share a thread-safe value across sessions in one worker.

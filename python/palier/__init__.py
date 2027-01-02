@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     )
     from .ui.outputs import badge, callout, code, image, markdown, metric, progress, text, title
     from .ui.plots import bullet, heatmap, histogram, scatter, waterfall
-    from .ui.query import Query, query, stream
+    from .ui.query import Query, QueryUnavailable, query, stream
     from .ui.resource import Resource, resource
     from .ui.view import view
 
@@ -135,6 +135,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "scatter": (".ui.plots", "scatter"),
     "waterfall": (".ui.plots", "waterfall"),
     "Query": (".ui.query", "Query"),
+    "QueryUnavailable": (".ui.query", "QueryUnavailable"),
     "query": (".ui.query", "query"),
     "Resource": (".ui.resource", "Resource"),
     "resource": (".ui.resource", "resource"),
@@ -156,6 +157,7 @@ __all__ = [
     "Context",
     "Derived",
     "Query",
+    "QueryUnavailable",
     "Resource",
     "Selection",
     "State",

@@ -11,7 +11,7 @@ from typing import Any, Literal, overload
 from ..diagnostics import Refusal, public_message, report, trace, with_reference
 from ..reactive import Derived, Signal, State
 from ..reactive.owner import acting, current_owner
-from ..reactive.signal import _Pending, async_command, command_runtime
+from ..reactive.signal import _Pending, _same, async_command, command_runtime
 from .jobs import CancelToken, Context, Result, Ticket
 from .query import Query, _command_snapshot, command_queries
 from .screen import Props, current
@@ -231,20 +231,46 @@ def button(
             raise TypeError("Use args=(value,) for a single command argument.")
         return deepcopy(tuple(value() if isinstance(value, Signal) else value for value in values))
 
+    waiting_for_inputs = False
+
     def snapshot() -> tuple[Any, ...] | None:
+        nonlocal waiting_for_inputs
+        waiting_for_inputs = False
         try:
             return arguments()
         except _Pending:
             # Keep the button mounted. Its argument dependencies will wake
             # this formula, and the dispatcher rejects None on the server.
+            waiting_for_inputs = True
             return None
 
     captured = Derived(snapshot)
+    unset = object()
+    binding_epoch = 0
+    last_values: Any = unset
 
     def render(fields: Props) -> Props:
+        nonlocal binding_epoch, last_values
         # Arguments are bound to this view server-side, never sent to or
         # accepted from the browser.
-        fields["disabled"] = fields.pop("arguments") is None or captured._stale
+        raw_args = fields.pop("arguments")
+        is_pending = bool(fields.get("pending"))
+        is_stale = captured._stale
+        fields["disabled"] = raw_args is None or is_stale
+        fr = screen.locale.startswith("fr")
+        if is_pending:
+            fields["disabled_reason"] = "Action en cours…" if fr else "Action in progress..."
+        elif is_stale:
+            fields["disabled_reason"] = "En attente de données à jour…" if fr else "Waiting for fresh data..."
+        elif waiting_for_inputs:
+            fields["disabled_reason"] = "Chargement des entrées…" if fr else "Waiting for inputs to load..."
+        else:
+            fields.pop("disabled_reason", None)
+        if queue:
+            if raw_args is not None and (last_values is unset or not _same(last_values, raw_args)):
+                binding_epoch += 1
+                last_values = raw_args
+            fields["binding"] = str(binding_epoch)
         return fields
 
     props: Props = {

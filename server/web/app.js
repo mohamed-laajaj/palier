@@ -437,9 +437,29 @@ function canQueueAction(entry) {
   return data?.kind === "button" && data.props.queue === true && !data.props.disabled && !data.props.pending;
 }
 
+let lastDropReason = null;
 const views = new Views(
   id => id === "__palier_popstate__" || canReplay(elements.get(id)),
   id => id === "__palier_popstate__" || canReplay(elements.get(id)) || canQueueAction(elements.get(id)),
+  id => elements.get(id)?.data.props.binding ?? null,
+  reason => {
+    lastDropReason = reason;
+    if (reason === "stale_binding") {
+      showToast(
+        french()
+          ? "Action annulée : la cible a changé avant l’exécution."
+          : "Action cancelled: target changed before execution.",
+        "!",
+      );
+    } else if (reason === "queue_full") {
+      showToast(
+        french()
+          ? "File pleine (4 actions en attente). Attendez la fin avant de recliquer."
+          : "Queue full (4 actions waiting). Wait for completion before clicking again.",
+        "!",
+      );
+    }
+  },
 );
 const feedback = filterFeedback(elements, send);
 
@@ -1295,6 +1315,7 @@ function send(id, value) {
 function flush() {
   if (needsStateReplay || socket?.readyState !== WebSocket.OPEN || nativeUnavailable()) return;
   const batch = Object.keys(unsent).length ? { ...unsent } : null;
+  lastDropReason = null;
   const accepted = views.send(batch, payload => {
     const navigationOnly = payload.__palier_popstate__ &&
       !Object.keys(payload).some(id => elements.get(id)?.data.props.url_bound);
@@ -1303,7 +1324,7 @@ function flush() {
     markTransmitted(payload);
     feedback.sent(payload);
   }) !== false;
-  if (!accepted) {
+  if (!accepted && !lastDropReason) {
     showToast(french() ? "Vue en cours de mise à jour. Action non envoyée." : "View updating. Action not sent.", "!");
   }
   for (const id of Object.keys(unsent)) delete unsent[id];

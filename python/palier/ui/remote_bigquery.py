@@ -365,7 +365,7 @@ class BigQueryResult(DirectResult):
                 if storage is not None:
                     with suppress(Exception):
                         storage.transport.close()
-                release(healthy and not aborted)
+                release(healthy and not aborted and not reader.stopped.is_set())
 
         reader.abort = abort
         iterator = stream()

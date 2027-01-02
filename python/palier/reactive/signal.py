@@ -25,7 +25,7 @@ from .owner import Owner, ReactiveError, current_owner, evaluating
 T = TypeVar("T")
 _EMPTY = object()
 _PENDING = object()
-_COLD_UNWIND_DEPTH = 48
+_COLD_UNWIND_DEPTH = 80
 
 
 class _ColdPullNeeded(BaseException):

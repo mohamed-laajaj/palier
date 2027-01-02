@@ -173,9 +173,10 @@ class _Loop:
                 child.cancel()
             if children:
                 self.loop.run_until_complete(asyncio.gather(*children, return_exceptions=True))
-            from ..dataset.sql import close_postgres_pools
+            from ..dataset.sql import close_bigquery_pools, close_postgres_pools
             self.loop.run_until_complete(self.loop.shutdown_asyncgens())
             self.loop.run_until_complete(close_postgres_pools())
+            close_bigquery_pools()
             self.sync.executor.shutdown(wait=False, cancel_futures=True)
             self.chat.executor.shutdown(wait=False, cancel_futures=True)
             self.loop.close()

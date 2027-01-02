@@ -12,7 +12,8 @@ const SEARCH_THRESHOLD = 15;
 const COLUMN_THRESHOLD = 6;
 const SEARCH_DEBOUNCE_MS = 150;
 
-const getLocale = () => document.documentElement.dataset.locale || "en";
+const getLocale = () => document.documentElement?.dataset?.locale || "en";
+const colLabel = (column) => column.label || column.name;
 let tableId = 0;
 // Comparing the draft with the saved app temporarily unmounts blocks.
 const editSorts = new Map();
@@ -167,7 +168,7 @@ export function table(props, ctx) {
         drawHead();
         draw();
       };
-      return h("label", {}, input, column.name);
+      return h("label", {}, input, colLabel(column));
     }));
   }
 
@@ -202,9 +203,9 @@ export function table(props, ctx) {
     detailIndex = index;
     pendingDetail = -1;
     const columns = state.props.columns;
-    detailTitle.textContent = columns[keyColumn].name + " · " + show(values[keyColumn], columns[keyColumn]);
+    detailTitle.textContent = colLabel(columns[keyColumn]) + " · " + show(values[keyColumn], columns[keyColumn]);
     detailFields.replaceChildren(...columns.flatMap((column, i) => i === keyColumn ? [] : [
-      h("dt", {}, column.name), h("dd", {}, show(values[i], column)),
+      h("dt", {}, colLabel(column)), h("dd", {}, show(values[i], column)),
     ]));
     detailPosition.textContent = `${(index + 1).toLocaleString(getLocale())} / ${state.total.toLocaleString(getLocale())}`;
     previous.disabled = index === 0;
@@ -450,8 +451,8 @@ export function table(props, ctx) {
       const direction = active ? (state.sort.desc ? "descending" : "ascending") : "none";
       const mark = active ? (state.sort.desc ? " \u2193" : " \u2191") : "";
       return h("div", { role: "columnheader", "aria-colindex": index + 1, "aria-sort": direction, class: cellClass(column) },
-        h("button", { type: "button", title: column.help ?? `${column.name} (${column.type})`, onclick: () => sortBy(index) },
-          column.name + mark));
+        h("button", { type: "button", title: column.help ?? `${colLabel(column)} (${column.type})`, onclick: () => sortBy(index) },
+          colLabel(column) + mark));
     }));
     headRoving.sync();
   }
@@ -517,7 +518,7 @@ export function table(props, ctx) {
     let total = 0, compactTotal = 0;
     const compact = [];
     const widths = visibleColumns.map(({ column, index }) => {
-      const longest = Math.max(column.name.length + 2, ...sample.slice(0, 50).map((r) => show(r[index], column).length));
+      const longest = Math.max(colLabel(column).length + 2, ...sample.slice(0, 50).map((r) => show(r[index], column).length));
       // Use px (not ch) so `.head` (13.5px) and body `.row` (14.5px) share exact pixel tracks.
       const px = Math.min(40, Math.max(6, longest)) * 9 + 3;
       if (index === visibleColumns[0].index) {
@@ -715,7 +716,9 @@ function fitRow({ rows, height }) {
   return available >= TIGHTEST_ROW ? Math.min(ROW, available) : ROW;
 }
 
-const cellClass = (column) => (NUMERIC.test(column.type) || column.col_type === "number" ? "cell number" : "cell");
+const cellClass = (column) => (
+  column.col_type === "text" ? "cell" : (NUMERIC.test(column.type) || column.col_type === "number" ? "cell number" : "cell")
+);
 
 const fixSpaces = (text) => text.replace(/\u202f/g, "\u00a0");
 
@@ -841,7 +844,7 @@ function formatNumber(num, fmt) {
   const isSmallInt = typeof num === "bigint"
     ? (num > -10000n && num < 10000n)
     : (Number.isInteger(num) && Math.abs(num) < 10000);
-  if (isSmallInt && !document.documentElement.dataset.numbers) {
+  if (isSmallInt && !document.documentElement?.dataset?.numbers) {
     return String(num);
   }
   return fixSpaces(num.toLocaleString(locale, { maximumFractionDigits: 4 }));
@@ -849,6 +852,7 @@ function formatNumber(num, fmt) {
 
 function show(value, column) {
   if (value === null || value === undefined) return "\u2014";
+  if (column.col_type === "text") return String(value);
   const fmt = column.format;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return "\u2014";
@@ -869,18 +873,30 @@ function renderCell(value, column) {
   if (value == null) return text;
   const kind = column.col_type;
   if (kind === "link" || kind === "image") {
-    let url;
-    try { url = new URL(String(value), location.href); } catch { return text; }
-    if (!["http:", "https:"].includes(url.protocol)) return text;
-    if (kind === "image") return h("img", { loading: "lazy", src: url.href, height: 28, alt: column.name });
-    return h("a", { href: url.href, target: "_blank", rel: "noreferrer", onclick: (e) => e.stopPropagation() },
+    const raw = String(value).trim();
+    if (!raw) return text;
+    let href;
+    if (/^https?:\/\//i.test(raw)) {
+      try {
+        const url = new URL(raw);
+        if (!["http:", "https:"].includes(url.protocol)) return text;
+        href = url.href;
+      } catch { return text; }
+    } else if (kind === "link" && /^\/(?!\/)/.test(raw)) {
+      href = raw;
+    } else {
+      return text;
+    }
+    if (kind === "image") return h("img", { loading: "lazy", src: href, height: 28, alt: colLabel(column) });
+    return h("a", { href, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() },
       column.display_text || text);
   }
   if (kind === "checkbox") return h("input", { type: "checkbox", checked: value === true, disabled: true, "aria-label": text });
   if (kind === "progress") {
     const low = column.min_value ?? 0, high = column.max_value ?? 100;
     if (Number.isFinite(Number(value)) && high > low) {
-      return h("progress", { value: Number(value) - low, max: high - low, "aria-label": text, title: text });
+      const clamped = Math.min(high - low, Math.max(0, Number(value) - low));
+      return h("progress", { value: clamped, max: high - low, "aria-label": text, title: text });
     }
   }
   if (["line_chart", "area_chart", "bar_chart"].includes(kind)) {
@@ -903,3 +919,5 @@ function renderCell(value, column) {
   }
   return text;
 }
+
+export { cellClass, renderCell };

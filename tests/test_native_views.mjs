@@ -592,3 +592,85 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
   assert.equal(resyncs.length, 1);
   assert.deepEqual(resyncs[0][1], { "k:filter": "keep-only-filter" });
 }
+
+// Table column formatting, rich cell types, and strict URL XSS rejection in renderCell.
+{
+  const { cellClass, renderCell } = await import("../server/web/table.js");
+  globalThis.document.documentElement = { dataset: { locale: "en", numbers: "en-US" } };
+  const makeNode = (tag) => ({
+    tag, attrs: {}, children: [], listeners: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    addEventListener(k, fn) { this.listeners[k] = fn; },
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  globalThis.document.createElement = makeNode;
+  globalThis.document.createElementNS = (_ns, tag) => makeNode(tag);
+
+  assert.match(renderCell(1250.5, { name: "rev", type: "double", format: "euro" }), /€|EUR/);
+  assert.match(renderCell(1250.5, { name: "rev", type: "double", format: "dollar" }), /\$/);
+  assert.equal(renderCell(0.25, { name: "rate", type: "double", format: "percent" }), "25\u00a0%");
+  assert.equal(renderCell(12500, { name: "n", type: "int64", format: "compact" }), "12.5K");
+  assert.equal(renderCell(42, { name: "n", type: "int64", format: "%04d" }), "0042");
+
+  // Explicit type="text" disables thousands grouping and right-alignment on numeric Arrow columns.
+  assert.equal(renderCell(75001, { name: "zip", type: "int64", col_type: "text" }), "75001");
+  assert.equal(renderCell("75001", { name: "zip", type: "int64", col_type: "text" }), "75001");
+  assert.equal(cellClass({ name: "zip", type: "int64", col_type: "text" }), "cell");
+  assert.equal(cellClass({ name: "rev", type: "int64" }), "cell number");
+
+  const prog = renderCell(75, { name: "pct", type: "int64", col_type: "progress", min_value: 0, max_value: 100 });
+  assert.equal(prog.tag, "progress");
+  assert.equal(prog.value, 75);
+  assert.equal(prog.attrs.max, 100);
+  // Out-of-bounds progress values must clamp to [0, high - low].
+  assert.equal(renderCell(-10, { name: "pct", type: "int64", col_type: "progress", min_value: 0, max_value: 100 }).value, 0);
+  assert.equal(renderCell(150, { name: "pct", type: "int64", col_type: "progress", min_value: 0, max_value: 100 }).value, 100);
+
+  const chk = renderCell(true, { name: "ok", type: "bool", col_type: "checkbox" });
+  assert.equal(chk.tag, "input");
+  assert.equal(chk.checked, true);
+  assert.equal(chk.disabled, true);
+
+  for (const col_type of ["line_chart", "area_chart", "bar_chart"]) {
+    const spark = renderCell([1, 4, 2, 5], { name: "trend", type: "string", col_type, y_min: 0, y_max: 10 });
+    assert.equal(spark.tag, "svg");
+    assert.ok(spark.children.length >= 1);
+  }
+
+  const safeLink = renderCell("https://example.com/inv/42", {
+    name: "url", label: "Invoice", type: "string", col_type: "link", display_text: "Open",
+  });
+  assert.equal(safeLink.tag, "a");
+  assert.equal(safeLink.attrs.href, "https://example.com/inv/42");
+  assert.equal(safeLink.attrs.rel, "noopener noreferrer");
+  assert.equal(safeLink.children[0], "Open");
+
+  // Same-origin relative path is allowed for links, never for images (prevents auto-fetched same-origin GETs).
+  const relLink = renderCell("/orders/7", { name: "url", type: "string", col_type: "link" });
+  assert.equal(relLink.tag, "a");
+  assert.equal(relLink.attrs.href, "/orders/7");
+  assert.equal(typeof renderCell("/export?ref=abc", { name: "img", type: "string", col_type: "image" }), "string");
+
+  const safeImg = renderCell("https://example.com/pic.png", {
+    name: "avatar", label: "Photo", type: "string", col_type: "image",
+  });
+  assert.equal(safeImg.tag, "img");
+  assert.equal(safeImg.attrs.alt, "Photo");
+
+  for (const payload of [
+    "",
+    "   ",
+    "Paris",
+    "//evil.example/x.png",
+    "javascript:alert(1)",
+    "JAVASCRIPT:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "vbscript:msgbox(1)",
+    "file:///etc/passwd",
+  ]) {
+    const linkOut = renderCell(payload, { name: "url", type: "string", col_type: "link", display_text: "Click" });
+    assert.equal(typeof linkOut, "string", `unsafe/non-URL link payload must render as plain text: ${payload}`);
+    const imgOut = renderCell(payload, { name: "img", type: "string", col_type: "image" });
+    assert.equal(typeof imgOut, "string", `unsafe/non-URL image payload must render as plain text: ${payload}`);
+  }
+}

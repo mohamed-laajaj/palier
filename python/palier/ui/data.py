@@ -6,7 +6,7 @@ import json
 import math
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Unpack, overload
@@ -146,6 +146,85 @@ def _check_block_data(source: Any) -> None:
         owner._check_source(source.frame.owner)
 
 
+_TABLE_COLUMN_OPTIONS = frozenset(
+    {"label", "format", "type", "help", "display_text", "min", "max", "y_min", "y_max"}
+)
+_TABLE_COLUMN_TYPES = frozenset(
+    {
+        "text",
+        "number",
+        "date",
+        "datetime",
+        "checkbox",
+        "progress",
+        "link",
+        "image",
+        "line_chart",
+        "area_chart",
+        "bar_chart",
+    }
+)
+
+
+def _normalize_table_columns(
+    columns: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, dict[str, Any]] | None:
+    if columns is None:
+        return None
+    if not isinstance(columns, Mapping):
+        raise TypeError("columns must be a mapping of column name to option dicts.")
+    normalized: dict[str, dict[str, Any]] = {}
+    for col_name, spec in columns.items():
+        if not isinstance(col_name, str) or not col_name:
+            raise ValueError("Each key in columns must be a non-empty column name.")
+        if not isinstance(spec, Mapping):
+            raise TypeError(f"Column config for {col_name!r} must be a mapping.")
+        unknown = sorted(k for k in spec if not isinstance(k, str) or k not in _TABLE_COLUMN_OPTIONS)
+        if unknown:
+            raise ValueError(f"Unknown table column option(s) for {col_name!r}: {', '.join(map(repr, unknown))}.")
+        entry: dict[str, Any] = {}
+        for opt in ("label", "format", "help", "display_text"):
+            val = spec.get(opt)
+            if val is None:
+                continue
+            if not isinstance(val, str):
+                raise TypeError(f"Column option {opt!r} for {col_name!r} must be a string.")
+            if opt == "label" and not val.strip():
+                raise ValueError(f"Column option 'label' for {col_name!r} must be non-empty.")
+            entry[opt] = val
+        col_type = spec.get("type")
+        if col_type is not None:
+            if not isinstance(col_type, str) or col_type not in _TABLE_COLUMN_TYPES:
+                allowed = ", ".join(sorted(_TABLE_COLUMN_TYPES))
+                raise ValueError(f"Invalid column type {col_type!r} for {col_name!r}. Expected one of: {allowed}.")
+            entry["col_type"] = col_type
+        bounds: dict[str, float] = {}
+        for opt, wire in (("min", "min_value"), ("max", "max_value"), ("y_min", "y_min"), ("y_max", "y_max")):
+            val = spec.get(opt)
+            if val is None:
+                continue
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError(f"Column option {opt!r} for {col_name!r} must be a finite number.")
+            bounds[opt] = float(val)
+            entry[wire] = float(val)
+        if "min" in bounds and "max" in bounds and bounds["min"] >= bounds["max"]:
+            raise ValueError(f"Column option 'min' must be less than 'max' for {col_name!r}.")
+        if "y_min" in bounds and "y_max" in bounds and bounds["y_min"] >= bounds["y_max"]:
+            raise ValueError(f"Column option 'y_min' must be less than 'y_max' for {col_name!r}.")
+        if entry:
+            normalized[col_name] = entry
+    return normalized or None
+
+
+def _apply_column_config(
+    schema_cols: list[dict[str, Any]],
+    config: dict[str, dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if not config:
+        return schema_cols
+    return [{**col, **config[col["name"]]} if col["name"] in config else col for col in schema_cols]
+
+
 def table(
     data: Any,
     *,
@@ -160,13 +239,15 @@ def table(
     target_batch_bytes: int | None = None,
     highlight: Chart | None = None,
     remember_columns: str | None = None,
+    columns: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> Table:
     """Scrollable table with search and sorting. Returns a Table: give .filtered to p.download.
 
     With row_key= (unique integers or strings, no null) rows can be checked and .selection
     holds their keys; without it, reading .selection raises. highlight= links previews to a
-    horizontal bar, remember_columns= keeps the visible columns in this browser and
-    remote=True pages a SQL dataset.
+    horizontal bar, remember_columns= keeps the visible columns in this browser,
+    columns= configures per-column labels, formats, help text and cell types (provisional),
+    and remote=True pages a SQL dataset.
 
     Example:
 
@@ -174,6 +255,7 @@ def table(
         p.text(p.derived(lambda: f"{len(orders.selection())} checked"))
     """
     screen = current()
+    column_config = _normalize_table_columns(columns)
     display: Props = {"border": border, "height": _numeric_scalar(height), "searchable": searchable}
     filters = data.filter_inputs if isinstance(data, (Dataset, Warehouse)) else frozenset()
     if remote not in (False, True, "auto"):
@@ -206,6 +288,8 @@ def table(
         budget, target = _numeric_scalar(budget), _numeric_scalar(target)
         if type(budget) is not int or budget < 0 or type(target) is not int or not 1 <= target <= 2 << 20:
             raise ValueError("Invalid max_local_bytes or target_batch_bytes.")
+        if column_config:
+            display["_column_config"] = column_config
         ident, selected = remote_table(data, row_key, key, span, display, budget, target)
         return Table(Filtered(screen, ident), selected)
     # Slices reference a server-side table. An offline snapshot needs its own IPC.
@@ -259,7 +343,10 @@ def table(
             root = TableRoot(mapping.version, ref, ids) if mapping is not None and complete else None
         props = {
             "rows": view.num_rows,
-            "columns": [{"name": field.name, "type": str(field.type)} for field in view.schema],
+            "columns": _apply_column_config(
+                [{"name": field.name, "type": str(field.type)} for field in view.schema],
+                column_config,
+            ),
             "ref": ref,
             "blob": blob,
             **display,

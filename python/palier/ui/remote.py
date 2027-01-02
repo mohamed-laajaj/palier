@@ -119,6 +119,8 @@ def remote_table(
     budget: int,
     target: int,
 ) -> tuple[str, Derived[Selection[Any]] | None]:
+    props = dict(props)
+    column_config: dict[str, dict[str, Any]] | None = props.pop("_column_config", None)
     screen = current()
     source = data.source
     stream = source.stream
@@ -226,7 +228,11 @@ def remote_table(
             "rows": result.base.rows,
             "_handle": result,
             "columns": [
-                {"name": n, "type": str(result.base.schema.field(n).type)}
+                {
+                    "name": n,
+                    "type": str(result.base.schema.field(n).type),
+                    **(column_config[n] if column_config and n in column_config else {}),
+                }
                 for n in result.names
             ],
         }

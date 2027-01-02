@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Ajout de l’option `columns=` sur `p.table` (Provisoire) : configuration par colonne de `label`, `format` (`euro`, `dollar`, `percent`, `compact`, `plain`, `distance`, formats printf/date), `help`, `display_text` et `type` (`progress`, `checkbox`, `link`, `image`, `line_chart`, `area_chart`, `bar_chart`) sur tables locales, tables SQL distantes et en-têtes d’export HTML, avec filtrage strict des URL (`http:`/`https:`).
 - Réexport de `p.QueryUnavailable` dans `palier.__all__` pour gérer les lectures `@p.query` indisponibles sans importer de module interne.
 - Correction de l’ordre de la file d’événements navigateur (`Views.send()`) : les clics `p.button(..., queue=True)` en attente restent strictement en ordre FIFO devant les filtres saisis ensuite, sont annulés proprement avec notification si la cible liée change avant envoi (`A -> B -> A`), et ne sont jamais rejoués après déconnexion.
 - Ajout d’une info-bulle explicative (`disabled_reason`) sur les boutons de commande en attente d’entrées ou de données à jour.

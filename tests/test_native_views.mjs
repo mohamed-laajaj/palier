@@ -1,7 +1,7 @@
 // The same state machine is used on the socket and on a reconnect.
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
-import { Views, reactiveSteps, reactiveLayout } from "../server/web/native.js";
+import { Views, reactiveSteps, reactiveLayout, inspectNodeLabel, formatInspectHint } from "../server/web/native.js";
 import { metricDelta } from "../server/web/dom.js";
 
 for (const delta of ["0", "−0,00 %", "0:00 vs 7", "0E-10", "Stable over 7 days"]) {
@@ -673,4 +673,32 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
     const imgOut = renderCell(payload, { name: "img", type: "string", col_type: "image" });
     assert.equal(typeof imgOut, "string", `unsafe/non-URL image payload must render as plain text: ${payload}`);
   }
+}
+
+// Analyst --inspect node label formatting and EN/FR hints.
+{
+  const names = new Map([[1, "Region"]]);
+  assert.equal(inspectNodeLabel({ id: 1, kind: "state" }, names, true), "Region");
+  assert.equal(
+    inspectNodeLabel({ id: 2, kind: "derived", name: "total_revenue", location: "app.py:42" }, names, false),
+    "total_revenue",
+  );
+  assert.equal(
+    inspectNodeLabel({ id: 2, kind: "derived", name: "total_revenue", location: "app.py:42" }, names, true),
+    "total_revenue (app.py:42)",
+  );
+  assert.equal(
+    inspectNodeLabel({ id: 3, kind: "derived", location: "app.py:55" }, names, true),
+    "derived (app.py:55)",
+  );
+
+  const dupEn = formatInspectHint({ code: "duplicate_warehouse_filter", driver: "duckdb", count: 2, nodes: [4, 7] }, false);
+  assert.match(dupEn, /duckdb.*2 aggregations.*#4, #7/);
+  const dupFr = formatInspectHint({ code: "duplicate_warehouse_filter", driver: "bigquery", count: 3, nodes: [2, 5, 8] }, true);
+  assert.match(dupFr, /bigquery.*3 agrégations.*#2, #5, #8/);
+
+  const fbEn = formatInspectHint({ code: "duckdb_parquet_fallback", node: 9, reason: "presorted" }, false);
+  assert.match(fbEn, /#9.*Parquet copy.*pre-sorted/);
+  const fbFr = formatInspectHint({ code: "duckdb_parquet_fallback", node: 9, reason: "no_row_key" }, true);
+  assert.match(fbFr, /#9.*copie Parquet.*row_key= absent/);
 }

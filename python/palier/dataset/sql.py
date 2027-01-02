@@ -696,8 +696,10 @@ def duckdb(
                 and table != "_query"
                 and getattr(consume, "allow_direct_duckdb", False)
                 and not getattr(consume, "small", False)
-                and "." not in table
-                and con.execute(
+            ):
+                if "." in table:
+                    consume.fallback_reason = "qualified_table"
+                elif con.execute(
                     "SELECT 1 FROM duckdb_tables() WHERE database_name = current_database() "
                     "AND schema_name = current_schema() AND table_name = ? AND NOT temporary "
                     # Even a base table can compute volatile virtual columns.
@@ -708,13 +710,22 @@ def duckdb(
                     "WHERE database_name = current_database() AND schema_name = current_schema() "
                     "AND table_name = ? AND column_default IS NOT NULL)",
                     [table, table],
-                ).fetchall()
+                ).fetchall():
+                    result = consume.duckdb_direct(Path(database).resolve(), statement, con)
+                    if result is not None:
+                        if result.file_sig != revision:
+                            raise DuckDBRevisionBusy("DuckDB file changed during result creation.")
+                        return result
+                    consume.fallback_reason = "non_monotonic_key"
+                else:
+                    consume.fallback_reason = "column_default_or_view"
+            elif (
+                not is_file_db
+                and getattr(consume, "allow_direct_duckdb", False)
+                and not getattr(consume, "small", False)
+                and getattr(consume, "fallback_reason", None) is None
             ):
-                result = consume.duckdb_direct(Path(database).resolve(), statement, con)
-                if result is not None:
-                    if result.file_sig != revision:
-                        raise DuckDBRevisionBusy("DuckDB file changed during result creation.")
-                    return result
+                consume.fallback_reason = "in_memory"
             with relation.to_arrow_reader(2048) as reader:
                 return consume(duckdb_schema(reader.schema), reader)
 

@@ -12,14 +12,16 @@ from copy import deepcopy
 from typing import Any, Literal, Protocol, TypeVar, cast, overload
 
 from ..cache import _seconds
+from ..dataset.sql import Statement, aggregate_sql
 from ..diagnostics import Refusal, follow, public_message, report, trace
 from ..reactive import Derived, ReactiveError, Signal, State
 from ..reactive.identity import reader_key
 from ..reactive.owner import Owner, current_owner
-from ..reactive.signal import _Pending
+from ..reactive.signal import _caller_label, _Pending
 from ..user import UserContext
 from ._modules import input_key
 from .jobs import Context, Result, Ticket
+from .results import ResultHandle
 from .screen import current
 
 T = TypeVar("T")
@@ -82,6 +84,9 @@ class Query(Derived[T]):
         shared = principal is not jobs.scope
         self._scope = scope if shared else "session"
         self._driver = namespace[0] if namespace else None
+        self._last_sql: str | None = None
+        self._last_base_sql: str | None = None
+        self._last_sql_kind: str | None = None
         fresh, stale = _duration(ttl), _duration(stale_while_revalidate)
         signature = inspect.signature(func)
         self._active: Ticket | None = None
@@ -114,6 +119,19 @@ class Query(Derived[T]):
             if "ctx" in values:
                 raise ValueError("ctx is reserved for the request context.")
             values = deepcopy(values)
+            if self._driver is not None and isinstance(stmt := values.get("statement"), Statement):
+                # Record only parameterized SQL text (placeholders ?, $1, @p1), never bound parameter values.
+                if isinstance(terms := values.get("terms"), dict) and terms:
+                    self._last_sql_kind = "aggregate"
+                    self._last_base_sql = stmt.sql
+                    sql_text = aggregate_sql(stmt.sql, terms)
+                else:
+                    self._last_sql_kind = (
+                        "remote" if namespace is not None and len(namespace) > 1 and namespace[1] == "result" else "query"
+                    )
+                    self._last_base_sql = stmt.sql
+                    sql_text = stmt.sql
+                self._last_sql = sql_text if len(sql_text) <= 600 else sql_text[:599] + "…"
             key: tuple[Any, ...] = ()
             if shared or fresh or stale or namespace is not None:
                 # The key includes types as well as values. It is never unpickled.
@@ -188,6 +206,8 @@ class Query(Derived[T]):
             return cast(T, result.value)
 
         super().__init__(read)
+        if namespace is None:
+            self._label, self._location = _caller_label(func)
         self.owner.on_cleanup(self._stop)
         self.owner.on_suspend(self._suspend)
         self.owner.on_resume(self._resume)
@@ -226,13 +246,28 @@ class Query(Derived[T]):
 
     def _diagnostics(self) -> dict[str, Any]:
         ticket = self._active
-        return {
+        out: dict[str, Any] = {
             "scope": self._scope,
             "driver": self._driver,
             "cache": ticket.cache if ticket else "idle",
             "wait_ns": ticket.elapsed_ns if ticket else None,
             "stale": bool(ticket and ticket.outcome.stale),
         }
+        if self._last_sql:
+            out["sql"] = self._last_sql
+        if self._last_sql_kind:
+            out["sql_kind"] = self._last_sql_kind
+        if ticket is not None:
+            if ticket.bytes_processed:
+                out["bytes_processed"] = ticket.bytes_processed
+            if ticket.bytes_billed:
+                out["bytes_billed"] = ticket.bytes_billed
+            if ticket.outcome.done and ticket.outcome.error is None and isinstance(ticket.outcome.value, ResultHandle):
+                handle = ticket.outcome.value
+                out["result_backend"] = handle.backend
+                if handle.fallback_reason:
+                    out["fallback_reason"] = handle.fallback_reason
+        return out
 
     def _read_stale(self) -> bool:
         return super()._read_stale() or (self._active is not None and self._active.outcome.stale)

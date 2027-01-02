@@ -161,14 +161,28 @@ def remote_table(
 
     async def open_result(ctx: Context, statement: Statement) -> ResultHandle:
         ctx._cost["sql_queries"] = 1
+        allow_direct = (
+            source.dialect == "duckdb" and source.statement is None and row_key is not None
+            and not data._ordering and not data._limited and not source.snapshot
+        )
+        fallback_reason: str | None = None
+        if source.dialect == "duckdb" and not allow_direct:
+            if source.snapshot:
+                fallback_reason = "snapshot"
+            elif source.statement is not None:
+                fallback_reason = "custom_sql"
+            elif row_key is None:
+                fallback_reason = "no_row_key"
+            elif data._ordering:
+                fallback_reason = "presorted"
+            elif data._limited:
+                fallback_reason = "limited"
         builder = ResultBuilder(
             ctx, row_key, budget, target, data._ordering, spool=spool,
             usage=screen.jobs.bigquery, result_ttl=source.result_ttl,
             hidden=len(data._hidden) if source.dialect == "bigquery" or (source.dialect == "postgres" and row_key) else 0,
-            allow_direct_duckdb=(
-                source.dialect == "duckdb" and source.statement is None and row_key is not None
-                and not data._ordering and not data._limited
-            ),
+            allow_direct_duckdb=allow_direct,
+            fallback_reason=fallback_reason,
         )
         result = await stream(statement, ctx, builder)
         if not isinstance(result, LocalArrowResult):

@@ -77,6 +77,7 @@ class ResultHandle:
         self.ref = "result-" + secrets.token_hex(16)
         self.key = key
         self.names = schema.names
+        self.fallback_reason: str | None = None
         # DuckDB resolves quoted names without regard to case. Do not let a
         # source column shadow the ordinal used to validate remote selections.
         names = {name.casefold() for name in self.names}
@@ -161,6 +162,7 @@ class ResultBuilder:
     usage: BigQueryUsage | None = None
     result_ttl: float = 300
     allow_direct_duckdb: bool = False
+    fallback_reason: str | None = None
 
     def __post_init__(self) -> None:
         # Even with a larger application budget, one local IPC block must
@@ -238,7 +240,9 @@ class ResultBuilder:
                 if result is not None:
                     return result
         # A low estimate never causes a second execution, nor a truncated result.
-        return DuckDBResult(schema, chain(prefix, rows), self.key, self.ctx, spool=self.spool)
+        duck_result = DuckDBResult(schema, chain(prefix, rows), self.key, self.ctx, spool=self.spool)
+        duck_result.fallback_reason = self.fallback_reason
+        return duck_result
 
 
 def view_key(request: Props) -> tuple[Any, ...]:

@@ -47,12 +47,12 @@ Si le fournisseur de données renvoie `Any` ou `Unknown` (par exemple une table 
 
 ### Ce que couvre la promesse
 
-Certains éléments provisoires passent aussi par un nom stable. Quand les deux lignes s’appliquent, la ligne provisoire garde la priorité : les méthodes qu’un adaptateur `p.ChatStore` doit fournir, le côté navigateur de `p.component`, `p.QueryUnavailable`, les champs servis par `/metrics` et le comportement propre à BigQuery sont provisoires.
+Certains éléments provisoires passent aussi par un nom stable. Quand les deux lignes s’appliquent, la ligne provisoire garde la priorité : les méthodes qu’un adaptateur `p.ChatStore` doit fournir, le côté navigateur de `p.component`, `p.QueryUnavailable`, l’option `columns=` de `p.table`, les champs servis par `/metrics` et le comportement propre à BigQuery sont provisoires.
 
 | Niveau | Contenu | Règle |
 |---|---|---|
 | Stable | `import palier as p` ; les noms de `palier.__all__` avec leurs paramètres, méthodes et attributs documentés ; les commandes `init`, `run`, `docs`, `theme` et `export html` avec leurs options documentées ; les clés `[ui]`, `[sources]` et `[warehouses]` de `palier.toml` ; les réglages d’exploitation du [guide d’exploitation](OPERATIONS.md#réglages) ; les routes `/health`, `/ready` et `/metrics` | Changement incompatible uniquement dans une version majeure |
-| Provisoire | `palier.chat_adapters`, qui suit des formats tiers ; le contrat navigateur de `p.component` ; le protocole `p.ChatStore` (la base SQLite porte `PRAGMA user_version = 1`) ; `p.QueryUnavailable` ; la prise en charge de BigQuery ; `palier.design` ; les noms des champs de métriques et de télémétrie | Peut changer dans une version mineure, avec une note de version |
+| Provisoire | `palier.chat_adapters`, qui suit des formats tiers ; le contrat navigateur de `p.component` ; le protocole `p.ChatStore` (la base SQLite porte `PRAGMA user_version = 1`) ; `p.QueryUnavailable` ; l’option `columns=` de `p.table` ; la prise en charge de BigQuery ; `palier.design` ; les noms des champs de métriques et de télémétrie | Peut changer dans une version mineure, avec une note de version |
 | Interne | Tous les autres modules, dont `palier.reactive`, `palier.ui` et `palier.dataset` ; les noms commençant par `_` ; les autres routes HTTP et le protocole WebSocket ; les formats de reprise et d’échange ; la structure HTML et les classes CSS de la page ; les réglages internes | Aucune promesse de compatibilité |
 
 La correction d’un défaut ou d’un problème de sécurité peut changer un comportement qui contredit la documentation. Les notes de version le précisent.

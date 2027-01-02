@@ -811,8 +811,10 @@ def _decode_arrow_table(
     label_by_idx: dict[int, str] = {}
     if isinstance(declared_cols, list):
         for i, col in enumerate(declared_cols):
-            if isinstance(col, dict) and isinstance(col.get("name"), str):
-                label_by_idx[i] = col["name"]
+            if isinstance(col, dict):
+                label = col.get("label") or col.get("name")
+                if isinstance(label, str) and label:
+                    label_by_idx[i] = label
 
     columns: list[dict[str, Any]] = []
     col_lists: list[list[Any]] = []

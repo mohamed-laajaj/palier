@@ -42,7 +42,7 @@ Use palier theme app.py to preview and save a project brand; palier theme alone 
 Direct d.where(city=chart.selection) filters show their scope on tables, charts and measures. No extra widget is needed.
 Use agg="count" with y omitted to count categories. order="value" sorts bars descending; order="data" preserves input order on local Dataset (line/area preserve string category order by default).
 A selectable table requires a unique row_key. p.download(data=t.filtered,...) uses its live sorted/search view (safe_formulas=True, excel_types="native"); or pass raw bytes/str/callable/signal with filename= and mime=.
-p.table: highlight=bar previews a local horizontal bar's x selection. remember_columns="app.table" stores hidden column names, never row values.
+p.table: highlight=bar previews a local horizontal bar's x selection; remember_columns="app.table" saves hidden columns; columns={"col":{"label","format","type","help"}} formats cells.
 SQL: install palier[duckdb], palier[postgres] or palier[bigquery]. Use p.data(p.sql.duckdb(...)) or a name from palier.toml [warehouses.name] (driver, table); [sources] maps names to local files.
 SQL cache keywords: scope="session"|"user"|"global", ttl=0, swr=0 (seconds or "5m"). SQL d.refresh() invalidates.
 Row rules: user_column (= user ID), role_column (one of the roles) in palier.toml, or policy=lambda user: {column: values} in p.sql.duckdb/postgres/bigquery, which ignore palier.toml. With a rule, anonymous gets no rows. Files and where() are not permissions. max_rows bounds each result, not warehouse processing or billing.

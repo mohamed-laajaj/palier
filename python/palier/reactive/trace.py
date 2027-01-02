@@ -81,6 +81,10 @@ def snapshot(runtime: Runtime) -> dict[str, Any]:
             "subscriptions": len(node._sinks) + len(node._structures),
             **node._diagnostics(),
         }
+        if node._label:
+            entry["name"] = node._label
+        if node._location:
+            entry["location"] = node._location
         if isinstance(node, Derived):
             size += getsizeof(node._inputs)
             edges += len(node._inputs)

@@ -580,12 +580,48 @@ class ReactiveSession:
         ran, visited, total = self.screen.runtime.counts() if self.screen else (0, 0, 0)
         stats: Props = {"ran": ran, "visited": visited, "total": total}
         if self._inspect and self.screen is not None:
-            stats["execution"] = {
+            execution: Props = {
                 **self.screen.runtime.inspect(),
                 "last_work": self._last_work.copy(),
                 "mounted": self._mounted,
             }
+            hints = _collect_inspect_hints(self.screen.runtime, execution["nodes"])
+            if hints:
+                execution["hints"] = hints
+            stats["execution"] = execution
             usage = self.screen.jobs.bigquery.snapshot()
             if usage["jobs"]:
                 stats["execution"]["bigquery"] = usage
         return stats
+
+
+def _collect_inspect_hints(runtime: Any, nodes: list[Props]) -> list[Props]:
+    """Emit structured, zero-value analyst hints from active SQL queries."""
+    from .query import Query
+
+    hints: list[Props] = []
+    agg_groups: dict[tuple[str, str], list[int]] = {}
+    for node in runtime._nodes.values():
+        if isinstance(node, Query) and node._driver and node._last_sql_kind == "aggregate" and node._last_base_sql:
+            agg_groups.setdefault((node._driver, node._last_base_sql), []).append(node.id)
+    for (driver, _base_sql), ids in agg_groups.items():
+        if len(ids) >= 2:
+            hints.append(
+                {
+                    "code": "duplicate_warehouse_filter",
+                    "driver": driver,
+                    "count": len(ids),
+                    "nodes": sorted(ids),
+                }
+            )
+    for entry in nodes:
+        reason = entry.get("fallback_reason")
+        if reason:
+            hints.append(
+                {
+                    "code": "duckdb_parquet_fallback",
+                    "node": entry["id"],
+                    "reason": reason,
+                }
+            )
+    return hints

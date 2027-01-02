@@ -428,16 +428,20 @@ class _Flight:
                 resources, self.resources = self.resources, ()
             _release_resources(resources)
 
-    def take_cost(self, usage: BigQueryUsage) -> dict[str, int]:
+    def take_cost(self, usage: BigQueryUsage) -> tuple[dict[str, int], int, int]:
         # A flight can fan out to several sessions. Only the first live
         # consumer charges the work, even if the initiator disconnected.
         with self.broker.lock:
             cost = self.ctx._cost.copy()
             self.ctx._cost.clear()
+            bq_processed = 0
+            bq_billed = 0
             for job in self.ctx._bq_jobs:
+                bq_processed += job.bytes_processed or 0
+                bq_billed += job.bytes_billed or 0
                 usage.add(job, "load")
             self.ctx._bq_jobs.clear()
-            return cost
+            return cost, bq_processed, bq_billed
 
     def detach(self, ticket: Ticket, *, delivered: bool) -> None:
         with self.broker.lock:
@@ -514,6 +518,8 @@ class Ticket:
         self.cache = "bypass"
         self.flight: _Flight | None = None
         self.outcome = Result(pending=True, done=False)
+        self.bytes_processed: int = 0
+        self.bytes_billed: int = 0
 
     def interrupt(self) -> None:
         """Signal a running job from the control reader; the runner still owns its mailbox."""
@@ -636,7 +642,9 @@ class Jobs:
             self.readers.pop(ticket, None)
             try:
                 if ticket.flight:
-                    cost = ticket.flight.take_cost(self.bigquery)
+                    cost, bq_processed, bq_billed = ticket.flight.take_cost(self.bigquery)
+                    ticket.bytes_processed = cost.get("bytes_processed", 0) + bq_processed
+                    ticket.bytes_billed = cost.get("bytes_billed", 0) + bq_billed
                     work = self.runtime.work
                     work.bytes_processed += cost.get("bytes_processed", 0)
                     work.bytes_billed += cost.get("bytes_billed", 0)

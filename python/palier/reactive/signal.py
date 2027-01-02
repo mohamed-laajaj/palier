@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
@@ -15,12 +16,30 @@ from inspect import (
     iscoroutine,
     iscoroutinefunction,
 )
+from pathlib import Path
 from struct import pack
 from time import perf_counter_ns
 from typing import Any, Generic, Literal, TypeVar, cast
 
 from ..diagnostics import Failure, Refusal, follow, freeze_failure
 from .owner import Owner, ReactiveError, current_owner, evaluating
+
+_PALIER_PKG_PREFIX = os.path.normpath(str(Path(__file__).resolve().parents[1])) + os.sep
+
+
+def _caller_label(fn: Callable[..., Any] | None) -> tuple[str | None, str | None]:
+    """Capture user function name and basename:line in O(1) without stack walks or full paths."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        return None, None
+    filename = code.co_filename
+    if not filename or os.path.normpath(filename).startswith(_PALIER_PKG_PREFIX):
+        return None, None
+    base = filename if filename.startswith("<") else os.path.basename(filename)
+    location = f"{base}:{code.co_firstlineno}"
+    raw_name = (getattr(fn, "__qualname__", None) or code.co_name or "").split("<locals>.")[-1]
+    name = None if raw_name in ("", "<lambda>", "<module>") else raw_name
+    return name, location
 
 T = TypeVar("T")
 _EMPTY = object()
@@ -151,6 +170,8 @@ EqualsFn = Callable[[Any, Any], bool] | Literal[False] | None
 
 class Signal(Generic[T]):
     kind = "state"
+    _label: str | None = None
+    _location: str | None = None
 
     def __init__(self, value: object, *, equals: EqualsFn = None) -> None:
         if equals is not None and equals is not False and not callable(equals):
@@ -334,6 +355,7 @@ class Derived(Signal[T]):
             raise ReactiveError("@derived is synchronous; read an async source instead.")
         super().__init__(_EMPTY, equals=equals)
         self._compute: Callable[[], T] | None = compute
+        self._label, self._location = _caller_label(compute)
         self._inputs: dict[Signal[Any], int] = {}
         self._dirty = True
         self.executions = 0

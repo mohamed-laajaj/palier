@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Upgraded `palier run --inspect` for data analysts: displays Python function names and `file:line` locations (basename only, O(1)), parameterized SQL queries (without bound values), per-query BigQuery billed bytes, DuckDB Parquet fallback reasons, and actionable hints when sibling `where()` filters are duplicated instead of shared.
 - Added `palier demo` (Provisional) to launch a built-in interactive sales workbench directly from the minimal base wheel (`pyarrow` only, no clone or extra packages required) and added the [Streamlit / Shiny transition guide](docs/FROM_STREAMLIT_SHINY.md).
 - Added optional `columns=` formatting and cell-type configuration to `p.table` (Provisional): per-column `label`, `format` (`euro`, `dollar`, `percent`, `compact`, `plain`, `distance`, printf/date patterns), `help`, `display_text`, and `type` (`progress`, `checkbox`, `link`, `image`, `line_chart`, `area_chart`, `bar_chart`) across local tables, remote SQL tables and HTML export headers, with strict `http:`/`https:` URL validation.
 - Exported `p.QueryUnavailable` in `palier.__all__` for handling refreshing/unavailable `@p.query` reads without importing internal modules.

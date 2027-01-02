@@ -246,6 +246,53 @@ export function reactiveLayout(steps) {
   return {nodes, links, width, height};
 }
 
+export function inspectNodeLabel(step, names = new Map(), includeLocation = false) {
+  const base = names.get(step.id) || step.name || step.kind;
+  return includeLocation && step.location ? `${base} (${step.location})` : base;
+}
+
+const FALLBACK_REASONS = {
+  en: {
+    no_row_key: "missing row_key=",
+    custom_sql: "custom SQL query",
+    presorted: "pre-sorted plan",
+    limited: "limited plan",
+    snapshot: "snapshot=True requested",
+    in_memory: "in-memory database",
+    qualified_table: "schema-qualified table name",
+    column_default_or_view: "view or column DEFAULT expression",
+    non_monotonic_key: "row_key is not strictly monotonic",
+  },
+  fr: {
+    no_row_key: "row_key= absent",
+    custom_sql: "requête SQL libre",
+    presorted: "plan pré-trié",
+    limited: "plan limité",
+    snapshot: "snapshot=True demandé",
+    in_memory: "base en mémoire",
+    qualified_table: "nom de table qualifié avec schéma",
+    column_default_or_view: "vue ou colonne avec DEFAULT",
+    non_monotonic_key: "row_key non strictement monotone",
+  },
+};
+
+export function formatInspectHint(hint, fr = false) {
+  if (hint.code === "duplicate_warehouse_filter") {
+    const nodes = "#" + (hint.nodes || []).join(", #");
+    return fr
+      ? `Conseil (${hint.driver || "SQL"}) : ${hint.count} agrégations filtrent la même source séparément (${nodes}). Réutilisez une variable filtrée = donnees.where(...) pour fusionner le scan.`
+      : `Tip (${hint.driver || "SQL"}): ${hint.count} aggregations filter the same source separately (${nodes}). Reuse one filtered = data.where(...) variable to fuse them into a single scan.`;
+  }
+  if (hint.code === "duckdb_parquet_fallback") {
+    const reasons = fr ? FALLBACK_REASONS.fr : FALLBACK_REASONS.en;
+    const why = reasons[hint.reason] || hint.reason;
+    return fr
+      ? `DuckDB (#${hint.node}) : repli sur copie Parquet (${why}). La pagination directe sans copie demande une table fichier, un row_key monotone et aucun pré-tri.`
+      : `DuckDB (#${hint.node}): fell back to Parquet copy (${why}). Direct zero-spool paging needs a file table with a monotonic row_key and no pre-sort.`;
+  }
+  return hint.code || "";
+}
+
 function graphView(host, steps, names, describe, fr) {
   host.replaceChildren();
   if (steps.length > 240) {
@@ -307,7 +354,7 @@ function graphView(host, steps, names, describe, fr) {
     button.dataset.node = step.id;
     button.title = describe(step);
     const name = document.createElement("strong"), caption = document.createElement("span");
-    name.textContent = "#" + step.id + " " + (names.get(step.id) || step.kind);
+    name.textContent = "#" + step.id + " " + inspectNodeLabel(step, names, false);
     caption.textContent = describe(step, true);
     button.append(name, caption);
     button.onclick = () => focus(+host.dataset.focus === step.id ? null : step.id);
@@ -363,13 +410,23 @@ export function inspectExecution(trace, elements) {
     const cache = fr ? {hit:"cache", miss:"calcul", join:"mutualisé", refresh:"actualisation",
       stale_join:"actualisation partagée", bypass:"sans cache", idle:"non demandé"} : {};
     const ms = ns => ns > 0 && ns < 10000 ? "<0.01 ms" : (ns / 1e6).toFixed(2) + " ms";
+    const fmtBytes = n => {
+      const loc = fr ? "fr" : "en";
+      if (n >= 1048576) return new Intl.NumberFormat(loc, {maximumFractionDigits: 1}).format(n / 1048576) + (fr ? " Mio" : " MiB");
+      return new Intl.NumberFormat(loc, {maximumFractionDigits: 1}).format(n / 1024) + (fr ? " Kio" : " KiB");
+    };
     const describe = (step, short = false) => {
-      const pieces = short ? [] : ["#" + step.id,step.kind];
+      const pieces = short ? [] : ["#" + step.id, inspectNodeLabel(step, names, true)];
       pieces.push(state[step.decision]);
       if (step.cache) pieces.push(cache[step.cache] || step.cache);
       if (step.ns) pieces.push(ms(step.ns));
       if (!short && step.scope) pieces.push(step.scope);
       if (!short && step.driver) pieces.push(step.driver);
+      if (!short && step.bytes_billed) pieces.push(fmtBytes(step.bytes_billed) + (fr ? " facturés" : " billed"));
+      if (!short && step.fallback_reason) {
+        const why = (fr ? FALLBACK_REASONS.fr : FALLBACK_REASONS.en)[step.fallback_reason] || step.fallback_reason;
+        pieces.push((fr ? "repli Parquet : " : "Parquet fallback: ") + why);
+      }
       if (!short && step.wait_ns) pieces.push((fr ? "attente " : "wait ") + ms(step.wait_ns));
       if (!short && step.parents.length) pieces.push("← #" + step.parents.join(", #"));
       return pieces.join(" · ");
@@ -378,8 +435,14 @@ export function inspectExecution(trace, elements) {
     graphView(graph,steps,names,describe,fr);
     for (const step of steps) {
       const row = document.createElement("li"), summary = document.createElement("b");
-      summary.textContent = "#" + step.id + " · " + (names.get(step.id) || step.kind);
+      summary.textContent = "#" + step.id + " · " + inspectNodeLabel(step, names, true);
       row.append(summary, document.createTextNode(describe(step).split(" · ").slice(2).join(" · ")));
+      if (step.sql) {
+        const code = document.createElement("code");
+        code.className = "inspect-sql";
+        code.textContent = step.sql;
+        row.append(code);
+      }
       list.append(row);
     }
   }
@@ -441,7 +504,46 @@ export function inspectExecution(trace, elements) {
     }
     cost.push(detail);
   }
-  panel.replaceChildren(title, ...cost, select, graph, list, download);
+  const extras = [];
+  if (Array.isArray(trace.hints) && trace.hints.length) {
+    const box = document.createElement("ul");
+    box.className = "inspect-hints";
+    for (const hint of trace.hints) {
+      const item = document.createElement("li");
+      item.textContent = formatInspectHint(hint, fr);
+      box.append(item);
+    }
+    extras.push(box);
+  }
+  const sqlNodes = (trace.nodes || []).filter(n => n.sql);
+  if (sqlNodes.length) {
+    const sqlBox = document.createElement("details");
+    sqlBox.className = "inspect-sql-section";
+    const sum = document.createElement("summary");
+    sum.textContent = fr
+      ? `Requêtes SQL (${sqlNodes.length})`
+      : `SQL queries (${sqlNodes.length})`;
+    const sqlList = document.createElement("ul");
+    for (const n of sqlNodes) {
+      const item = document.createElement("li");
+      const meta = [
+        "#" + n.id,
+        n.driver || "sql",
+        n.cache || "",
+        n.bytes_billed ? `${(n.bytes_billed / 1024).toFixed(1)} ${fr ? "Kio facturés" : "KiB billed"}` : "",
+      ].filter(Boolean).join(" · ");
+      const headEl = document.createElement("span");
+      headEl.textContent = meta;
+      const codeEl = document.createElement("code");
+      codeEl.className = "inspect-sql";
+      codeEl.textContent = n.sql;
+      item.append(headEl, codeEl);
+      sqlList.append(item);
+    }
+    sqlBox.append(sum, sqlList);
+    extras.push(sqlBox);
+  }
+  panel.replaceChildren(title, ...cost, ...extras, select, graph, list, download);
   if (last && Array.from(select.options).some(opt => opt.value === last)) select.value = last;
   if (trace.truncated) title.append(fr ? " · trace partielle" : " · partial trace");
   shell.classList.add("reactive-inspector");

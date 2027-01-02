@@ -49,7 +49,7 @@ Queries expose .loading, .stale, .error, .refresh(). Default scope=session; user
 Reuse and invalidation stay in one worker, even for global scope. ttl controls reuse per revision; stale_while_revalidate retains old data. Objects share by instance: cache_key only for equivalent clients.
 @p.stream(inputs=...) wraps an async generator of complete snapshots. Unmounting releases owned subscriptions.
 Accepted @p.command(invalidates=[read]) writes survive navigation. p.button("Save",command=save,args=(n,)) binds the displayed value.
-Commands can read a ready q() at dispatch. For pending dependencies use args=(q,). Commands expose .pending, .error and .result. Use ctx.intent_id for durable idempotency in your DB transaction.
+Commands read ready q() at dispatch (or raise p.QueryUnavailable); use args=(q,) for pending deps and ctx.intent_id for durable DB idempotency. Commands expose .pending/.error/.result.
 bot=p.chat("Assistant"); @bot.on_message(capture={"n":n}) decorates sync/async reply(turn,n). Return or yield text, blocks or proposals.
 p.chat(store=p.chat_store("chat.palier.sqlite3")) or p.ChatStore: shared if anonymous. No replay. Failed, incomplete or refused text stays out of the next turn.
 turn.messages includes turn.text, not turn.files (attachments=True), data, progress or sources. Call turn.status("Reading…"); turn.source("Sales").

@@ -2,26 +2,56 @@ import { french, h } from "./dom.js";
 
 // Committed application views. A reconnect always starts with a snapshot.
 export class Views {
-  constructor(canReplay = () => false, canQueue = canReplay) {
+  constructor(canReplay = () => false, canQueue = canReplay, getBinding = () => null, onDrop = () => {}) {
     this.canReplay = canReplay;
     this.canQueue = canQueue;
+    this.getBinding = getBinding;
+    this.onDrop = onDrop;
     this.reset(null);
   }
 
   reset(stamp) {
     this.current = stamp || null;
     this.pending = null;
-    this.outgoing = [];
-    this.queuedActions = [];
+    this.queue = [];
     this.sent = null;
     this.sentValues = null;
   }
 
+  get outgoing() {
+    const merged = this._replayableState();
+    return merged ? [merged] : [];
+  }
+
+  _replayableState() {
+    let merged = null;
+    for (const entry of this.queue) {
+      if (entry.kind === "state") merged = { ...merged, ...entry.values };
+    }
+    return merged;
+  }
+
+  dropQueuedState(predicate) {
+    const removed = [];
+    for (const entry of this.queue) {
+      if (entry.kind !== "state") continue;
+      for (const id of Object.keys(entry.values)) {
+        if (predicate(id)) {
+          delete entry.values[id];
+          removed.push(id);
+        }
+      }
+    }
+    this.queue = this.queue.filter(e => e.kind !== "state" || Object.keys(e.values).length > 0);
+    return removed;
+  }
+
   receive(message, apply, reconnect) {
     const resync = (reason, report = false) => {
-      const queued = reason === "missing_receipt" && this.sentValues && !this.outgoing[0]?.__palier_popstate__
-        ? { ...this.sentValues, ...this.outgoing[0] }
-        : this.outgoing[0];
+      const pendingState = this._replayableState();
+      const queued = reason === "missing_receipt" && this.sentValues && !pendingState?.__palier_popstate__
+        ? { ...this.sentValues, ...pendingState }
+        : pendingState || undefined;
       this.reset(null);
       if (report) apply(message);
       reconnect(reason, queued);
@@ -91,22 +121,43 @@ export class Views {
       if (!values) return;
       const keys = Object.keys(values);
       if (keys.every(this.canReplay)) {
-        this.outgoing[0] = {...this.outgoing[0], ...values};
+        const tail = this.queue[this.queue.length - 1];
+        if (tail?.kind === "state") {
+          tail.values = { ...tail.values, ...values };
+        } else {
+          this.queue.push({ kind: "state", values: { ...values } });
+        }
         return;
       }
-      if (keys.length === 1 && this.canQueue(keys[0]) && this.queuedActions.length < 4) {
-        this.queuedActions.push({ ...values });
-        return;
+      if (keys.length === 1 && this.canQueue(keys[0])) {
+        const queuedCount = this.queue.filter(e => e.kind === "action").length;
+        if (queuedCount < 4) {
+          this.queue.push({
+            kind: "action",
+            key: keys[0],
+            values: { ...values },
+            binding: this.getBinding(keys[0]),
+          });
+          return;
+        }
+        this.onDrop("queue_full", keys[0]);
       }
       return false;
     }
-    while (!values && this.outgoing.length) {
-      const state = this.outgoing.shift();
-      if (Object.keys(state).every(this.canReplay)) values = state;
-    }
-    while (!values && this.queuedActions.length) {
-      const action = this.queuedActions.shift();
-      if (Object.keys(action).every(this.canQueue)) values = action;
+    while (!values && this.queue.length) {
+      const entry = this.queue.shift();
+      if (entry.kind === "state") {
+        const entryKeys = Object.keys(entry.values);
+        if (entryKeys.length && entryKeys.every(this.canReplay)) values = entry.values;
+      } else if (entry.kind === "action") {
+        const eligible = this.canQueue(entry.key);
+        const sameBinding = entry.binding === this.getBinding(entry.key);
+        if (eligible && sameBinding) {
+          values = entry.values;
+        } else {
+          this.onDrop(eligible ? "stale_binding" : "unavailable", entry.key);
+        }
+      }
     }
     if (!values) return;
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");

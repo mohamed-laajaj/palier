@@ -529,3 +529,66 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
   assert.equal(blocks[5].tag, "ol");
   assert.equal(blocks[5].attrs.start, "3");
 }
+
+// Chronological FIFO queue: filter edits must never jump ahead of queued actions,
+// stale target bindings (A -> B -> A) must drop cleanly, and disconnect never replays actions.
+{
+  let binding = "1";
+  const drops = [];
+  const sentQ = [];
+  const resyncs = [];
+  const v = new Views(
+    id => id === "k:filter",
+    id => id === "k:b1" || id === "k:b2",
+    id => (id === "k:b2" ? binding : "1"),
+    (reason, key) => drops.push([reason, key]),
+  );
+  const st = r => ({ v: 1, generation: "g1", revision: r });
+  const recv = m => v.receive(m, () => {}, (reason, queued) => resyncs.push([reason, queued]));
+  const sendQ = payload => v.send(payload, frame => sentQ.push(frame));
+
+  recv({ op: "snapshot", run: { busy: false, native: st(1) } });
+  // b1 starts in flight; b2 queues; two filter edits coalesce AFTER b2.
+  sendQ({ "k:b1": true });
+  sendQ({ "k:b2": true });
+  sendQ({ "k:filter": "first" });
+  sendQ({ "k:filter": "last" });
+  assert.equal(sentQ.length, 1);
+  assert.ok("k:b1" in sentQ[0]);
+
+  // Complete b1 -> b2 must dispatch BEFORE k:filter="last".
+  recv({ op: "run", run: { busy: true, native: st(1) } });
+  recv({ op: "run", run: { busy: false, native: { ...st(2), base: 1, event: sentQ[0].__palier_event__.id } } });
+  sendQ(null);
+  assert.equal(sentQ.length, 2);
+  assert.ok("k:b2" in sentQ[1], "queued click b2 must run before later filter edit");
+
+  // Complete b2 -> k:filter="last" dispatches next.
+  recv({ op: "run", run: { busy: true, native: st(2) } });
+  recv({ op: "run", run: { busy: false, native: { ...st(3), base: 2, event: sentQ[1].__palier_event__.id } } });
+  sendQ(null);
+  assert.equal(sentQ.length, 3);
+  assert.equal(sentQ[2]["k:filter"], "last");
+  recv({ op: "run", run: { busy: true, native: st(3) } });
+  recv({ op: "run", run: { busy: false, native: { ...st(4), base: 3, event: sentQ[2].__palier_event__.id } } });
+
+  // Target drift (A -> B -> A yields binding "1" -> "3"): queued b2 must drop with stale_binding.
+  sendQ({ "k:b1": true });
+  sendQ({ "k:b2": true }); // captured binding "1"
+  binding = "3";
+  recv({ op: "run", run: { busy: true, native: st(4) } });
+  recv({ op: "run", run: { busy: false, native: { ...st(5), base: 4, event: sentQ[3].__palier_event__.id } } });
+  sendQ(null);
+  assert.equal(sentQ.length, 4, "drifted action must not be dispatched");
+  assert.deepEqual(drops, [["stale_binding", "k:b2"]]);
+
+  // Queue cap (4 actions) reports queue_full on the 5th queued click and resync drops queued actions.
+  sendQ({ "k:b1": true });
+  for (let i = 0; i < 4; i++) assert.notEqual(sendQ({ "k:b2": true }), false);
+  assert.equal(sendQ({ "k:b2": true }), false);
+  assert.deepEqual(drops[drops.length - 1], ["queue_full", "k:b2"]);
+  sendQ({ "k:filter": "keep-only-filter" });
+  recv({ op: "run", run: { busy: true, native: { v: 1, generation: "g2", revision: 1 } } });
+  assert.equal(resyncs.length, 1);
+  assert.deepEqual(resyncs[0][1], { "k:filter": "keep-only-filter" });
+}

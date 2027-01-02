@@ -2,6 +2,12 @@
 
 [English](../../CHANGELOG.md) · [Prise en main](README.md)
 
+## Unreleased
+
+- Réexport de `p.QueryUnavailable` dans `palier.__all__` pour gérer les lectures `@p.query` indisponibles sans importer de module interne.
+- Correction de l’ordre de la file d’événements navigateur (`Views.send()`) : les clics `p.button(..., queue=True)` en attente restent strictement en ordre FIFO devant les filtres saisis ensuite, sont annulés proprement avec notification si la cible liée change avant envoi (`A -> B -> A`), et ne sont jamais rejoués après déconnexion.
+- Ajout d’une info-bulle explicative (`disabled_reason`) sur les boutons de commande en attente d’entrées ou de données à jour.
+
 ## 1.3.0 — 1er janvier 2027
 
 - Chaque worker partagé utilise désormais un nombre borné de threads au lieu d’en créer un par session. Chaque session reste sur le même thread et conserve son propre contexte Python. Avec `@p.resource`, les sessions d’un même worker peuvent partager une valeur qui supporte les accès concurrents.

@@ -6,6 +6,7 @@ Choisissez le guide correspondant à votre besoin du moment.
 
 ## 1. Démarrer et comprendre le modèle
 
+- [Venir de Streamlit ou Shiny for Python](FROM_STREAMLIT_SHINY.md) — correspondances rapides et recettes pour passer des reruns complets au graphe réactif Palier.
 - [Gabarits exécutables et extras Plotly](EXAMPLES.md) — profils d’installation minimaux, `palier init`, passage de `sales` à votre CSV et prérequis Plotly / Express.
 - [Guide du moteur réactif](REACTIVITY.txt) — signaux, `@p.derived`, `@p.view`, `p.query`, `p.stream`, `p.command` et plans de données.
 - [Erreurs applicatives](ERRORS.md) — diagnostiquer une erreur, tracer les recalculs avec `--inspect` et éviter les pièges courants.

@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Added `palier demo` (Provisional) to launch a built-in interactive sales workbench directly from the minimal base wheel (`pyarrow` only, no clone or extra packages required) and added the [Streamlit / Shiny transition guide](docs/FROM_STREAMLIT_SHINY.md).
 - Added optional `columns=` formatting and cell-type configuration to `p.table` (Provisional): per-column `label`, `format` (`euro`, `dollar`, `percent`, `compact`, `plain`, `distance`, printf/date patterns), `help`, `display_text`, and `type` (`progress`, `checkbox`, `link`, `image`, `line_chart`, `area_chart`, `bar_chart`) across local tables, remote SQL tables and HTML export headers, with strict `http:`/`https:` URL validation.
 - Exported `p.QueryUnavailable` in `palier.__all__` for handling refreshing/unavailable `@p.query` reads without importing internal modules.
 - Fixed browser event queue ordering in `Views.send()` so queued `p.button(..., queue=True)` clicks stay in chronological FIFO order ahead of later filter edits, drop safely with user feedback if the button's bound target changes before dispatch (`A -> B -> A`), and never replay across disconnects.

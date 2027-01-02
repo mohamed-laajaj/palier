@@ -12,9 +12,10 @@ Utilisez un environnement virtuel avec Python 3.11 ou plus récent :
 
 ```sh
 python -m pip install palier
+palier demo
 ```
 
-Pour lire un fichier CSV, Parquet ou un tableau Polars (notamment le gabarit `sales` ci-dessous), installez l’extra `data` :
+`palier demo` lance immédiatement une application de démonstration interactive depuis le paquet de base (sans cloner le dépôt ni installer d’extra). Pour lire un fichier CSV, Parquet ou un tableau Polars (notamment le gabarit `sales` ci-dessous), installez l’extra `data` :
 
 ```sh
 python -m pip install "palier[data]"
@@ -91,6 +92,7 @@ La page est prioritaire. Utilisez `p.locale()` pour vos libellés. Les valeurs d
 - `p.chat` délègue les réponses à votre fonction. Les démos utilisent des calculs et des flux simulés, sans fournisseur requis. [Guide du chat](CHAT.md).
 
 ```sh
+palier demo
 palier init mon_app --template quote
 palier run mon_app/app.py
 palier theme mon_app/app.py
@@ -99,6 +101,8 @@ palier export html mon_app/app.py --param n=7 --strict -o devis.html
 palier docs --llm
 palier docs --json
 ```
+
+Vous venez de Streamlit ou Shiny for Python ? Consultez le [guide de transition](FROM_STREAMLIT_SHINY.md).
 
 L’export HTML crée une session anonyme et embarque les données affichées, les graphiques natifs, les polices et les figures Plotly utilisées. Il ne lance pas les commandes et ne reprend pas une conversation ouverte. Vérifiez le contenu avant diffusion. [Limites de confiance](THREAT_MODEL.md).
 

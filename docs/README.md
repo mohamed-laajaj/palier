@@ -6,6 +6,7 @@ Start with the guide that matches what you are building or operating.
 
 ## 1. Start and learn the core model
 
+- [Coming from Streamlit or Shiny for Python](FROM_STREAMLIT_SHINY.md) — 10 side-by-side recipes to move from full reruns or Shiny renderers to Palier's reactive graph.
 - [Starter templates and Plotly extras](EXAMPLES.md) — minimal install profiles, `palier init`, switching `sales` to your CSV, and Plotly vs Express prerequisites.
 - [Reactive model](REACTIVITY.txt) — signals, `@p.derived`, `@p.view`, `p.query`, `p.stream`, `p.command`, and reactive data plans.
 - [Application errors](ERRORS.md) — diagnosing script errors, tracing updates with `--inspect`, and common pitfalls.

@@ -357,6 +357,26 @@ def theme(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def demo(args: argparse.Namespace) -> int:
+    """Launch the built-in interactive demo directly from the installed package."""
+    script = Path(__file__).resolve().with_name("_demo.py")
+    if not script.is_file():
+        print("palier demo: built-in demo script is missing. Reinstall the package.", file=sys.stderr)
+        return EXIT_COULD_NOT_TELL
+    run_args = argparse.Namespace(
+        script=script,
+        host=args.host,
+        port=args.port,
+        inspect=args.inspect,
+        workers=None,
+        run_timeout=None,
+        isolate_sessions=False,
+        cancel_grace_ms=None,
+        no_uv=True,
+    )
+    return run(run_args)
+
+
 def init(args: argparse.Namespace) -> int:
     import importlib.util
 
@@ -410,6 +430,12 @@ def main(argv: list[str] | None = None) -> None:
     command.add_argument("--no-uv", action="store_true", help="skip PEP 723 uv environment delegation")
     command.add_argument("script", type=Path)
     command.set_defaults(action=run)
+
+    command = commands.add_parser("demo", help="launch the built-in interactive demo (no clone or extra install needed)")
+    command.add_argument("--inspect", action="store_true", help="show actual execution decisions, on loopback only")
+    command.add_argument("--host", default="127.0.0.1")
+    command.add_argument("--port", type=int, default=8600)
+    command.set_defaults(action=demo)
 
     command = commands.add_parser("docs", help="show the installed API and executable examples")
     fmt = command.add_mutually_exclusive_group()

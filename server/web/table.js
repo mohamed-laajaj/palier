@@ -8,12 +8,76 @@ const CHUNK = 200;
 const KEEP_PAGES = 10;
 const MAX_HEIGHT = 8_000_000; // browsers cap how tall an element can be
 const NUMERIC = /^(u?int|float|double|halffloat|decimal)/;
+const NUMBER_INPUT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 const SEARCH_THRESHOLD = 15;
 const COLUMN_THRESHOLD = 6;
 const SEARCH_DEBOUNCE_MS = 150;
 
 const getLocale = () => document.documentElement?.dataset?.locale || "en";
 const colLabel = (column) => column.label || column.name;
+const isNumericFilter = (column) => NUMERIC.test(column.type) && column.col_type !== "text";
+
+function normalizeNumberInput(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/^([+-]?\d+),(\d+)$/, "$1.$2");
+}
+
+function buildColumnFilterSpecs(filters, columns) {
+  const specs = [];
+  const chips = [];
+  const invalid = new Set();
+  const activeColumns = new Set();
+  const indices = [...filters.keys()].sort((a, b) => a - b);
+  for (const index of indices) {
+    if (index < 0 || index >= columns.length) continue;
+    const entry = filters.get(index);
+    if (!entry) continue;
+    const column = columns[index];
+    const label = colLabel(column);
+    if (isNumericFilter(column)) {
+      const min = normalizeNumberInput(entry.min);
+      const max = normalizeNumberInput(entry.max);
+      const minBad = Boolean(min) && (!NUMBER_INPUT.test(min) || !Number.isFinite(Number(min)));
+      const maxBad = Boolean(max) && (!NUMBER_INPUT.test(max) || !Number.isFinite(Number(max)));
+      if (minBad) invalid.add(`${index}:min`);
+      if (maxBad) invalid.add(`${index}:max`);
+      const minOk = Boolean(min) && !minBad;
+      const maxOk = Boolean(max) && !maxBad;
+      if (minOk && maxOk && Number(min) > Number(max)) {
+        invalid.add(`${index}:min`);
+        invalid.add(`${index}:max`);
+        continue;
+      }
+      if (minOk && maxOk && Number(min) === Number(max)) {
+        specs.push(`${index}:=${min}`);
+        chips.push({ index, label, text: `${label} = ${min}` });
+        activeColumns.add(index);
+      } else {
+        if (minOk) specs.push(`${index}:>=${min}`);
+        if (maxOk) specs.push(`${index}:<=${max}`);
+        if (minOk || maxOk) {
+          const text = minOk && maxOk ? `${label}: ${min} \u2013 ${max}`
+            : minOk ? `${label} \u2265 ${min}` : `${label} \u2264 ${max}`;
+          chips.push({ index, label, text });
+          activeColumns.add(index);
+        }
+      }
+    } else {
+      const raw = String(entry.text ?? "").trim();
+      if (!raw) continue;
+      if (raw.includes(";;") || /,\s*\d+\s*:\s*\S/.test(raw)) {
+        invalid.add(`${index}:text`);
+        continue;
+      }
+      const exact = Boolean(entry.exact);
+      specs.push(`${index}:${exact ? "=" : "~"}${raw}`);
+      chips.push({ index, label, text: `${label} ${exact ? "=" : "~"} ${raw}` });
+      activeColumns.add(index);
+    }
+  }
+  return { specs, chips, invalid, activeColumns };
+}
 let tableId = 0;
 // Comparing the draft with the saved app temporarily unmounts blocks.
 const editSorts = new Map();
@@ -53,7 +117,20 @@ export function table(props, ctx) {
   }, choices, h("div", { class: "column-actions" },
     h("span", {}, fr ? "La recherche et l’export incluent toutes les colonnes." : "Search and export include all columns."),
     showAll, done));
-  const foot = h("div", { class: "count pal-table-bar" }, countLabel, retry, selectionStatus, columnToggle, tools);
+  const filterToggle = h("button", {
+    class: "quiet filter-toggle", type: "button", "aria-expanded": "false", "aria-controls": id + "-filters",
+  }, fr ? "Filtres" : "Filters");
+  const clearFilters = h("button", { class: "quiet", type: "button", disabled: true }, fr ? "Effacer" : "Clear");
+  const closeFilters = h("button", { class: "quiet", type: "button" }, fr ? "Fermer" : "Close");
+  const filterFields = h("div", { class: "filter-grid" });
+  const filterPanel = h("div", {
+    id: id + "-filters", class: "filter-panel", role: "group", hidden: true,
+    "aria-label": fr ? "Filtres par colonne" : "Column filters",
+  }, filterFields, h("div", { class: "column-actions" },
+    h("span", {}, fr ? "Les filtres s’appliquent à la pagination et aux exports CSV/XLSX." : "Filters apply to paging and CSV/XLSX exports."),
+    clearFilters, closeFilters));
+  const filterChips = h("div", { class: "filter-chips", role: "group", hidden: true, "aria-label": fr ? "Filtres actifs" : "Active column filters" });
+  const foot = h("div", { class: "count pal-table-bar" }, countLabel, retry, selectionStatus, columnToggle, filterToggle, tools);
   const empty = h("p", { class: "table-empty", role: "status", hidden: true });
   const detailTitle = h("h2", { id: id + "-title", "aria-live": "polite" }, fr ? "Détail de la ligne" : "Row details");
   const detailFields = h("dl");
@@ -70,7 +147,7 @@ export function table(props, ctx) {
     h("header", {}, detailTitle, h("button", {
       type: "button", class: "tool", "aria-label": fr ? "Fermer" : "Close", onclick: () => dialog.close(),
     }, "×")), detailFields, h("footer", {}, detailPosition, previous, nextRow));
-  const node = h("div", { class: "table pal-table" }, foot, columnPanel, scroller, empty, dialog);
+  const node = h("div", { class: "table pal-table" }, foot, filterChips, columnPanel, filterPanel, scroller, empty, dialog);
   node.classList.toggle("borderless", props.border === false);
   // Roving focus only targets action buttons / export links; <input type="search"> stays free for text editing.
   const toolbarRoving = attachRovingFocus(tools, "button:not([disabled]), a.table-export", { orientation: "horizontal" });
@@ -80,6 +157,7 @@ export function table(props, ctx) {
   let rowHeight = ROW;
   let selectedRows = new Set(props.value?.selection?.rows ?? []);
   let searchTimer = 0;
+  let filterTimer = 0;
   let loadingTimer = 0;
   let activeRow = 0;
   let viewportRows = 1;
@@ -88,6 +166,8 @@ export function table(props, ctx) {
   // This is a local projection, not a new server query. Preserve the original
   // indices for sorting, virtual pages, exports and the full record dialog.
   const hiddenColumns = new Set();
+  const columnFilters = new Map();
+  const filterControls = new Map();
   let visibleColumns = [];
   let link, category = -1;
   const rowValues = new WeakMap();
@@ -132,15 +212,39 @@ export function table(props, ctx) {
   }
 
   function setPanel(open) {
+    if (open && !filterPanel.hidden) setFilterPanel(false, false);
     columnPanel.hidden = !open;
     columnToggle.setAttribute("aria-expanded", String(open));
     if (open) (choices.querySelector("input:enabled") || done).focus();
     else columnToggle.focus();
   }
+  function setFilterPanel(open, moveFocus = true) {
+    if (open && !columnPanel.hidden) {
+      columnPanel.hidden = true;
+      columnToggle.setAttribute("aria-expanded", "false");
+    }
+    filterPanel.hidden = !open;
+    filterToggle.setAttribute("aria-expanded", String(open));
+    if (!moveFocus) return;
+    if (open) (filterFields.querySelector("input") || closeFilters).focus();
+    else filterToggle.focus();
+  }
   columnToggle.onclick = () => setPanel(columnPanel.hidden);
   done.onclick = () => setPanel(false);
   columnPanel.onkeydown = event => {
     if (event.key === "Escape") { event.preventDefault(); setPanel(false); }
+  };
+  filterToggle.onclick = () => setFilterPanel(filterPanel.hidden);
+  closeFilters.onclick = () => setFilterPanel(false);
+  filterPanel.onkeydown = event => {
+    if (event.key === "Escape") { event.preventDefault(); setFilterPanel(false); }
+  };
+  clearFilters.onclick = () => {
+    clearTimeout(filterTimer);
+    columnFilters.clear();
+    syncFilterInputs();
+    applyFilters(true);
+    closeFilters.focus();
   };
   showAll.onclick = () => {
     hiddenColumns.clear();
@@ -149,6 +253,145 @@ export function table(props, ctx) {
     draw();
     done.focus();
   };
+
+  function syncFilterInputs() {
+    for (const [index, ctrl] of filterControls) {
+      const entry = columnFilters.get(index) || {};
+      if (ctrl.numeric) {
+        if (ctrl.min.value !== (entry.min ?? "")) ctrl.min.value = entry.min ?? "";
+        if (ctrl.max.value !== (entry.max ?? "")) ctrl.max.value = entry.max ?? "";
+      } else {
+        if (ctrl.text.value !== (entry.text ?? "")) ctrl.text.value = entry.text ?? "";
+        ctrl.exact.setAttribute("aria-pressed", String(Boolean(entry.exact)));
+      }
+    }
+  }
+
+  function updateFilterChrome(compiled) {
+    const count = compiled.activeColumns.size;
+    filterToggle.textContent = (fr ? "Filtres" : "Filters") + (count ? ` · ${count}` : "");
+    filterToggle.classList.toggle("active-filter", count > 0);
+    clearFilters.disabled = columnFilters.size === 0;
+    for (const [index, ctrl] of filterControls) {
+      if (ctrl.numeric) {
+        const minBad = compiled.invalid.has(`${index}:min`);
+        const maxBad = compiled.invalid.has(`${index}:max`);
+        ctrl.min.setAttribute("aria-invalid", String(minBad));
+        ctrl.max.setAttribute("aria-invalid", String(maxBad));
+      } else {
+        ctrl.text.setAttribute("aria-invalid", String(compiled.invalid.has(`${index}:text`)));
+      }
+    }
+    filterChips.hidden = compiled.chips.length === 0;
+    filterChips.replaceChildren(...compiled.chips.map((chip) => {
+      const remove = h("button", {
+        type: "button",
+        class: "filter-chip",
+        title: fr ? `Retirer le filtre ${chip.label}` : `Clear ${chip.label} filter`,
+        onclick: () => {
+          clearTimeout(filterTimer);
+          columnFilters.delete(chip.index);
+          syncFilterInputs();
+          applyFilters(true);
+        },
+      }, h("span", {}, chip.text), h("span", { class: "filter-chip-x", "aria-hidden": "true" }, "×"));
+      return remove;
+    }));
+  }
+
+  function applyFilters(immediate = false) {
+    clearTimeout(filterTimer);
+    const run = () => {
+      if (!state) return;
+      const compiled = buildColumnFilterSpecs(columnFilters, state.props.columns);
+      updateFilterChrome(compiled);
+      const changed = JSON.stringify(compiled.specs) !== JSON.stringify(state.filterSpecs);
+      if (!changed) return;
+      scroller.scrollTop = 0;
+      reset(state.props, state.sort, state.query, compiled);
+    };
+    if (immediate) run();
+    else filterTimer = setTimeout(run, SEARCH_DEBOUNCE_MS);
+  }
+
+  function filterOptions() {
+    const columns = state.props.columns;
+    filterControls.clear();
+    const disabled = state.props.searchable === false || columns.length === 0;
+    filterToggle.hidden = disabled;
+    if (disabled) {
+      filterPanel.hidden = true;
+      filterToggle.setAttribute("aria-expanded", "false");
+      filterChips.hidden = true;
+      filterFields.replaceChildren();
+      return;
+    }
+    filterFields.replaceChildren(...columns.map((column, index) => {
+      const label = colLabel(column);
+      const entry = columnFilters.get(index) || {};
+      if (isNumericFilter(column)) {
+        const minInput = h("input", {
+          type: "text",
+          inputmode: "decimal",
+          class: "filter-input",
+          value: entry.min ?? "",
+          placeholder: fr ? "≥ Min" : "≥ Min",
+          "aria-label": `${label} (${fr ? "minimum" : "minimum"})`,
+        });
+        const maxInput = h("input", {
+          type: "text",
+          inputmode: "decimal",
+          class: "filter-input",
+          value: entry.max ?? "",
+          placeholder: fr ? "≤ Max" : "≤ Max",
+          "aria-label": `${label} (${fr ? "maximum" : "maximum"})`,
+        });
+        const onInput = () => {
+          const min = minInput.value, max = maxInput.value;
+          if (!min.trim() && !max.trim()) columnFilters.delete(index);
+          else columnFilters.set(index, { min, max });
+          applyFilters(false);
+        };
+        minInput.addEventListener("input", onInput);
+        maxInput.addEventListener("input", onInput);
+        filterControls.set(index, { numeric: true, min: minInput, max: maxInput });
+        return h("div", { class: "filter-field" },
+          h("span", { class: "filter-label" }, label),
+          h("div", { class: "filter-pair" }, minInput, maxInput));
+      }
+      const textInput = h("input", {
+        type: "search",
+        class: "filter-input",
+        value: entry.text ?? "",
+        placeholder: fr ? "Contient…" : "Contains\u2026",
+        "aria-label": `${label} (${fr ? "filtre" : "filter"})`,
+      });
+      const exactBtn = h("button", {
+        type: "button",
+        class: "quiet filter-exact",
+        "aria-pressed": String(Boolean(entry.exact)),
+        title: fr ? "Correspondance exacte" : "Exact match",
+        "aria-label": `${label}: ${fr ? "correspondance exacte" : "exact match"}`,
+      }, "=");
+      const syncText = (immediate) => {
+        const text = textInput.value;
+        const exact = exactBtn.getAttribute("aria-pressed") === "true";
+        if (!text.trim() && !exact) columnFilters.delete(index);
+        else columnFilters.set(index, { text, exact });
+        applyFilters(immediate);
+      };
+      textInput.addEventListener("input", () => syncText(false));
+      exactBtn.onclick = () => {
+        const next = exactBtn.getAttribute("aria-pressed") !== "true";
+        exactBtn.setAttribute("aria-pressed", String(next));
+        syncText(true);
+      };
+      filterControls.set(index, { numeric: false, text: textInput, exact: exactBtn });
+      return h("div", { class: "filter-field" },
+        h("span", { class: "filter-label" }, label),
+        h("div", { class: "filter-text-row" }, textInput, exactBtn));
+    }));
+  }
 
   function columnOptions() {
     const columns = state.props.columns;
@@ -244,14 +487,16 @@ export function table(props, ctx) {
   function buildExportHref(format, opts = {}) {
     if (!state) return "#";
     const { props: current, sort } = state;
-    // Include a search typed immediately before the click, even during debounce.
+    // Include a search or column filter typed immediately before the click, even during debounce.
     const query = searchInput.value.trim();
+    const { specs } = buildColumnFilterSpecs(columnFilters, current.columns);
     const params = new URLSearchParams({ format });
     if (sort) {
       params.set("sort", sort.index);
       params.set("desc", sort.desc);
     }
     if (query) params.set("q", query);
+    for (const spec of specs) params.append("filter", spec);
     if (opts.filename) params.set("filename", opts.filename);
     if (opts.safe_formulas) params.set("safe_formulas", "1");
     if (opts.excel_types === "native") params.set("excel_types", "native");
@@ -281,12 +526,13 @@ export function table(props, ctx) {
     const locale = numberLocale();
     const total = state.props.rows;
     const filtered = state.total;
+    const isFiltered = Boolean(state.query || state.filterSpecs.length);
     const noun = fr ? (total > 1 ? "lignes" : "ligne") : (total === 1 ? "row" : "rows");
-    const prefix = state.query ? (state.countKnown ? `${filtered.toLocaleString(locale)} / ` : "… / ") : "";
+    const prefix = isFiltered ? (state.countKnown ? `${filtered.toLocaleString(locale)} / ` : "… / ") : "";
     countLabel.textContent = `${prefix}${total.toLocaleString(locale)} ${noun}`;
     empty.hidden = filtered !== 0;
-    if (!filtered) empty.textContent = state.query
-      ? (fr ? "Aucune ligne trouvée. Modifiez la recherche." : "No matches. Change your search.")
+    if (!filtered) empty.textContent = isFiltered
+      ? (fr ? "Aucune ligne trouvée. Modifiez la recherche ou les filtres." : "No matches. Change your search or filters.")
       : (fr ? "Aucune ligne sur ce périmètre." : "No rows for these filters.");
   }
 
@@ -370,7 +616,7 @@ export function table(props, ctx) {
     draw();
   }
 
-  function reset(next, sort, query = "") {
+  function reset(next, sort, query = "", compiledFilters = null) {
     if (dialog.open) dialog.close();
     pendingDetail = -1;
     retry.hidden = true;
@@ -378,6 +624,8 @@ export function table(props, ctx) {
     const newSchema = !state || next.row_key !== state.props.row_key ||
       (next.columns !== state.props.columns && JSON.stringify(next.columns) !== JSON.stringify(state.props.columns));
     if (newSchema || next.remember_columns !== state.props.remember_columns) restore(next, sort);
+    if (newSchema || next.searchable === false) columnFilters.clear();
+    const compiled = compiledFilters ?? buildColumnFilterSpecs(columnFilters, next.columns);
     if (newSchema || next.highlight?.chart !== state.props.highlight?.chart ||
         next.highlight?.column !== state.props.highlight?.column) connect(next);
     else link?.show(null);
@@ -387,7 +635,8 @@ export function table(props, ctx) {
     if (newData || next !== state?.props) selectedRows = new Set(next.value?.selection?.rows ?? []);
     selectionStatus.textContent = newData && priorSize > selectedRows.size
       ? (fr ? "Des lignes sélectionnées ne sont plus disponibles." : "Selected rows are no longer available.") : selectionCount(next);
-    const keepViewport = state && newData && state.query === query && state.sort === sort &&
+    const sameFilters = state && JSON.stringify(state.filterSpecs) === JSON.stringify(compiled.specs);
+    const keepViewport = state && newData && state.query === query && sameFilters && state.sort === sort &&
       state.props.selection_mode === next.selection_mode && next.selection_mode;
     activeRow = keepViewport ? Math.min(activeRow, Math.max(next.rows - 1, 0)) : 0;
     if (!keepViewport) scroller.scrollTop = 0;
@@ -403,21 +652,34 @@ export function table(props, ctx) {
       scroller.removeAttribute("aria-multiselectable");
       if (link) scroller.setAttribute("aria-label", fr ? "Flèches pour repérer une ligne sur le graphique." : "Use arrow keys to highlight rows on the chart.");
     }
+    const isFiltered = Boolean(query || compiled.specs.length);
     state = {
       props: next,
       sort,
       query,
+      filterSpecs: compiled.specs,
+      filteredColumns: compiled.activeColumns,
       total: next.rows,
-      countKnown: !query,
+      countKnown: !isFiltered,
       chunks: new Map(),
       loads: new Map(),
       failures: new Map(),
       version: (state?.version ?? 0) + 1,
     };
-    if (!sort && !query && next.initial_page && Array.isArray(next.initial_page.rows)) {
+    if (!sort && !isFiltered && next.initial_page && Array.isArray(next.initial_page.rows)) {
       state.chunks.set(0, { rows: next.initial_page.rows, indices: next.initial_page.indices });
     }
-    if (newSchema) columnOptions();
+    if (newSchema) {
+      columnOptions();
+      filterOptions();
+    } else if (next.searchable === false || next.columns.length === 0) {
+      filterToggle.hidden = true;
+      filterPanel.hidden = true;
+      filterToggle.setAttribute("aria-expanded", "false");
+    } else if (filterToggle.hidden) {
+      filterOptions();
+    }
+    updateFilterChrome(compiled);
     rowHeight = fitRow(next);
     node.style.setProperty("--row", `${rowHeight}px`);
     updateSpacer();
@@ -448,9 +710,16 @@ export function table(props, ctx) {
     fitColumns(state.chunks.get(0)?.rows ?? []);
     head.replaceChildren(...visibleColumns.map(({ column, index }) => {
       const active = state.sort?.index === index;
+      const filtered = state.filteredColumns.has(index);
       const direction = active ? (state.sort.desc ? "descending" : "ascending") : "none";
-      const mark = active ? (state.sort.desc ? " \u2193" : " \u2191") : "";
-      return h("div", { role: "columnheader", "aria-colindex": index + 1, "aria-sort": direction, class: cellClass(column) },
+      const mark = (active ? (state.sort.desc ? " \u2193" : " \u2191") : "") + (filtered ? " \u2022" : "");
+      return h("div", {
+        role: "columnheader",
+        "aria-colindex": index + 1,
+        "aria-sort": direction,
+        "data-filtered": filtered ? "true" : null,
+        class: cellClass(column),
+      },
         h("button", { type: "button", title: column.help ?? `${colLabel(column)} (${column.type})`, onclick: () => sortBy(index) },
           colLabel(column) + mark));
     }));
@@ -470,13 +739,14 @@ export function table(props, ctx) {
   }
 
   async function load(chunk) {
-    const { version, props: current, sort, query: q } = state;
+    const { version, props: current, sort, query: q, filterSpecs } = state;
     const controller = new AbortController();
     state.loads.set(chunk, controller);
     state.chunks.set(chunk, null);
     const params = new URLSearchParams({ offset: chunk * CHUNK, limit: CHUNK });
     if (sort) params.set("sort", sort.index), params.set("desc", sort.desc);
     if (q) params.set("q", q);
+    for (const spec of filterSpecs) params.append("filter", spec);
     try {
       const response = await fetch(`./table/${ctx.sid()}/${current.ref}?${params}`, { signal: controller.signal });
       if (response.status === 410 && !controller.signal.aborted && state.version === version) {
@@ -575,7 +845,7 @@ export function table(props, ctx) {
       const chunkData = chunks.get(Math.floor(i / CHUNK));
       const values = chunkData?.rows?.[i % CHUNK];
       const loadedIndex = chunkData?.indices?.[i % CHUNK];
-      const origIndex = loadedIndex !== undefined ? loadedIndex : (!values || state.sort || state.query ? undefined : i);
+      const origIndex = loadedIndex !== undefined ? loadedIndex : (!values || state.sort || state.query || state.filterSpecs.length ? undefined : i);
       const isSelected = selectable && origIndex !== undefined && selectedRows.has(origIndex);
       const rowAttrs = {
         class: !values ? "row pending-row" : isSelected ? "row selected" : (selectable ? "row selectable" : "row"),
@@ -628,7 +898,7 @@ export function table(props, ctx) {
       event.preventDefault();
       const chunk = state.chunks.get(Math.floor(activeRow / CHUNK));
       const i = activeRow % CHUNK;
-      const original = chunk?.indices?.[i] ?? (!state.query && !state.sort && chunk?.rows[i] ? activeRow : null);
+      const original = chunk?.indices?.[i] ?? (!state.query && !state.sort && !state.filterSpecs.length && chunk?.rows[i] ? activeRow : null);
       if (original !== null) toggleRowSelection(original);
       return;
     }
@@ -670,8 +940,10 @@ export function table(props, ctx) {
     },
     exportHref(format, opts = {}) {
       if (state.expired) return null;
-      if (format === "xlsx" && state.countKnown &&
-          state.total >= 1048576 && searchInput.value.trim() === state.query) {
+      const { specs } = buildColumnFilterSpecs(columnFilters, state.props.columns);
+      const liveSynced = searchInput.value.trim() === state.query &&
+        JSON.stringify(specs) === JSON.stringify(state.filterSpecs);
+      if (format === "xlsx" && state.countKnown && state.total >= 1048576 && liveSynced) {
         const offer = fr
           ? "Plus de 1 048 575 lignes. Télécharger toute la vue en CSV à la place du fichier Excel ?"
           : "More than 1,048,575 rows. Download the entire view as CSV instead of Excel?";
@@ -700,6 +972,7 @@ export function table(props, ctx) {
     destroy() {
       link?.close();
       clearTimeout(searchTimer);
+      clearTimeout(filterTimer);
       clearTimeout(loadingTimer);
       observer.disconnect();
       for (const controller of state.loads.values()) controller.abort();
@@ -920,4 +1193,4 @@ function renderCell(value, column) {
   return text;
 }
 
-export { cellClass, renderCell };
+export { buildColumnFilterSpecs, cellClass, renderCell };

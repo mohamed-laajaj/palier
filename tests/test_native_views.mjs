@@ -674,3 +674,43 @@ assert.deepEqual(bursts.outgoing, [{filter1:99, filter2:"last"}]);
     assert.equal(typeof imgOut, "string", `unsafe/non-URL image payload must render as plain text: ${payload}`);
   }
 }
+
+// Per-column filter serialization, numeric bounds, French decimal comma, and delimiter safety.
+{
+  const { buildColumnFilterSpecs } = await import("../server/web/table.js");
+  const cols = [
+    { name: "region", label: "Region", type: "string" },
+    { name: "zip", label: "ZIP", type: "int64", col_type: "text" },
+    { name: "revenue", label: "Net revenue", type: "double" },
+    { name: "qty", type: "int64" },
+  ];
+
+  // Text contains escapes operator prefixes with '~', exact uses '=', col_type="text" uses text mode even on int64.
+  const f1 = new Map([
+    [0, { text: "=North", exact: false }],
+    [1, { text: "75001", exact: true }],
+    [2, { min: "100,5", max: "500.25" }],
+    [3, { min: "10", max: "10" }],
+  ]);
+  const r1 = buildColumnFilterSpecs(f1, cols);
+  assert.deepEqual(r1.specs, ["0:~=North", "1:=75001", "2:>=100.5", "2:<=500.25", "3:=10"]);
+  assert.deepEqual(r1.chips.map(c => c.text), [
+    "Region ~ =North",
+    "ZIP = 75001",
+    "Net revenue: 100.5 \u2013 500.25",
+    "qty = 10",
+  ]);
+  assert.equal(r1.invalid.size, 0);
+  assert.deepEqual([...r1.activeColumns], [0, 1, 2, 3]);
+
+  // Invalid numeric values, inverted min > max, and server delimiter collisions (;; or ,<col>:<val>) fail closed.
+  const f2 = new Map([
+    [0, { text: "foo;;bar", exact: false }],
+    [1, { text: "Paris, 2:100", exact: false }],
+    [2, { min: "500", max: "100" }],
+    [3, { min: "abc", max: "20" }],
+  ]);
+  const r2 = buildColumnFilterSpecs(f2, cols);
+  assert.deepEqual(r2.specs, ["3:<=20"]);
+  assert.deepEqual([...r2.invalid].sort(), ["0:text", "1:text", "2:max", "2:min", "3:min"]);
+}

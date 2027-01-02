@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Ajout de l’interface de filtres par colonne (panneau `Filtres` et badges actifs) dans `p.table()`, branchée sur les moteurs `filter=` existants côté Rust Arrow et SQL distant (`DuckDB`, `PostgreSQL`, `BigQuery`) pour la pagination virtualisée et les exports CSV/XLSX.
 - Ajout de la commande `palier demo` (Provisoire) pour lancer une démonstration interactive prête à l’emploi depuis la roue de base (`pyarrow` seul, sans cloner le dépôt) et du [guide de transition depuis Streamlit et Shiny](FROM_STREAMLIT_SHINY.md).
 - Ajout de l’option `columns=` sur `p.table` (Provisoire) : configuration par colonne de `label`, `format` (`euro`, `dollar`, `percent`, `compact`, `plain`, `distance`, formats printf/date), `help`, `display_text` et `type` (`progress`, `checkbox`, `link`, `image`, `line_chart`, `area_chart`, `bar_chart`) sur tables locales, tables SQL distantes et en-têtes d’export HTML, avec filtrage strict des URL (`http:`/`https:`).
 - Réexport de `p.QueryUnavailable` dans `palier.__all__` pour gérer les lectures `@p.query` indisponibles sans importer de module interne.
